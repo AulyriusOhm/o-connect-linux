@@ -64,3 +64,39 @@ Notre agent annonce, en plus de `192.168.42.75` (ethernet) et `192.168.42.40` (w
 Ce n'est pas bloquant (le téléphone coupe avant l'ICE) mais c'est du bruit et des faux
 candidats. À filtrer quand on touchera au plan média : n'annoncer que les interfaces du
 réseau du téléphone.
+
+## Mise à jour 15:40 — consentement de confidentialité obtenu, dialogue toujours fuyant
+
+`pm clear com.oplus.cast` a réinitialisé l'app : elle exigeait un consentement de
+confidentialité (`PrivacyPolicyAlert`, `hasAgreePrivacy:false` → « privacy not allowed, can
+not create engine »). Les trois permissions ont été activées et « Accepter et continuer »
+validé — l'engine peut de nouveau démarrer.
+
+Malgré cela, le dialogue `MediaProjectionPermissionActivity` continue de s'ouvrir et d'être
+retiré en **~180 ms** :
+
+```
+15:40:24.224  setAppVisibility MediaProjectionPermissionActivity
+15:40:24.281  ar is finishing ... (RecordVideoPermissionActivity)
+15:40:24.405  removeAppToken MediaProjectionPermissionActivity
+15:40:24.642  onCastStopped ... media_failed   (cost_time=503 ms)
+```
+
+Un tap pré-positionné (`input tap 990 2098`, coordonnée des notes de reverse, envoyé 280 ms
+après le tap Screencast) n'a pas fonctionné non plus.
+
+### Deux hypothèses restantes, dans l'ordre
+
+1. **Écouteur Bluetooth connecté.** L'engine journalise
+   `startCast override audioPath from 0 to phone, earphone connected` : avec des écouteurs
+   appairés, le téléphone bascule la sortie audio et prend un chemin de capture
+   différent. Test : déconnecter les écouteurs et retenter. C'est le seul écart visible
+   entre la configuration actuelle et celle du 12/11 (où la projection était accordée).
+2. **`RecordVideoPermissionActivity` se ferme elle-même** : l'activité qui lance l'intent
+   MediaProjection est terminée aussitôt, ce qui emporte le dialogue. À comparer avec un
+   déclenchement depuis une autre entrée (tuile « Screencast » des réglages rapides,
+   notification O+ Connect) où `com.oplus.cast` est au premier plan.
+
+À noter dans `CastInfo` à l'arrêt : `isSupportOdmf=false`, `supportMirror=false` — l'état
+final se construit par défaut, ne pas en conclure que le PC est mal annoncé (le `startCast`
+journalise bien `isSupportOdmf = true`).
