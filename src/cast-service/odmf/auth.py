@@ -130,7 +130,9 @@ class Identity:
             if plain != self.odmf_id:
                 raise ValueError(f"VerifyClientIdentity failed, odmf_id: {plain!r}")
             return shared
-        raise ValueError("VerifyClientIdentity decrypt cipher failed")
+        raise ValueError(f"VerifyClientIdentity decrypt cipher failed "
+                         f"(shared={shared.hex()} iv={iv.hex()} ct={len(ciphertext)}o "
+                         f"aad={[c for c in candidates]})")
 
 
 def encrypt(key: bytes, plaintext: bytes, aad: bytes = b"") -> tuple[bytes, bytes]:

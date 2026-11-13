@@ -100,6 +100,12 @@ def create_pipeline(name: str = "odmf-cast", stun_server: str = STUN_SERVER) -> 
     if webrtc is None:
         raise RuntimeError("webrtcbin indisponible (paquet gstreamer1-plugins-bad)")
     webrtc.set_property("stun-server", stun_server)
+    # L'officiel groupe les deux pistes : le bus vidéo porte le BUNDLE
+    # (`is_initiator` sur `bus+0x38`, docs/ODMF-SINK-SPEC.md §3.3). webrtcbin vaut
+    # `bundle-policy=none` par défaut, ce qui produit une offre SANS
+    # `a=group:BUNDLE` : le moteur du téléphone la refuse et relâche la capture
+    # (« Source Release » 50 ms après PairSuccess). Mesuré le 2026-11-13.
+    webrtc.set_property("bundle-policy", "max-bundle")
     pipeline = Gst.Pipeline.new(name)
     pipeline.add(webrtc)
     return pipeline, webrtc

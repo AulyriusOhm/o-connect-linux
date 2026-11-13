@@ -292,6 +292,7 @@ class CastSession:
         self.control.send({"cmd": "send", "msg": inner})
 
     def _send_candidate(self, candidate: IceCandidate) -> None:
+        self.log(f"CANDIDATE local {candidate.mid}/{candidate.index} {candidate.candidate}")
         self.control.send({"cmd": "send", "type": "candidate", "id": candidate.mid,
                            "label": candidate.index, "candidate": candidate.candidate})
 
@@ -436,6 +437,11 @@ class SignalingServer:
         link = Link(self, reader, writer)
         self._links.add(link)
         self.log(f"New connection {link.tag}")
+        # L'authentification part **immédiatement**, pas à la première trame : le
+        # moteur du téléphone abandonne 3 s après `createTransportBus`
+        # (`cast_time=3171`, `disconnect_type=media_failed`, mesuré le 2026-11-13).
+        # Attendre une trame coûtait exactement ces 3 secondes.
+        self._request_auth(link)
         await link.run()
 
     def call_soon(self, callback, *args) -> None:
@@ -540,12 +546,17 @@ class SignalingServer:
             return
         if isinstance(info, str):
             info = commands.parse(info) or {}
+        self.log(f"{link.tag} auth_info recu: {json.dumps(info)[:400]}")
         try:
             shared = self.identity.verify_client_identity(
                 info["public_key"], info["iv"], info["encrypt_cipher"],
                 info.get("timestamp"))
         except (KeyError, ValueError, TypeError) as exc:
-            self.log(f"{link.tag} AUTH ECHEC {exc!r}")
+            self.log(f"{link.tag} AUTH ECHEC {exc!r} (cles={sorted(info)})")
+            try:
+                self.log(f"{link.tag} AUTH details shared={link.shared.hex() if link.shared else None}")
+            except AttributeError:
+                pass
             link.send({"cmd": "AuthFail"})
             return
         link.shared = shared

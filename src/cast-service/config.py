@@ -36,6 +36,11 @@ SIGNALING_HOST = os.environ.get("CAST_SIGNALING_HOST", "0.0.0.0")
 # doivent survivre au redémarrage (`GetAuthInfo`, §2.2).
 IDENTITY_KEY_PATH = os.environ.get("CAST_IDENTITY_KEY", "/tmp/oplus-cast-identity.pem")
 IDENTITY_ID_PATH = os.environ.get("CAST_IDENTITY_ID", "/tmp/oplus-cast-identity.id")
+# Identité publiée pour l'orchestrateur : c'est elle que `rsp_odmf_key` transmet au
+# téléphone dans `odmf_auth_info`. Le service qui signe doit être celui qui déchiffre
+# (l'officiel : `odmf.dll`, cf. docs/ETAT-CAST.md). Depuis le 2026-11-13.
+IDENTITY_PUBLISH_PATH = os.environ.get("CAST_IDENTITY_PUBLISH",
+                                       "/tmp/oplus-cast-identity.json")
 
 LOG_LEVEL = os.environ.get("CAST_LOG_LEVEL", "INFO")
 

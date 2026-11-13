@@ -12,7 +12,9 @@ dès qu'il est prêt (attendus du main : retry 20 × 500 ms, §4.2).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import signal
 import sys
 from typing import Optional
@@ -39,6 +41,26 @@ def parse_argv(argv) -> tuple[str, str]:
     return mode, phone_model
 
 
+def publish_identity(identity: Identity) -> None:
+    """Écrit l'identité publique du service pour l'orchestrateur.
+
+    `rsp_odmf_key` transporte `odmf_auth_info` : la clé publique avec laquelle le
+    téléphone chiffre son `odmf_id`. Le déchiffrement se fait ici, donc c'est cette
+    clé-là qui doit partir, et non celle d'un autre processus.
+    """
+    path = config.IDENTITY_PUBLISH_PATH
+    if not path:
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(identity.auth_info(), handle, separators=(",", ":"))
+        os.chmod(path, 0o600)
+        LOG.info("identité publiée dans %s", path)
+    except OSError as exc:
+        LOG.warning("identité non publiée (%s) : l'orchestrateur utilisera la sienne",
+                    exc)
+
+
 def setup_logging(level: Optional[str] = None) -> None:
     logging.basicConfig(
         level=getattr(logging, (level or config.LOG_LEVEL).upper(), logging.INFO),
@@ -54,6 +76,7 @@ async def serve(argv=None) -> None:
              mode, phone_model, list(argv)[1:])
 
     identity = Identity.load_or_create(config.IDENTITY_KEY_PATH, config.IDENTITY_ID_PATH)
+    publish_identity(identity)
     cfg = config.build_config()
     events = EventBus(config.EVENT_SOCKET, log=LOG.info)
     await events.start()
