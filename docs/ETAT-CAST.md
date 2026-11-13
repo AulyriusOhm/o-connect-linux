@@ -1,76 +1,66 @@
-# État du cast — 2026-11-13
+# État du cast — 2026-11-13 (soir)
 
-Constat de fin de session, avec les preuves et les prochaines expériences.
+Suite du diagnostic du matin. La chaîne PC est désormais complète ; il reste **une**
+condition côté téléphone.
 
-## Ce qui est prouvé
+## Corrigé et vérifié en direct
 
-### 1. Le bouton « Screencast » du téléphone ne démarre rien
+| # | Bug | Preuve | Correction |
+|---|---|---|---|
+| 1 | `phone_start_mirror` jamais traité | 0 occurrence dans `src/` | `epi_tl.on_mac_topic` relance `cast_sequence` à la réception |
+| 2 | Identité ODMF en double | `VerifyClientIdentity decrypt cipher failed` | `cast-service` publie son identité dans `/tmp/oplus-cast-identity.json`, lue par `epi_tl.odmf_auth_info()` |
+| 3 | Auth envoyée 3 s trop tard | `cast_time=3171`, `disconnect_type=media_failed` | `OdmfAuthRequest` envoyé dès la connexion → **13 ms** |
+| 4 | Pas de `a=group:BUNDLE` | offre sans BUNDLE | `webrtcbin bundle-policy=max-bundle` |
 
-`CastSceneManager.java:1553-1556` : la méthode appelée par le bouton panneau ne fait que
-poser une statistique. Toute la chaîne (dialog MediaProjection, ouverture des deux sockets
-ODMF) part exclusivement du **PC**, via `rsp_odmf_key`.
+## Chaîne validée (journaux du 2026-11-13, 15:32)
 
-Conséquence : lancer le cast depuis le téléphone ne peut pas fonctionner, quel que soit
-l'état du PC. Il faut que le PC publie `rsp_odmf_key`.
-
-### 2. Ce que le téléphone exige dans `rsp_odmf_key`
-
-`CastSceneManager.java:1131-1141` — `handleReceiveData` parse `value` avec
-`new Gson().fromJson(value, CastParams.class)`, puis :
-
-```java
-if (signalServerPort == -1 || odmfAuthInfo == null) {   // :1031
-    warning("handleOdmfKeyReceived: failed");
-    return false;                                        // aucun cast
-}
+```
+PC    New connection ×2
+PC    OdmfAuthRequest immédiat
+PC    AUTH SUCCESS ×2 (13 ms)          bus video 45775739 / bus audio 0000004750709
+PC    PAIRED, PairSuccess, file SDP vidée
+PC    SET_PARAMETER 1272x2772@60
+PC    SetVideoResolutionAndBitrate: 2K → min=10000 max=10000 kbps
+PC    TimeSync UDP: offset=-350 ms, rtt=6 ms
+TEL   handleReceiveData key = rsp_odmf_key → startCast
+TEL   handleOdmfKeyReceived: signalServerPort = 7236
+TEL   Received remote OFFER in state: normal → Creating ANSWER...
+TEL   createVirtualDisplayRequest
+TEL   mMediaProjection registerCallback
 ```
 
-* `port` doit valoir 7236 (int) ;
-* `odmf_auth_info` doit être une **chaîne non nulle** ;
-* `component_name` vide ⇒ `rtspPort = 7236` et `castScenario = 0` (`:1106-1110`) ;
-* schéma exact : `CastParams` (`:31-56`), clés `port`, `clientId`, `odmf_auth_info`,
-  `server_ip`, `component_name`, `notifyKey`, `privacyProtect`.
+## Blocage restant : l'écran virtuel de capture
 
-Notre publication respecte ce schéma (`epi_tl.dbs_cast_payload`).
+```
+TEL 15:32:40.050  START u0 ... MediaProjectionPermissionActivity  mCallingUid=10142 (com.oplus.cast)
+TEL 15:32:40.175  ar is finishing ... com.oplus.cast/.ui.RecordVideoPermissionActivity
+TEL 15:32:40.295  removeAppToken MediaProjectionPermissionActivity
+TEL 15:32:40.477  Content Recording: Stopped active MediaProjection stopReason=1
+TEL 15:32:40.538  E/heycast_CastDisplayManager: virtualDisplay is null
+TEL               disconnect_type=media_failed
+```
 
-### 3. Le message n'arrive pas au handler du téléphone
+Le dialogue de consentement Android 14 s'ouvre et se ferme en **~120 ms** (mesuré : absent
+à +300 ms). Sans consentement, `virtualDisplay` reste nul, le moteur du téléphone n'a pas de
+source vidéo et coupe.
 
-Capture logcat complète pendant une publication :
-* le PC envoie `CAST SEND rsp_odmf_key msgType=42 (635 B)` ;
-* le téléphone n'émet **aucune** ligne `handleReceiveData key = rsp_odmf_key`,
-  ni `startCast` (`CastSceneManager.java:1082`), ni `handleOdmfKeyReceived: failed` ;
-* les 8 messages `Oplus_Cast` visibles côté téléphone portent tous `client_id: 0`
-  (publications du téléphone lui-même), aucun `client_id: 1` (le PC).
+Ce n'est plus le protocole : tout ce que le PC doit dire est dit, au bon format et dans les
+délais. C'est la fenêtre de consentement de l'app téléphone qui ne tient pas.
 
-Test complémentaire : forcer `msg_type = 50` (`ConstantsKt.CAST_ABILITY_SYNC`) au lieu de
-`0` ne change rien.
+## Pistes, par ordre de coût
 
-**Conclusion : la livraison PC → téléphone sur le databus est le point de blocage actuel.**
-Ce n'est pas un problème d'OMDF, ni de notre service de cast : le téléphone ne reçoit pas
-l'ordre de démarrer.
+1. **Déclencher le cast depuis le téléphone** (tuile « Screencast » des réglages rapides, ou
+   notification O+ Connect) au lieu du panneau : c'est le chemin qui marchait le 12/11
+   (`docs/ODMF_CAST.md` §« chemin qui marche »). Le dialogue y tient probablement parce que
+   `com.oplus.cast` est au premier plan.
+2. `adb shell pm clear com.oplus.cast` : purge l'état MediaProjection de l'app.
+3. Comparer avec le PC officiel sous Wine : si l'officiel obtient le consentement, la
+   différence est dans un champ de `rsp_odmf_key` (`notifyKey` est vide chez nous).
 
-## Prochaines expériences (dans cet ordre)
+## Détail utile : candidats ICE pollués
 
-1. Faire réagir le téléphone à un message PC dont la réaction est **observable** :
-   publier `screen_record_authorize {allow_value: 1}` et regarder si la valeur publiée
-   par le téléphone (`client_id: 0`) change. Si non → la voie PC→téléphone est morte,
-   inutile de chercher plus loin dans le cast.
-2. Vérifier que le PC émet sur le bon socket TL : `cast_sequence()` utilise le socket EPI
-   (`ksc`) ; comparer avec le socket sur lequel le téléphone publie ses propres messages.
-3. Comparer `dbr_build(...)+tl_wrap(...)` du PC avec une trame du téléphone décodée
-   (`tools/dev/tl_cipher.py`) : ids, `dbs_msg_to_device`, `dbs_msg_encrypt`.
-4. Seulement ensuite : rouvrir la question de l'identité annoncée
-   (`deviceType=6`, `modelId=OPPO平板01`, `MacClientVersion=17.20.3`) — elle n'est
-   **pas** démontrée bloquante et ne doit pas être modifiée à l'aveugle.
-
-## Ce qui est indépendant de ce blocage (acquis ce jour)
-
-* `cast-service` : contrat HTTP officiel (9 endpoints `castipc`) + événements
-  `cast_callback` — 42 vérifications.
-* Protocole ODMF : framing, ECDH, appairage des 2 sockets, file SDP, commandes,
-  serveur de temps 7238 — 66 vérifications.
-* Plan média GStreamer : `webrtcbin` + HEVC/H.264 natif + `glimagesink`, 0 perte,
-  220 fps de capacité, plage de débit officielle dans le SDP (`b=AS` + `x-google-*`).
-* Orchestrateur : spawn du service, attente de `cast_service_enable`,
-  `/change_hardware_acceleration`, `/start_mirror` — testé bout en bout.
-* UI officielle Electron : démarre sous Linux (1726 modules, fenêtres ouvertes).
+Notre agent annonce, en plus de `192.168.42.75` (ethernet) et `192.168.42.40` (wifi) :
+`10.10.10.12` (TUN `pc_principal`, résidu de proxy/VPN), de l'IPv6 mondial et du link-local.
+Ce n'est pas bloquant (le téléphone coupe avant l'ICE) mais c'est du bruit et des faux
+candidats. À filtrer quand on touchera au plan média : n'annoncer que les interfaces du
+réseau du téléphone.
