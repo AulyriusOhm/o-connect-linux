@@ -358,7 +358,14 @@ async def check_signaling() -> None:
     media = factory.last()
     check("create_offer" in [call[0] for call in media.calls],
           "la MediaSession a reçu create_offer (bus initiateur)")
-    check(media.calls[0][0] == "create_offer", "create_offer est le 1er appel média")
+    # `SetVideoResolutionAndBitrate` doit précéder la négociation : la plage de débit
+    # n'existe que dans la description locale (spec §4.4, docs/DIAGNOSTIC-VIDEO.md).
+    names = [call[0] for call in media.calls]
+    check(names[:2] == ["set_bitrate_range", "create_offer"],
+          "set_bitrate_range AVANT create_offer", f"{names[:3]}")
+    bitrate = media.calls[0]
+    check(bitrate[1:] == (10000, 10000),
+          "plage 2K imposee par /start_mirror (1272x2772)", f"{bitrate[1:]}")
 
     sdp_sent_before_pair = any(
         body.get("cmd") == "send" for _, body in video.transcript)

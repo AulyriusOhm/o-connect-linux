@@ -80,6 +80,8 @@ def inject_bitrate(sdp: str, min_kbps: int, max_kbps: int) -> str:
         for line in lines[start:end]
         if not line.startswith(("b=AS:", "a=x-google-min-bitrate:", "a=x-google-max-bitrate:"))
     ]
+    while section and not section[-1].strip():
+        section.pop()
 
     insertion = 1
     for index, line in enumerate(section):
@@ -93,7 +95,8 @@ def inject_bitrate(sdp: str, min_kbps: int, max_kbps: int) -> str:
     log.info(
         "SDP: m=video contrainte à %d..%d kbps (b=AS:%d)", min_kbps, max_kbps, max_kbps
     )
-    return separator.join(lines[:start] + section + lines[end:])
+    retouche = separator.join(lines[:start] + section + lines[end:])
+    return retouche + separator if sdp.endswith(separator) else retouche
 
 
 def media_kinds(sdp: str) -> list[str]:
@@ -131,6 +134,9 @@ def validate_local_description(sdp: str) -> None:
     for kind in ("audio", "video"):
         if kind in sens and sens[kind] not in (RECVONLY, "inactive"):
             raise RuntimeError(f"SDP local: {kind} doit être recvonly, reçu {sens[kind]}")
+    lignes, _ = _split_lines(sdp)
+    if any(not ligne.strip() for ligne in lignes[:-1]):
+        raise RuntimeError("SDP local: ligne vide dans le corps (attribut hors section)")
 
 
 def _split_lines(sdp: str) -> tuple[list[str], str]:

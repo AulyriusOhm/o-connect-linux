@@ -1,0 +1,133 @@
+# `media/` — plan média (GStreamer / webrtcbin)
+
+Réception du miroir d'écran ODMF : on ne produit **aucune** valeur de protocole,
+on traduit `docs/ODMF-SINK-SPEC.md` §3 (établissement média), §4.4 (paliers de
+débit) et §5 (réception/décodage) en GStreamer. Le plan de contrôle (ODMF) ne voit
+que `media.base.MediaSession` : chaînes SDP, candidats ICE, `MediaStats`.
+
+```
+base.py       frontière plan de contrôle <-> plan média (NE PAS MODIFIER)
+quality.py    tables de débit (SetVideoResolutionAndBitrate) et de fps (GetMaxCastFrameRate)
+sdp.py        SDP local : m=audio puis m=video recvonly, H265/H264 en tête, plage de débit
+pipeline.py   webrtcbin + STUN officiel, branches de réception montées dynamiquement
+session.py    GstMediaSession(MediaSession) : GStreamer isolé dans un thread GLib
+selftest.py   preuve autonome : émetteur local -> GstMediaSession, sans téléphone
+```
+
+## Import
+
+Paquet implicite (aucun `__init__.py`) : `src/cast-service` doit être dans
+`sys.path`, puis `from media.session import GstMediaSession`. Les modules
+s'importent entre eux en relatif, donc l'import se fait toujours par le paquet
+`media`, jamais en important `session.py` directement.
+
+## Qualité (le levier n°1, §4.4)
+
+`quality.bitrate_range(w, h)` — seuils **stricts** (`>` sur le nombre de pixels) :
+
+| `w*h` | palier | min | max |
+|---|---|---|---|
+| ≤ 921 600 (≤ 1280×720) | `720p-` | 500 kbps | 2 000 kbps |
+| 921 601 … 2 073 600 | `1080p` | 10 000 kbps | 10 000 kbps |
+| 2 073 601 … 8 294 400 | `2K` | 10 000 kbps | 10 000 kbps |
+| > 8 294 400 | `4K+` | 3 000 kbps | 10 000 kbps |
+
+`quality.max_cast_frame_rate(...)` reproduit `GetMaxCastFrameRate` puis son
+décodage par l'appelant : codes 0..4 -> couples (120/120, 90/120, 120/90,
+60/120, 120/60), résultat = `min` des deux limites.
+
+L'encodeur distant est contraint par les attributs SDP de la section `m=video`
+(`sdp.inject_bitrate`) : `b=AS:<max>` et `a=x-google-min-bitrate` /
+`a=x-google-max-bitrate`. Côté officiel la même information passe par les
+`RtpParameters.encodings` du sender libwebrtc (§4.4) ; en réception pure nous
+n'avons pas de sender, l'attribut SDP est le seul canal disponible. Le plan de
+contrôle doit appeler `set_bitrate_range()` **avant** `create_offer()` /
+`create_answer()` : la plage est figée dans la description locale émise.
+
+## SDP
+
+* `m=audio` puis `m=video`, tous deux `a=recvonly` (ordre des transceivers de
+  `PCC/FUN_18044ebb0`) ; `sdp.validate_local_description()` refuse toute autre
+  forme avant l'envoi.
+* Codecs proposés : **H265, H264, VP8, VP9** (numéros de payload 96..99 fixés par
+  les caps du transceiver ; `a=rtpmap`/`a=fmtp` restent ceux de GStreamer).
+  H265 en tête : c'est le codec des captures réelles
+  (`odmf_sdp_answer_10nov_1206_h265.txt` : `H265/104`, `H264/101`, `VP8/97`).
+* `a=rtcp-fb:… nack pli` est émis par GStreamer : c'est ce qui autorise
+  `request_keyframe()`.
+
+## Threads
+
+GStreamer exige une boucle GLib ; le plan de contrôle tourne en asyncio. Tout
+GStreamer vit dans un thread dédié qui possède **son propre `GMainContext`** :
+
+* les méthodes publiques (`create_offer`, `set_remote_description`,
+  `add_remote_candidate`, `request_keyframe`, `set_bitrate_range`, `close`)
+  sont appelables depuis n'importe quel thread et **ne bloquent jamais** : elles
+  sont marshalées vers la boucle GLib par une source *idle* attachée au contexte
+  de la session ;
+* `on_local_description`, `on_local_candidate`, `on_stats`, `on_error` sont
+  réexpédiés vers la boucle asyncio par `call_soon_threadsafe` ;
+* `stats()` lit un instantané protégé par verrou (aucun appel GStreamer).
+
+Exception assumée : `pad-added` est traité **dans** le signal. webrtcbin pousse
+des données immédiatement après avoir émis `pad-added` ; monter la branche depuis
+une source *idle* (un tour de boucle plus tard) fait échouer le transport interne
+sur `not-linked` (mesuré). Le signal est émis par un thread GStreamer, donc la
+règle « aucun appel Gst depuis le thread asyncio » reste respectée.
+
+`close()` est non bloquant : il poste le démontage, change le pipeline à `NULL`,
+puis libère les références dans un thread séparé (le `dispose` de `webrtcbin`
+attend son thread interne : le faire depuis la boucle GLib la bloque).
+
+## Pipeline (`pipeline.py`)
+
+```
+webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun TURN)
+ ├─ H265 : rtph265depay ! h265parse ! libde265dec
+ ├─ H264 : rtph264depay ! h264parse ! openh264dec
+ ├─ VP8  : rtpvp8depay  ! vp8dec
+ ├─ VP9  : rtpvp9depay  ! vp9dec
+ │        ! glupload ! glcolorconvert ! glimagesink (sync=false, force-aspect-ratio=true)
+ └─ OPUS : rtpopusdepay ! opusdec ! audioconvert ! audioresample ! autoaudiosink
+```
+
+* `glupload` est **obligatoire** devant `glcolorconvert` : le décodeur sort en
+  mémoire système, `glcolorconvert` n'accepte que des caps GL (sans lui :
+  `impossible de connecter libde265dec0 à glcolorconvertelement0`, mesuré).
+* Les décodeurs matériels sont préférés **s'ils existent**
+  (`vah265dec`/`vah264dec` d'abord, puis `nvh265dec`/`nvh264dec`, puis
+  `vaapih265dec`/`vaapih264dec`) ; sur Fedora 44 ils ne sont pas enregistrés et
+  le repli logiciel `libde265dec` / `openh264dec` s'applique.
+* Repli de rendu : `sink="auto"` = GL si un affichage est présent, `waylandsink`
+  sinon, `fakesink` en dernier recours (`--sink fake` pour un test sans écran).
+* La branche audio n'est montée que si le téléphone envoie de l'audio (pad
+  `OPUS`).
+
+## `GstMediaSession` — écarts connus avec l'officiel
+
+| Sujet | Officiel | Ici |
+|---|---|---|
+| Réponse à une offre | générée implicitement par libwebrtc dans `SetRemoteDescription` | le plan de contrôle appelle `set_remote_description()` **puis** `create_answer()` |
+| Qui offre | `is_initiator` du bus (§3.3) | `on-negotiation-needed` est seulement tracé ; le plan de contrôle appelle `create_offer()` |
+| Plage de débit | `RtpParameters.encodings` du sender | `b=AS:` + `x-google-min/max-bitrate` dans le SDP |
+| Capacité matérielle | `support_h265_hardware_decoder` D3D11 | décodeur VA-API si présent, sinon logiciel ; `PC_HARDWARE_INFO.hardware_acceleration` doit être publié par le plan de contrôle |
+| SRTP désactivable (`ODMF-Srtp/Disabled/`) | field trial | non implémenté (DTLS-SRTP toujours actif) |
+| Extended Display (`cast_mode == 3`, vidéo seule) | pas de transceiver audio | `GstMediaSession(..., video_only=True)` |
+
+## Autotest
+
+```
+python3 src/cast-service/media/selftest.py --duration 10
+python3 src/cast-service/media/selftest.py --sink fake
+python3 src/cast-service/media/selftest.py --codec h264 \
+    --source .../captures/app_miroir_20261110_1435.mp4
+```
+
+Deux `webrtcbin` dans le même processus : l'émetteur (`filesrc ! qtdemux !
+h26Xparse ! rtph26Xpay`, audio d'appoint `audiotestsrc ! opusenc ! rtpopuspay`)
+offre, `GstMediaSession` répond en `recvonly`. La phase 1 imprime le SDP d'offre
+de notre session (avec les attributs de débit) ; la phase 2 échange SDP et
+candidats et mesure trames décodées / fps / résolution / codec, journalise la
+première trame audio décodée et les PLI reçus par l'émetteur après
+`request_keyframe()`.

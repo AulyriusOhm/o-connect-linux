@@ -22,14 +22,17 @@ import asyncio
 import base64
 import json
 import logging
+import socket
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from media.base import IceCandidate, MediaSession, MediaStats, SdpDescription
+from media import quality
 
-from . import commands, framing
+from . import commands, framing, timesync
 from .auth import Identity, encrypt, make_odmf_key
+from .timesync import TimeSyncServer
 
 KEEPALIVE_SECS = 20.0          # §2 keepalive : `{"cmd":"ping"}` / fenêtre pong 20 000 ms
 RETRY_SECS = 2.0               # `OnClose@180449ad0` : « retrying in 2 seconds »
@@ -71,6 +74,21 @@ class ControlConfig:
     shortcut_keys: dict = field(default_factory=dict)
     hardware_acceleration: bool = False    # §4.7 : sonde matérielle hors périmètre
     hardware_info: dict = field(default_factory=dict)   # corps §4.6a
+    timesync_port: int = 7238              # §5.9 : port de l'implémentation prouvée
+    timesync_enabled: bool = True           # `OMDF_TIMESYNC=0` chez l'implémentation prouvée
+    server_ip: str = ""                     # IP annoncée au téléphone ; vide = déduite du pair
+
+
+def _local_ip_towards(peer_ip: str) -> str:
+    """L'IP locale de l'interface qui joint ce pair (aucun paquet émis)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect((peer_ip, 9))
+        return sock.getsockname()[0]
+    except OSError:
+        return "0.0.0.0"
+    finally:
+        sock.close()
 
 
 class Link:
@@ -231,7 +249,29 @@ class CastSession:
                  f"bus audio={self.audio.tag} offre sur "
                  f"{'audio' if self.control is self.audio else 'vidéo'} "
                  f"(device {self.device_id})")
+        self.apply_bitrate_range()
         self.media.create_offer()
+
+    def apply_bitrate_range(self) -> None:
+        """`PeerConnectionClient::SetVideoResolutionAndBitrate` (spec §4.4).
+
+        La plage doit figurer dans NOTRE description locale (attributs `b=AS` +
+        `x-google-min/max-bitrate`), donc être posée avant `create_offer()` ou
+        `create_answer()`. Sans elle, l'encodeur du téléphone choisit seul son débit
+        — c'est exactement ce qui degradait le miroir (docs/DIAGNOSTIC-VIDEO.md).
+        """
+        width, height = self.server.cfg.width, self.server.cfg.height
+        if width <= 0 or height <= 0:
+            self.log(f"SetVideoResolutionAndBitrate: résolution inconnue "
+                     f"({width}x{height}), plage de débit non imposée — "
+                     f"/start_mirror doit précéder la connexion du téléphone")
+            return
+        rng = quality.bitrate_range(width, height)
+        self.log(f"SetVideoResolutionAndBitrate: {rng.tier} resolution "
+                 f"({width}x{height}, {rng.pixels} pixels), "
+                 f"min={rng.min_kbps} kbps, max={rng.max_kbps} kbps")
+        self.media.set_bitrate_range(rng.min_kbps, rng.max_kbps)
+
 
     # --- callbacks de la MediaSession (peuvent venir d'un autre thread) -----
     def _on_local_description(self, description: SdpDescription) -> None:
@@ -276,6 +316,7 @@ class CastSession:
         self.log(f"SDP {typ} reçu ({len(sdp)} o) sur {self.control.tag}")
         self.media.set_remote_description(self.remote_description)
         if typ == "offer":
+            self.apply_bitrate_range()
             self.media.create_answer()
 
     def on_candidate(self, body: dict) -> None:
@@ -366,6 +407,7 @@ class SignalingServer:
         self._server: Optional[asyncio.AbstractServer] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._bus_counter = 0
+        self._timesync: Optional[TimeSyncServer] = None
 
     # --- cycle de vie ------------------------------------------------------
     async def start(self) -> int:
@@ -615,8 +657,25 @@ class SignalingServer:
         sent = link.flush()
         self.log(f" PAIRED {link.tag} bus={link.bus_id} PairSuccess "
                  f"({sent} SDP en file vidés)")
+        self._timesync_announce(link)
         if session is not None and link is session.control:
             session.send_set_parameter("PairSuccess")
+
+    def _timesync_announce(self, link: Link) -> None:
+        """§5.9 : après `PairSuccess`, le PC annonce son serveur de temps.
+
+        L'implémentation prouvée démarre les écouteurs au premier appairage puis envoie
+        `TimeSyncServer` 0,5 s plus tard sur le socket appairé."""
+        if not self.cfg.timesync_enabled:
+            return
+        if self._timesync is None:
+            self._timesync = TimeSyncServer(self.cfg.timesync_port,
+                                            log=lambda m: self.log(m))
+            self._timesync.start()
+        ip = self.cfg.server_ip or _local_ip_towards(link.peer_ip)
+        body = timesync.announce_body(ip, self.cfg.timesync_port)
+        loop = asyncio.get_event_loop()
+        loop.call_later(0.5, lambda: link.send(body) if not link.closed else None)
 
     def _on_send(self, link: Link, body: dict) -> None:
         session = link.session

@@ -42,7 +42,6 @@ from .base import IceCandidate, MediaSession, MediaStats, SdpDescription  # noqa
 log = logging.getLogger(__name__)
 
 STATS_INTERVAL_MS = 1000
-TRANSACTION_TIMEOUT_S = 10.0
 
 _SDP_TYPES = {
     "offer": GstWebRTC.WebRTCSDPType.OFFER,
@@ -148,10 +147,11 @@ class GstMediaSession(MediaSession):
         self._state_lock = threading.Lock()
         self._bitrate: tuple[int, int] | None = None
         self._local_description_sent = False
-        self._pending_remote_candidates: list[IceCandidate] = []
+
 
         self._stats = MediaStats()
         self._frames = 0
+        self._audio_frames = 0
         self._frame_window = (0, 0.0)
         self._bytes_window: tuple[int, float] | None = None
         self._bitrate_kbps = 0.0
@@ -214,16 +214,16 @@ class GstMediaSession(MediaSession):
             return
         self._closing = True
         self._runner.post(self._shutdown)
-        self._runner.join(timeout=TRANSACTION_TIMEOUT_S)
-        if self._runner.is_alive():
-            log.error("thread GStreamer toujours vivant après close()")
 
     # --- thread GStreamer : mise en place ---------------------------------
     def _setup(self) -> None:
         self._pipeline, self._webrtc = gst_pipeline.create_pipeline(self._name, self._stun_server)
-        self._webrtc.connect("on-negotiation-needed", self._on_negotiation_needed)
-        self._webrtc.connect("on-ice-candidate", self._on_ice_candidate)
-        self._webrtc.connect("pad-added", self._on_pad_added)
+        gst_pipeline.wire_signals(
+            self._webrtc,
+            on_negotiation_needed=self._on_negotiation_needed,
+            on_ice_candidate=self._on_ice_candidate,
+            on_pad_added=self._on_pad_added,
+        )
         self._webrtc.connect("notify::connection-state", self._on_connection_state)
         self._webrtc.connect("notify::ice-connection-state", self._on_ice_connection_state)
 
@@ -360,12 +360,12 @@ class GstMediaSession(MediaSession):
             log.warning("request_keyframe: événement GstForceKeyUnit refusé par webrtcbin")
 
     # --- signaux GStreamer -------------------------------------------------
-    def _on_negotiation_needed(self, webrtc: Gst.Element) -> None:
+    def _on_negotiation_needed(self) -> None:
         # L'officiel n'offre que si le bus est initiateur (bus+0x38, §3.3) : c'est le
         # plan de contrôle qui appelle create_offer(). Ici on ne fait que tracer.
         log.debug("on-negotiation-needed")
 
-    def _on_ice_candidate(self, webrtc: Gst.Element, mlineindex: int, candidate: str) -> None:
+    def _on_ice_candidate(self, mlineindex: int, candidate: str) -> None:
         self._runner.post(lambda: self._emit_local_candidate(mlineindex, candidate))
 
     def _emit_local_candidate(self, mlineindex: int, candidate: str) -> None:
@@ -380,8 +380,11 @@ class GstMediaSession(MediaSession):
             return ""
         return transceiver.get_property("mid") or ""
 
-    def _on_pad_added(self, webrtc: Gst.Element, pad: Gst.Pad) -> None:
-        self._runner.post(lambda: self._attach_pad(pad))
+    def _on_pad_added(self, pad: Gst.Pad) -> None:
+        # webrtcbin pousse des données juste après `pad-added` : la branche doit être
+        # liée dans le signal, sinon le transport interne s'arrête sur « not-linked ».
+        # Le callback est émis par un thread GStreamer, jamais par la boucle asyncio.
+        self._attach_pad(pad)
 
     def _attach_pad(self, pad: Gst.Pad) -> None:
         if self._pipeline is None or pad.get_direction() != Gst.PadDirection.SRC:
@@ -395,6 +398,9 @@ class GstMediaSession(MediaSession):
             branch = gst_pipeline.build_audio_branch(self._sink)
             gst_pipeline.attach(self._pipeline, pad, branch)
             self._audio_branch = branch
+            branch.decoder.get_static_pad("src").add_probe(
+                Gst.PadProbeType.BUFFER, self._on_decoded_audio, None
+            )
             return
         branch = gst_pipeline.build_video_branch(codec, self._sink)
         gst_pipeline.attach(self._pipeline, pad, branch)
@@ -419,6 +425,14 @@ class GstMediaSession(MediaSession):
                     with self._state_lock:
                         self._width = int(width)
                         self._height = int(height)
+        return Gst.PadProbeReturn.OK
+
+    def _on_decoded_audio(self, pad: Gst.Pad, info, user_data=None) -> Gst.PadProbeReturn:
+        with self._state_lock:
+            self._audio_frames += 1
+            premiere = self._audio_frames == 1
+        if premiere:
+            log.info("première trame audio décodée (OPUS -> PCM)")
         return Gst.PadProbeReturn.OK
 
     def _on_connection_state(self, webrtc: Gst.Element, *args) -> None:
@@ -494,7 +508,11 @@ class GstMediaSession(MediaSession):
         lost = 0
         rtt_ms = 0.0
         for index in range(stats.n_fields()):
-            value = stats.get_value(stats.nth_field_name(index))
+            try:
+                value = stats.get_value(stats.nth_field_name(index))
+            except TypeError:
+                # champs GstValueList : sans intérêt pour les compteurs cherchés
+                continue
             if not isinstance(value, Gst.Structure):
                 continue
             if value.has_field("bytes-received"):

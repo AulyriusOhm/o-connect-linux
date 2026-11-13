@@ -68,25 +68,37 @@ class Sender:
         self.parser = _make(parser_name)
         self.payloader = _make(payloader_name, **{"config-interval": -1})
         self.queue = _make("queue")
-        for element in (self.filesrc, self.demux, self.parser, self.payloader, self.queue):
+        self.clock = _make("identity", sync=True)
+        for element in (self.filesrc, self.demux, self.parser, self.payloader, self.queue, self.clock):
             self.pipeline.add(element)
         self.filesrc.link(self.demux)
         self.demux.connect("pad-added", self._on_demux_pad)
         self.parser.link(self.payloader)
-        self.payloader.link(self.queue)
+        self.payloader.link(self.clock)
+        self.clock.link(self.queue)
 
-        # Le téléphone offre toujours audio puis vidéo (§3.2) : on reproduit l'ordre.
-        self.webrtc.emit(
-            "add-transceiver",
-            GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY,
-            sdp_tools.audio_codec_preferences(),
+        # Le téléphone envoie l'audio puis la vidéo (§3.2) : on reproduit l'ordre.
+        self.audio = Gst.parse_bin_from_description(
+            "audiotestsrc is-live=true wave=silence ! audio/x-raw,rate=48000,channels=2 "
+            "! opusenc ! rtpopuspay ! queue",
+            True,
         )
+        self.pipeline.add(self.audio)
+        self.audiopad = self.webrtc.request_pad_simple("sink_%u")
+        self.audiopad.get_property("transceiver").set_property(
+            "direction", GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY
+        )
+        self.audio.get_static_pad("src").link(self.audiopad)
+
         self.sinkpad = self.webrtc.request_pad_simple("sink_%u")
         self.sinkpad.get_property("transceiver").set_property(
             "direction", GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY
         )
         self.queue.get_static_pad("src").link(self.sinkpad)
-        print(f"émetteur: {parser_name} -> {payloader_name} (encoding {encoding}), transceiver sendonly")
+        print(
+            f"émetteur: opusenc->rtpopuspay sur {self.audiopad.get_name()}, "
+            f"{parser_name}->{payloader_name} (encoding {encoding}) sur {self.sinkpad.get_name()}"
+        )
 
         self.webrtc.connect("on-negotiation-needed", self._on_negotiation_needed)
         self.webrtc.connect("on-ice-candidate", self._on_ice_candidate)
@@ -120,8 +132,10 @@ class Sender:
             reply = promise.get_reply()
             if reply is None:
                 return
-            valeur = _stat_value(reply, "recv-pli-count")
+            valeur = _stat_max(reply, "recv-pli-count")
             compteur["pli"] = int(valeur) if valeur is not None else 0
+            compteur["brut"] = reply.to_string()
+            self._keep_alive.append(reply)
 
         self.webrtc.emit("get-stats", None, Gst.Promise.new_with_change_func(on_stats, None, None))
         return compteur
@@ -167,18 +181,22 @@ def _make(factory: str, **properties) -> Gst.Element:
     return element
 
 
-def _stat_value(structure: Gst.Structure, field: str, depth: int = 0):
+def _stat_max(structure: Gst.Structure, field: str, depth: int = 0):
+    """Maximum d'un champ réparti sur plusieurs flux (audio + vidéo)."""
+    valeurs = []
     if structure.has_field(field):
-        return structure.get_value(field)
-    if depth >= 3:
-        return None
-    for index in range(structure.n_fields()):
-        value = structure.get_value(structure.nth_field_name(index))
-        if isinstance(value, Gst.Structure):
-            trouve = _stat_value(value, field, depth + 1)
-            if trouve is not None:
-                return trouve
-    return None
+        valeurs.append(structure.get_value(field))
+    if depth < 6:
+        for index in range(structure.n_fields()):
+            try:
+                value = structure.get_value(structure.nth_field_name(index))
+            except TypeError:
+                continue
+            if isinstance(value, Gst.Structure):
+                trouve = _stat_max(value, field, depth + 1)
+                if trouve is not None:
+                    valeurs.append(trouve)
+    return max(valeurs) if valeurs else None
 
 
 class Loopback:
@@ -238,6 +256,8 @@ class Loopback:
             sink=self.args.sink,
             name="odmf-cast",
         )
+        plage = quality.bitrate_range(self.args.width, self.args.height)
+        self.receiver.set_bitrate_range(plage.min_kbps, plage.max_kbps)
 
         premiere_trame = asyncio.Event()
         debut = time.monotonic()
@@ -299,11 +319,15 @@ async def amain(args) -> int:
     pli = {}
     if boucle.sender is not None:
         compteur = boucle.sender.fetch_pli_count()
-        for _ in range(20):
+        for _ in range(100):
             if compteur["pli"] is not None:
                 break
             await asyncio.sleep(0.05)
         pli = compteur
+        if args.verbose and pli.get("brut"):
+            brut = pli["brut"]
+            position = brut.find("pli-count")
+            print("stats émetteur (extrait):", brut[max(0, position - 80):position + 80])
 
     print("\n=== RÉSULTATS ===")
     print(f"trames décodées : {stats.frames}")

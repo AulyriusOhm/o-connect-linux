@@ -107,10 +107,14 @@ class CastClient:
         on_event: Optional[Callable[[str, dict], None]] = None,
         log: Optional[Callable[[str], None]] = None,
         python: Optional[str] = None,
+        service_log: Optional[str] = os.environ.get("CAST_SERVICE_LOG", "/tmp/cast-service.log"),
     ) -> None:
         self.on_event = on_event or (lambda event, body: None)
         self.log = log or (lambda line: print(f"[cast-client] {line}", flush=True))
         self.python = python or sys.executable
+        # Le stdout du service part dans un FICHIER (jamais un PIPE non lu : le service
+        # se bloquerait une fois le tampon plein, et ses journaux sont indispensables).
+        self.service_log = service_log
         self.proc: Optional[subprocess.Popen] = None
         self.service_ready = False
         self.hardware_synced = False
@@ -135,15 +139,21 @@ class CastClient:
     def _spawn(self, argv: tuple[str, ...]) -> None:
         env = dict(os.environ)
         env.setdefault("PYTHONPATH", str(SERVICE_ROOT))
+        sink = subprocess.DEVNULL
+        if self.service_log:
+            sink = open(self.service_log, "a", buffering=1, encoding="utf-8")
+            sink.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} "
+                       f"argv={list(argv)} =====\n")
         self.proc = subprocess.Popen(
             [self.python, "-m", "main", *argv],
             cwd=str(SERVICE_ROOT),
             env=env,
-            stdout=subprocess.PIPE,
+            stdout=sink,
             stderr=subprocess.STDOUT,
             text=True,
         )
-        self.log(f"cast-service lancé (pid {self.proc.pid}, argv {list(argv)})")
+        self.log(f"cast-service lancé (pid {self.proc.pid}, argv {list(argv)}, "
+                 f"journal {self.service_log or 'ignoré'})")
 
     async def stop(self) -> None:
         for task in (self._read_task, self._task):

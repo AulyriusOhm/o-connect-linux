@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from typing import Callable
 
 import gi
 
@@ -118,6 +119,19 @@ def codec_from_caps(caps: Gst.Caps | None) -> str | None:
     if media == "audio" and encoding == "OPUS":
         return "OPUS"
     return None
+
+
+def wire_signals(
+    webrtc: Gst.Element,
+    *,
+    on_negotiation_needed: Callable[[], None],
+    on_ice_candidate: Callable[[int, str], None],
+    on_pad_added: Callable[[Gst.Pad], None],
+) -> None:
+    """Câble les trois signaux du plan média ; les signatures GStreamer restent ici."""
+    webrtc.connect("on-negotiation-needed", lambda *_: on_negotiation_needed())
+    webrtc.connect("on-ice-candidate", lambda _w, mline, cand: on_ice_candidate(int(mline), cand))
+    webrtc.connect("pad-added", lambda _w, pad: on_pad_added(pad))
 
 
 def build_video_branch(codec: str, sink: str = "auto") -> Branch:
