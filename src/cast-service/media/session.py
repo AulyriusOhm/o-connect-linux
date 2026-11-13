@@ -1,0 +1,545 @@
+"""Session média GStreamer : implémentation de `media.base.MediaSession`.
+
+Frontière des boucles d'événements : GStreamer exige une boucle GLib, le plan de
+contrôle tourne dans une boucle asyncio. Tout GStreamer est donc confiné dans un
+thread dédié qui possède **son propre** `GMainContext` :
+
+* les méthodes publiques sont appelables depuis n'importe quel thread et ne
+  bloquent jamais : chaque commande est marshalée vers la boucle GLib par une
+  source *idle* attachée au contexte de la session ;
+* les signaux GStreamer (`on-negotiation-needed`, `on-ice-candidate`,
+  `pad-added`) et les réponses de `Gst.Promise` sont réexpédiés sur ce même
+  contexte avant de toucher au pipeline ;
+* les callbacks du plan de contrôle repartent par `asyncio.call_soon_threadsafe`.
+
+Aucun appel GStreamer n'a lieu depuis le thread asyncio.
+
+Répartition officielle reproduite (`docs/ODMF-SINK-SPEC.md` §3.2) : un seul
+`webrtcbin`, un transceiver audio `recvonly` puis un transceiver vidéo `recvonly`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import gc
+import logging
+import threading
+import time
+from typing import Callable, Optional
+
+import gi
+
+gi.require_version("Gst", "1.0")
+gi.require_version("GstWebRTC", "1.0")
+gi.require_version("GstSdp", "1.0")
+from gi.repository import GLib, Gst, GstSdp, GstWebRTC  # noqa: E402
+
+from . import pipeline as gst_pipeline  # noqa: E402
+from . import sdp as sdp_tools  # noqa: E402
+from .base import IceCandidate, MediaSession, MediaStats, SdpDescription  # noqa: E402
+
+log = logging.getLogger(__name__)
+
+STATS_INTERVAL_MS = 1000
+TRANSACTION_TIMEOUT_S = 10.0
+
+_SDP_TYPES = {
+    "offer": GstWebRTC.WebRTCSDPType.OFFER,
+    "answer": GstWebRTC.WebRTCSDPType.ANSWER,
+}
+
+
+class _GstRunner(threading.Thread):
+    """Thread GLib de la session : unique propriétaire du pipeline."""
+
+    def __init__(self, session: "GstMediaSession") -> None:
+        super().__init__(name="gst-media", daemon=True)
+        self._session = session
+        self._main_context = GLib.MainContext.new()
+        self._loop = GLib.MainLoop.new(self._main_context, False)
+        self._lock = threading.Lock()
+        self._pending: list[Callable[[], None]] = []
+        self._ready = False
+        self._stopped = False
+
+    def run(self) -> None:
+        Gst.init(None)
+        self._main_context.push_thread_default()
+        try:
+            self._session._setup()
+        except Exception as exc:  # noqa: BLE001 - remonté au plan de contrôle
+            self._session._fail(f"initialisation du pipeline: {exc}")
+            with self._lock:
+                self._ready = True
+            self._loop.quit()
+            return
+        with self._lock:
+            self._ready = True
+            pending, self._pending = self._pending, []
+        for commande in pending:
+            self._attach_idle(commande)
+        self._loop.run()
+
+    def post(self, command: Callable[[], None]) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            if not self._ready:
+                self._pending.append(command)
+                return
+        self._attach_idle(command)
+
+    def add_timeout(self, interval_ms: int, callback: Callable[[], bool]) -> GLib.Source:
+        source = GLib.timeout_source_new(interval_ms)
+        source.set_callback(self._invoke_repeating, callback)
+        source.attach(self._main_context)
+        return source
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+        self._loop.quit()
+
+    def _attach_idle(self, command: Callable[[], None]) -> None:
+        source = GLib.idle_source_new()
+        source.set_callback(self._invoke_once, command)
+        source.attach(self._main_context)
+
+    def _invoke_once(self, command: Callable[[], None]) -> bool:
+        try:
+            command()
+        except Exception as exc:  # noqa: BLE001
+            self._session._fail(f"commande GStreamer: {exc}")
+        return GLib.SOURCE_REMOVE
+
+    def _invoke_repeating(self, callback: Callable[[], bool]) -> bool:
+        try:
+            return bool(callback())
+        except Exception as exc:  # noqa: BLE001
+            self._session._fail(f"minuterie GStreamer: {exc}")
+            return GLib.SOURCE_REMOVE
+
+
+class GstMediaSession(MediaSession):
+    """Une session de miroir : un `webrtcbin`, audio + vidéo `recvonly`."""
+
+    def __init__(
+        self,
+        on_local_description: Callable[[SdpDescription], None],
+        on_local_candidate: Callable[[IceCandidate], None],
+        on_stats: Optional[Callable[[MediaStats], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+        stun_server: str = gst_pipeline.STUN_SERVER,
+        sink: str = "auto",
+        name: str = "odmf-cast",
+        video_only: bool = False,
+    ) -> None:
+        super().__init__(on_local_description, on_local_candidate, on_stats, on_error)
+        self._loop = loop or _running_loop()
+        self._stun_server = stun_server
+        self._sink = sink
+        self._name = name
+        # §3.2 : cast_mode == 3 (Extended Display) n'ajoute que la vidéo.
+        self._video_only = video_only
+
+        self._state_lock = threading.Lock()
+        self._bitrate: tuple[int, int] | None = None
+        self._local_description_sent = False
+        self._pending_remote_candidates: list[IceCandidate] = []
+
+        self._stats = MediaStats()
+        self._frames = 0
+        self._frame_window = (0, 0.0)
+        self._bytes_window: tuple[int, float] | None = None
+        self._bitrate_kbps = 0.0
+        self._width = 0
+        self._height = 0
+        self._codec = ""
+        self._dropped = 0
+        self._rtt_ms = 0.0
+
+        self._pipeline: Gst.Pipeline | None = None
+        self._webrtc: Gst.Element | None = None
+        self._stats_source: GLib.Source | None = None
+        self._bus: Gst.Bus | None = None
+        self._video_pad: Gst.Pad | None = None
+        self._video_branch: gst_pipeline.Branch | None = None
+        self._audio_branch: gst_pipeline.Branch | None = None
+        self._closing = False
+
+        self._runner = _GstRunner(self)
+        self._runner.start()
+
+    # --- interface MediaSession -------------------------------------------
+    def create_offer(self) -> None:
+        self._runner.post(self._create_offer)
+
+    def create_answer(self) -> None:
+        self._runner.post(self._create_answer)
+
+    def set_remote_description(self, description: SdpDescription) -> None:
+        self._runner.post(lambda: self._set_remote_description(description))
+
+    def add_remote_candidate(self, candidate: IceCandidate) -> None:
+        if not candidate.candidate:
+            return
+        self._runner.post(lambda: self._add_remote_candidate(candidate))
+
+    def set_bitrate_range(self, min_kbps: int, max_kbps: int) -> None:
+        if min_kbps < 1 or max_kbps < 1 or min_kbps > max_kbps:
+            raise ValueError(f"plage de débit invalide: {min_kbps}..{max_kbps} kbps")
+        with self._state_lock:
+            self._bitrate = (int(min_kbps), int(max_kbps))
+            deja_envoye = self._local_description_sent
+        if deja_envoye:
+            log.warning(
+                "set_bitrate_range(%d, %d): SDP local déjà émis, la plage ne vaudra "
+                "que pour la prochaine description",
+                min_kbps,
+                max_kbps,
+            )
+
+    def request_keyframe(self) -> None:
+        self._runner.post(self._request_keyframe)
+
+    def stats(self) -> MediaStats:
+        with self._state_lock:
+            return dataclasses.replace(self._stats)
+
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._runner.post(self._shutdown)
+        self._runner.join(timeout=TRANSACTION_TIMEOUT_S)
+        if self._runner.is_alive():
+            log.error("thread GStreamer toujours vivant après close()")
+
+    # --- thread GStreamer : mise en place ---------------------------------
+    def _setup(self) -> None:
+        self._pipeline, self._webrtc = gst_pipeline.create_pipeline(self._name, self._stun_server)
+        self._webrtc.connect("on-negotiation-needed", self._on_negotiation_needed)
+        self._webrtc.connect("on-ice-candidate", self._on_ice_candidate)
+        self._webrtc.connect("pad-added", self._on_pad_added)
+        self._webrtc.connect("notify::connection-state", self._on_connection_state)
+        self._webrtc.connect("notify::ice-connection-state", self._on_ice_connection_state)
+
+        direction = GstWebRTC.WebRTCRTPTransceiverDirection.RECVONLY
+        if not self._video_only:
+            self._webrtc.emit("add-transceiver", direction, sdp_tools.audio_codec_preferences())
+        self._webrtc.emit("add-transceiver", direction, sdp_tools.video_codec_preferences())
+
+        self._bus = self._pipeline.get_bus()
+        self._stats_source = self._runner.add_timeout(STATS_INTERVAL_MS, self._tick)
+        self._pipeline.set_state(Gst.State.PLAYING)
+        log.info("pipeline prêt (stun=%s, sink=%s)", self._stun_server, self._sink)
+
+    def _shutdown(self) -> None:
+        if self._stats_source is not None:
+            self._stats_source.destroy()
+            self._stats_source = None
+        self._drain_bus()
+        self._bus = None
+        pipeline, self._pipeline = self._pipeline, None
+        webrtc, self._webrtc = self._webrtc, None
+        self._video_pad = None
+        if pipeline is not None:
+            pipeline.set_state(Gst.State.NULL)
+        log.info("session média fermée")
+        threading.Thread(
+            name="gst-release",
+            target=self._release,
+            args=(pipeline, webrtc),
+            daemon=True,
+        ).start()
+
+    def _release(self, pipeline, webrtc) -> None:
+        """Détruit le pipeline hors du contexte GLib : le dispose de `webrtcbin`
+        attend la fin de son thread interne, qui a besoin que le contexte tourne."""
+        self._video_branch = None
+        self._audio_branch = None
+        del pipeline, webrtc
+        gc.collect()
+        self._runner.stop()
+
+    # --- négociation -------------------------------------------------------
+    def _create_offer(self) -> None:
+        if self._webrtc is None:
+            return
+        self._webrtc.emit(
+            "create-offer",
+            None,
+            Gst.Promise.new_with_change_func(self._on_offer_created, None, None),
+        )
+
+    def _create_answer(self) -> None:
+        if self._webrtc is None:
+            return
+        self._webrtc.emit(
+            "create-answer",
+            None,
+            Gst.Promise.new_with_change_func(self._on_answer_created, None, None),
+        )
+
+    def _on_offer_created(self, promise: Gst.Promise, *args) -> None:
+        reply = promise.get_reply()
+        if reply is None:
+            self._fail("create-offer: aucune réponse de webrtcbin")
+            return
+        description = reply.get_value("offer")
+        self._runner.post(lambda: self._apply_local_description(description, "offer", reply))
+
+    def _on_answer_created(self, promise: Gst.Promise, *args) -> None:
+        reply = promise.get_reply()
+        if reply is None:
+            self._fail("create-answer: aucune réponse de webrtcbin")
+            return
+        description = reply.get_value("answer")
+        self._runner.post(lambda: self._apply_local_description(description, "answer", reply))
+
+    def _apply_local_description(self, description, typ: str, keep_alive) -> None:
+        if self._webrtc is None:
+            return
+        tuned, message = self._tune(description.sdp.as_text())
+        sdp_tools.validate_local_description(tuned)
+        local = GstWebRTC.WebRTCSessionDescription.new(_SDP_TYPES[typ], message)
+        self._webrtc.emit("set-local-description", local, Gst.Promise.new())
+        with self._state_lock:
+            self._local_description_sent = True
+        self._dispatch(self.on_local_description, SdpDescription(sdp=tuned, typ=typ))
+
+    def _tune(self, sdp: str) -> tuple[str, GstSdp.SDPMessage]:
+        with self._state_lock:
+            plage = self._bitrate
+        if plage is None:
+            log.info("SDP local: aucune plage de débit imposée (set_bitrate_range non appelé)")
+            tuned = sdp
+        else:
+            tuned = sdp_tools.inject_bitrate(sdp, plage[0], plage[1])
+        resultat, message = GstSdp.SDPMessage.new_from_text(tuned)
+        if resultat != GstSdp.SDPResult.OK:
+            raise RuntimeError(f"SDP local illisible après retouche: {resultat}")
+        return tuned, message
+
+    def _set_remote_description(self, description: SdpDescription) -> None:
+        if self._webrtc is None:
+            return
+        if description.typ not in _SDP_TYPES:
+            raise ValueError(f"type de description inconnu: {description.typ}")
+        resultat, message = GstSdp.SDPMessage.new_from_text(description.sdp)
+        if resultat != GstSdp.SDPResult.OK:
+            self._fail(f"set_remote_description: SDP distant illisible ({resultat})")
+            return
+        remote = GstWebRTC.WebRTCSessionDescription.new(_SDP_TYPES[description.typ], message)
+        self._webrtc.emit(
+            "set-remote-description",
+            remote,
+            Gst.Promise.new_with_change_func(self._on_remote_description_set, None, None),
+        )
+
+    def _on_remote_description_set(self, promise: Gst.Promise, *args) -> None:
+        log.debug("set-remote-description appliquée (réponse: %s)", promise.get_reply())
+
+    def _add_remote_candidate(self, candidate: IceCandidate) -> None:
+        if self._webrtc is None:
+            return
+        self._webrtc.emit("add-ice-candidate", int(candidate.index), candidate.candidate)
+
+    def _request_keyframe(self) -> None:
+        pad = self._video_pad
+        if pad is None:
+            log.warning("request_keyframe: aucune piste vidéo reçue")
+            return
+        evenement = Gst.Event.new_custom(
+            Gst.EventType.CUSTOM_UPSTREAM, Gst.Structure.new_empty("GstForceKeyUnit")
+        )
+        if not pad.send_event(evenement):
+            log.warning("request_keyframe: événement GstForceKeyUnit refusé par webrtcbin")
+
+    # --- signaux GStreamer -------------------------------------------------
+    def _on_negotiation_needed(self, webrtc: Gst.Element) -> None:
+        # L'officiel n'offre que si le bus est initiateur (bus+0x38, §3.3) : c'est le
+        # plan de contrôle qui appelle create_offer(). Ici on ne fait que tracer.
+        log.debug("on-negotiation-needed")
+
+    def _on_ice_candidate(self, webrtc: Gst.Element, mlineindex: int, candidate: str) -> None:
+        self._runner.post(lambda: self._emit_local_candidate(mlineindex, candidate))
+
+    def _emit_local_candidate(self, mlineindex: int, candidate: str) -> None:
+        mid = self._mid_for(mlineindex)
+        self._dispatch(self.on_local_candidate, IceCandidate(mid=mid, index=mlineindex, candidate=candidate))
+
+    def _mid_for(self, mlineindex: int) -> str:
+        if self._webrtc is None:
+            return ""
+        transceiver = self._webrtc.emit("get-transceiver", mlineindex)
+        if transceiver is None:
+            return ""
+        return transceiver.get_property("mid") or ""
+
+    def _on_pad_added(self, webrtc: Gst.Element, pad: Gst.Pad) -> None:
+        self._runner.post(lambda: self._attach_pad(pad))
+
+    def _attach_pad(self, pad: Gst.Pad) -> None:
+        if self._pipeline is None or pad.get_direction() != Gst.PadDirection.SRC:
+            return
+        caps = pad.get_current_caps() or pad.query_caps(None)
+        codec = gst_pipeline.codec_from_caps(caps)
+        if codec is None:
+            log.warning("pad entrant ignoré: %s", caps.to_string() if caps else "sans caps")
+            return
+        if codec == "OPUS":
+            branch = gst_pipeline.build_audio_branch(self._sink)
+            gst_pipeline.attach(self._pipeline, pad, branch)
+            self._audio_branch = branch
+            return
+        branch = gst_pipeline.build_video_branch(codec, self._sink)
+        gst_pipeline.attach(self._pipeline, pad, branch)
+        self._video_branch = branch
+        self._video_pad = pad
+        decoder_pad = branch.decoder.get_static_pad("src")
+        decoder_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_decoded_buffer, None)
+        with self._state_lock:
+            self._codec = codec
+
+    def _on_decoded_buffer(self, pad: Gst.Pad, info, user_data=None) -> Gst.PadProbeReturn:
+        with self._state_lock:
+            self._frames += 1
+            need_dims = self._width == 0
+        if need_dims:
+            caps = pad.get_current_caps()
+            if caps is not None and caps.get_size() > 0:
+                structure = caps.get_structure(0)
+                if structure.has_field("width") and structure.has_field("height"):
+                    _, width = structure.get_int("width")
+                    _, height = structure.get_int("height")
+                    with self._state_lock:
+                        self._width = int(width)
+                        self._height = int(height)
+        return Gst.PadProbeReturn.OK
+
+    def _on_connection_state(self, webrtc: Gst.Element, *args) -> None:
+        etat = webrtc.get_property("connection-state")
+        log.info("connection-state: %s", etat)
+        if etat == GstWebRTC.WebRTCPeerConnectionState.FAILED:
+            self._fail("connexion WebRTC en échec")
+
+    def _on_ice_connection_state(self, webrtc: Gst.Element, *args) -> None:
+        log.info("ice-connection-state: %s", webrtc.get_property("ice-connection-state"))
+
+    def _drain_bus(self) -> None:
+        """Le bus est vidé par la minuterie : il vit sur le contexte GLib de la session."""
+        if self._bus is None:
+            return
+        while True:
+            message = self._bus.pop()
+            if message is None:
+                return
+            self._on_bus_message(message)
+
+    def _on_bus_message(self, message: Gst.Message) -> None:
+        if message.type == Gst.MessageType.ERROR:
+            erreur, debug = message.parse_error()
+            details = f"{erreur.message} ({message.src.get_name()}: {debug})" if debug else erreur.message
+            log.error("bus: %s", details)
+            self._dispatch(self.on_error, details)
+        elif message.type == Gst.MessageType.EOS:
+            log.info("bus: EOS")
+        elif message.type == Gst.MessageType.WARNING:
+            avertissement, debug = message.parse_warning()
+            log.warning("bus: %s (%s)", avertissement.message, debug)
+
+    # --- statistiques ------------------------------------------------------
+    def _tick(self) -> bool:
+        now = time.monotonic()
+        with self._state_lock:
+            frames = self._frames
+            previous_frames, previous_time = self._frame_window
+            self._frame_window = (frames, now)
+            snapshot = MediaStats(
+                width=self._width,
+                height=self._height,
+                codec=self._codec,
+                bitrate_kbps=self._bitrate_kbps,
+                frames=frames,
+                dropped=self._dropped,
+                rtt_ms=self._rtt_ms,
+            )
+        ecoule = now - previous_time
+        if previous_time and ecoule > 0:
+            snapshot.fps = (frames - previous_frames) / ecoule
+        with self._state_lock:
+            self._stats = snapshot
+        self._dispatch(self.on_stats, snapshot)
+        self._drain_bus()
+        if self._webrtc is not None:
+            self._webrtc.emit(
+                "get-stats",
+                None,
+                Gst.Promise.new_with_change_func(self._on_webrtc_stats, None, None),
+            )
+        return True
+
+    def _on_webrtc_stats(self, promise: Gst.Promise, *args) -> None:
+        reply = promise.get_reply()
+        if reply is None:
+            return
+        self._runner.post(lambda: self._apply_webrtc_stats(reply))
+
+    def _apply_webrtc_stats(self, stats: Gst.Structure) -> None:
+        bytes_received = None
+        lost = 0
+        rtt_ms = 0.0
+        for index in range(stats.n_fields()):
+            value = stats.get_value(stats.nth_field_name(index))
+            if not isinstance(value, Gst.Structure):
+                continue
+            if value.has_field("bytes-received"):
+                bytes_received = int(value.get_value("bytes-received"))
+                if value.has_field("packets-lost"):
+                    lost = max(lost, int(value.get_value("packets-lost")))
+            if value.has_field("round-trip-time"):
+                rtt_ms = float(value.get_value("round-trip-time")) * 1000.0
+
+        maintenant = time.monotonic()
+        with self._state_lock:
+            self._dropped = lost
+            self._rtt_ms = rtt_ms
+            if bytes_received is not None:
+                if self._bytes_window is None:
+                    self._bytes_window = (bytes_received, maintenant)
+                else:
+                    octets, instant = self._bytes_window
+                    ecoule = maintenant - instant
+                    if ecoule > 0:
+                        self._bitrate_kbps = (bytes_received - octets) * 8 / 1000.0 / ecoule
+                    self._bytes_window = (bytes_received, maintenant)
+
+    # --- plomberie ---------------------------------------------------------
+    def _dispatch(self, callback: Callable, *args) -> None:
+        loop = self._loop
+
+        def invoquer() -> None:
+            try:
+                callback(*args)
+            except Exception:  # noqa: BLE001 - le plan de contrôle ne doit pas casser la session
+                log.exception("callback du plan de contrôle en échec")
+
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(invoquer)
+        else:
+            invoquer()
+
+    def _fail(self, message: str) -> None:
+        log.error("%s", message)
+        self._dispatch(self.on_error, message)
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None

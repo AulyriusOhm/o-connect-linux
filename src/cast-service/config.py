@@ -1,0 +1,169 @@
+"""Configuration de cast-service : chemins IPC, port de signalisation, fabrique média.
+
+Chaque valeur non prouvée par docs/ porte sa référence (`ODMF-SINK-SPEC.md §8` pour
+les inconnues du protocole, `NATIFS-CONTRATS.md §7` pour celles du portage).
+"""
+
+from __future__ import annotations
+
+import importlib
+import os
+from typing import Callable, Optional
+
+from media.base import IceCandidate, MediaSession, MediaStats, SdpDescription
+
+from odmf.signaling import ControlConfig
+
+SERVICE_NAME = "cast-service"
+
+# --- transports locaux (NATIFS-CONTRATS §2.1 et §2.3) -----------------------
+# Officiel : `\\.\pipe\castipc` (Windows) / `/tmp/oplus-cast-ipc` (macOS).
+# Le portage Linux reprend exactement le chemin macOS.
+IPC_SOCKET = os.environ.get("CAST_IPC_SOCKET", "/tmp/oplus-cast-ipc")
+# Équivalent de `\\.\pipe\castevent` : le pipe des événements `cast_callback`.
+EVENT_SOCKET = os.environ.get("CAST_EVENT_SOCKET", "/tmp/oplus-cast-event")
+
+# --- signalisation ODMF -----------------------------------------------------
+# 7236 : valeur du reverse côté téléphone (odmf_server.py). `odmf.dll` n'a AUCUN port
+# par défaut (ODMF-SINK-SPEC §8.1) : c'est l'application qui le choisit et le publie
+# avec l'auth info. Non prouvé côté PC, donc configurable.
+SIGNALING_PORT = int(os.environ.get("CAST_SIGNALING_PORT", "7236"))
+# Le téléphone se connecte par le réseau local ; l'adresse par laquelle le PC se joint
+# lui-même n'est pas résolue (§8.2). On écoute sur toutes les interfaces.
+SIGNALING_HOST = os.environ.get("CAST_SIGNALING_HOST", "0.0.0.0")
+
+# Identité ODMF persistante : l'id et la clé publique sont publiés hors bande, ils
+# doivent survivre au redémarrage (`GetAuthInfo`, §2.2).
+IDENTITY_KEY_PATH = os.environ.get("CAST_IDENTITY_KEY", "/tmp/oplus-cast-identity.pem")
+IDENTITY_ID_PATH = os.environ.get("CAST_IDENTITY_ID", "/tmp/oplus-cast-identity.id")
+
+LOG_LEVEL = os.environ.get("CAST_LOG_LEVEL", "INFO")
+
+# --- plan de contrôle -------------------------------------------------------
+# Le fps transmis à StartClient est plafonné par l'UI via GetMaxCastFrameRate
+# (§4.7 : 60/90/120). Le plan de contrôle n'a pas cette sonde : 60 est le plancher
+# prouvé de la table, et `/start_mirror` ne transporte aucun fps (§4.3).
+DEFAULT_FPS = int(os.environ.get("CAST_DEFAULT_FPS", "60"))
+# §4.2 : les clés sont prouvées, les valeurs par défaut ne le sont pas.
+ROTATES_WITH_CONTENT = os.environ.get("CAST_ROTATES_WITH_CONTENT", "1") != "0"
+FOLD_ROTATES_WITH_CONTENT = os.environ.get("CAST_FOLD_ROTATES_WITH_CONTENT", "0") != "0"
+# §8.12 : le bus qui offre n'est pas isolé dans le binaire ; le bus vidéo est le choix
+# naturel (c'est lui qui porte le SDP BUNDLE) mais ce n'est pas une preuve.
+OFFER_BUS = os.environ.get("CAST_OFFER_BUS", "video")
+# §4.7 : `IsHardwareAccelerationSupported` = sonde du décodeur HEVC matériel système
+# (`hevc_nvenc`/`hevc_amf`/`hevc_qsv`) — hors périmètre de ce service sous Linux.
+HARDWARE_ACCELERATION = os.environ.get("CAST_HARDWARE_ACCELERATION", "0") != "0"
+# §8.7 : les clés de PC_HARDWARE_INFO sont prouvées, les valeurs textuelles non.
+SINK_MODEL = os.environ.get("CAST_SINK_MODEL", "OplusConnect Linux")
+SINK_OTA = os.environ.get("CAST_SINK_OTA", "")
+SINK_VERSION = os.environ.get("CAST_SINK_VERSION", "")
+APPLICATION_ID = os.environ.get("CAST_APPLICATION_ID", "oplus-cast")
+X264 = os.environ.get("CAST_X264", "1")        # §2.3 verbatim : `"x264":"1"`
+GPU = os.environ.get("CAST_GPU", "unknown")
+REFRESH_HZ = os.environ.get("CAST_REFRESH_HZ", "60")
+
+# Nom du service média concret. `media/session.py` est écrit par l'agent média ; la
+# fabrique accepte donc `module:Classe` ou, à défaut, la seule sous-classe de
+# MediaSession du module.
+MEDIA_SESSION_TARGET = os.environ.get("CAST_MEDIA_SESSION", "media.session:MediaSession")
+
+
+def build_config() -> ControlConfig:
+    """`ControlConfig` du plan de contrôle, rempli depuis l'environnement."""
+    return ControlConfig(
+        port=SIGNALING_PORT,
+        host=SIGNALING_HOST,
+        offer_bus=OFFER_BUS,
+        application_id=APPLICATION_ID,
+        x264=X264,
+        sink_model=SINK_MODEL,
+        sink_ota=SINK_OTA,
+        sink_version=SINK_VERSION,
+        fps=DEFAULT_FPS,
+        rotates_with_content=ROTATES_WITH_CONTENT,
+        fold_rotates_with_content=FOLD_ROTATES_WITH_CONTENT,
+        hardware_acceleration=HARDWARE_ACCELERATION,
+        hardware_info=hardware_info(),
+    )
+
+
+def _resolve_session_class() -> type:
+    """`module:Classe` si le nom est explicite, sinon l'unique sous-classe de
+    `media.base.MediaSession` du module (le module ré-exporte souvent l'interface)."""
+    module_name, _, attribute = MEDIA_SESSION_TARGET.partition(":")
+    module = importlib.import_module(module_name)
+    candidate = getattr(module, attribute, None) if attribute else None
+    if isinstance(candidate, type) and candidate is not MediaSession \
+            and issubclass(candidate, MediaSession):
+        return candidate
+    for value in vars(module).values():
+        if isinstance(value, type) and value is not MediaSession \
+                and issubclass(value, MediaSession):
+            return value
+    raise ImportError(f"{MEDIA_SESSION_TARGET}: aucune sous-classe de "
+                      f"media.base.MediaSession dans {module_name}")
+
+
+def make_media_session(
+    *,
+    on_local_description: Callable[[SdpDescription], None],
+    on_local_candidate: Callable[[IceCandidate], None],
+    on_stats: Optional[Callable[[MediaStats], None]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
+) -> MediaSession:
+    """Fabrique injectée dans `odmf/signaling.py` (contrat : media/base.py).
+
+    `odmf/signaling.py` l'appelle une fois par session appairée, avec exactement ces
+    quatre callbacks nommés ; les tests injectent `media.fake.FakeMediaSession`.
+    """
+    factory = _resolve_session_class()
+    return factory(on_local_description=on_local_description,
+                   on_local_candidate=on_local_candidate,
+                   on_stats=on_stats,
+                   on_error=on_error)
+
+
+def hardware_info() -> dict:
+    """Corps de `PC_HARDWARE_INFO` (§4.6a) : clés prouvées, valeurs §8.7 non prouvées."""
+    return {
+        "pc_memory": _mem_total_gb(),
+        "pc_graphics_card": GPU,
+        "pc_cpu": _cpu_model(),
+        "pc_screen_max_refresh_rate": REFRESH_HZ,
+        "mac_system_version": "",
+        "mac_chip": "",
+        "pc_sdk_version": SINK_VERSION,
+        "windows_os_version": SINK_OTA,
+        "windows_version_number": _kernel_release(),
+        "connection_type": "1",
+        "hardware_acceleration": 1 if HARDWARE_ACCELERATION else 0,
+    }
+
+
+def _cpu_model() -> str:
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _mem_total_gb() -> str:
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    return f"{round(int(line.split()[1]) / 1048576)} GB"
+    except OSError:
+        pass
+    return ""
+
+
+def _kernel_release() -> str:
+    try:
+        return os.uname().release
+    except OSError:
+        return ""

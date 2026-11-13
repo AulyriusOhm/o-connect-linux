@@ -1,0 +1,348 @@
+"""Autotest du plan média, sans téléphone.
+
+Deux `webrtcbin` dans le même processus :
+
+* **A**, émetteur : `filesrc ! qtdemux ! h26Xparse ! rtph26Xpay` branché sur un
+  `webrtcbin` `sendonly` (le rôle du téléphone) ;
+* **B**, notre `GstMediaSession` `recvonly` (le rôle du PC).
+
+Les SDP et les candidats ICE sont échangés en local ; l'orchestration tourne dans
+la boucle asyncio, ce qui prouve au passage que le marshalling
+GLib <-> asyncio de `GstMediaSession` fonctionne. La réussite est **chiffrée** :
+nombre de trames décodées, fps mesuré, résolution, codec.
+
+Usage :
+    python3 src/cast-service/media/selftest.py
+    python3 src/cast-service/media/selftest.py --duration 10 --sink fake
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import gi
+
+gi.require_version("Gst", "1.0")
+gi.require_version("GstWebRTC", "1.0")
+gi.require_version("GstSdp", "1.0")
+from gi.repository import Gst, GstSdp, GstWebRTC  # noqa: E402
+
+from media import pipeline as gst_pipeline  # noqa: E402
+from media import quality, sdp as sdp_tools  # noqa: E402
+from media.base import IceCandidate, MediaStats, SdpDescription  # noqa: E402
+from media.session import GstMediaSession  # noqa: E402
+
+DEFAULT_SOURCE = "/home/user/Documents/local/oconnect-linux/captures/flux_20261111_live.mp4"
+DEFAULT_WIDTH = 1272
+DEFAULT_HEIGHT = 2772
+
+
+class Sender:
+    """Le téléphone : encode un fichier H.26X en RTP et l'envoie en `sendonly`."""
+
+    def __init__(self, source: str, codec: str, on_local_description, on_local_candidate) -> None:
+        self.on_local_description = on_local_description
+        self.on_local_candidate = on_local_candidate
+        self._keep_alive: list = []
+
+        self.pipeline = Gst.Pipeline.new("selftest-sender")
+        self.webrtc = Gst.ElementFactory.make("webrtcbin", "sender-pc")
+        self.webrtc.set_property("stun-server", gst_pipeline.STUN_SERVER)
+        self.pipeline.add(self.webrtc)
+
+        examples = {
+            "h265": ("h265parse", "rtph265pay", "H265"),
+            "h264": ("h264parse", "rtph264pay", "H264"),
+        }
+        parser_name, payloader_name, encoding = examples[codec]
+
+        self.filesrc = _make("filesrc", location=source)
+        self.demux = _make("qtdemux")
+        self.parser = _make(parser_name)
+        self.payloader = _make(payloader_name, **{"config-interval": -1})
+        self.queue = _make("queue")
+        for element in (self.filesrc, self.demux, self.parser, self.payloader, self.queue):
+            self.pipeline.add(element)
+        self.filesrc.link(self.demux)
+        self.demux.connect("pad-added", self._on_demux_pad)
+        self.parser.link(self.payloader)
+        self.payloader.link(self.queue)
+
+        # Le téléphone offre toujours audio puis vidéo (§3.2) : on reproduit l'ordre.
+        self.webrtc.emit(
+            "add-transceiver",
+            GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY,
+            sdp_tools.audio_codec_preferences(),
+        )
+        self.sinkpad = self.webrtc.request_pad_simple("sink_%u")
+        self.sinkpad.get_property("transceiver").set_property(
+            "direction", GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY
+        )
+        self.queue.get_static_pad("src").link(self.sinkpad)
+        print(f"émetteur: {parser_name} -> {payloader_name} (encoding {encoding}), transceiver sendonly")
+
+        self.webrtc.connect("on-negotiation-needed", self._on_negotiation_needed)
+        self.webrtc.connect("on-ice-candidate", self._on_ice_candidate)
+        self.webrtc.connect("pad-added", self._on_pad_added)
+        self.webrtc.connect("notify::connection-state", self._on_connection_state)
+
+    def start(self) -> None:
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def close(self) -> None:
+        self.pipeline.set_state(Gst.State.NULL)
+
+    def set_remote_description(self, description: SdpDescription) -> None:
+        typ = GstWebRTC.WebRTCSDPType.OFFER if description.typ == "offer" else GstWebRTC.WebRTCSDPType.ANSWER
+        resultat, message = GstSdp.SDPMessage.new_from_text(description.sdp)
+        if resultat != GstSdp.SDPResult.OK:
+            raise RuntimeError(f"émetteur: SDP distant illisible ({resultat})")
+        remote = GstWebRTC.WebRTCSessionDescription.new(typ, message)
+        self.webrtc.emit("set-remote-description", remote, Gst.Promise.new())
+
+    def add_remote_candidate(self, candidate: IceCandidate) -> None:
+        if candidate.candidate:
+            self.webrtc.emit("add-ice-candidate", int(candidate.index), candidate.candidate)
+
+    def fetch_pli_count(self) -> dict:
+        """Compteur de PLI reçus par l'émetteur (preuve d'une demande de keyframe)."""
+        compteur: dict = {"pli": None}
+
+
+        def on_stats(promise, *args) -> None:
+            reply = promise.get_reply()
+            if reply is None:
+                return
+            valeur = _stat_value(reply, "recv-pli-count")
+            compteur["pli"] = int(valeur) if valeur is not None else 0
+
+        self.webrtc.emit("get-stats", None, Gst.Promise.new_with_change_func(on_stats, None, None))
+        return compteur
+
+    def _on_negotiation_needed(self, webrtc: Gst.Element) -> None:
+        webrtc.emit(
+            "create-offer",
+            None,
+            Gst.Promise.new_with_change_func(self._on_offer_created, None, None),
+        )
+
+    def _on_offer_created(self, promise: Gst.Promise, *args) -> None:
+        reply = promise.get_reply()
+        if reply is None:
+            raise RuntimeError("émetteur: create-offer sans réponse")
+        description = reply.get_value("offer")
+        self._keep_alive.append(reply)
+        self.webrtc.emit("set-local-description", description, Gst.Promise.new())
+        self.on_local_description(SdpDescription(sdp=description.sdp.as_text(), typ="offer"))
+
+    def _on_ice_candidate(self, webrtc: Gst.Element, mlineindex: int, candidate: str) -> None:
+        self.on_local_candidate(IceCandidate(mid="", index=mlineindex, candidate=candidate))
+
+    def _on_demux_pad(self, demux: Gst.Element, pad: Gst.Pad) -> None:
+        if pad.get_direction() != Gst.PadDirection.SRC:
+            return
+        if pad.link(self.parser.get_static_pad("sink")) != Gst.PadLinkReturn.OK:
+            raise RuntimeError("émetteur: qtdemux ne se lie pas au parseur")
+
+    def _on_pad_added(self, webrtc: Gst.Element, pad: Gst.Pad) -> None:
+        print(f"émetteur: pad entrant {pad.get_name()} (RTCP)")
+
+    def _on_connection_state(self, webrtc: Gst.Element, *args) -> None:
+        print(f"émetteur: connection-state {webrtc.get_property('connection-state')}")
+
+
+def _make(factory: str, **properties) -> Gst.Element:
+    element = Gst.ElementFactory.make(factory, None)
+    if element is None:
+        raise RuntimeError(f"élément introuvable: {factory}")
+    for name, value in properties.items():
+        element.set_property(name, value)
+    return element
+
+
+def _stat_value(structure: Gst.Structure, field: str, depth: int = 0):
+    if structure.has_field(field):
+        return structure.get_value(field)
+    if depth >= 3:
+        return None
+    for index in range(structure.n_fields()):
+        value = structure.get_value(structure.nth_field_name(index))
+        if isinstance(value, Gst.Structure):
+            trouve = _stat_value(value, field, depth + 1)
+            if trouve is not None:
+                return trouve
+    return None
+
+
+class Loopback:
+    def __init__(self, args) -> None:
+        self.args = args
+        self.receiver: GstMediaSession | None = None
+        self.sender: Sender | None = None
+        self.errors: list[str] = []
+        self.stats_seen = 0
+        self.last_stats: MediaStats | None = None
+        self.answer_sdp: str = ""
+        self.offer_sdp_receiver: str = ""
+
+    # --- phase 1 : offre de NOTRE session (artefact SDP) -------------------
+    async def offer_artifact(self) -> str:
+        recu = asyncio.Event()
+        offre = {}
+
+        def on_description(description: SdpDescription) -> None:
+            offre["sdp"] = description.sdp
+            offre["typ"] = description.typ
+            recu.set()
+
+        session = GstMediaSession(
+            on_local_description=on_description,
+            on_local_candidate=lambda candidate: None,
+            loop=asyncio.get_running_loop(),
+            sink=self.args.sink,
+            name="odmf-cast-offer",
+        )
+        plage = quality.bitrate_range(self.args.width, self.args.height)
+        session.set_bitrate_range(plage.min_kbps, plage.max_kbps)
+        session.create_offer()
+        try:
+            await asyncio.wait_for(recu.wait(), timeout=15)
+        finally:
+            session.close()
+        if offre.get("typ") != "offer":
+            raise RuntimeError(f"offre attendue, reçu {offre.get('typ')}")
+        return offre["sdp"]
+
+    # --- phase 2 : boucle complète émetteur -> notre session --------------
+    async def loopback(self, duration: float) -> MediaStats:
+        boucle = asyncio.get_running_loop()
+        self.sender = Sender(
+            self.args.source,
+            self.args.codec,
+            on_local_description=self._sender_description,
+            on_local_candidate=self._sender_candidate,
+        )
+        self.receiver = GstMediaSession(
+            on_local_description=self._receiver_description,
+            on_local_candidate=self._receiver_candidate,
+            on_stats=self._receiver_stats,
+            on_error=self.errors.append,
+            loop=boucle,
+            sink=self.args.sink,
+            name="odmf-cast",
+        )
+
+        premiere_trame = asyncio.Event()
+        debut = time.monotonic()
+        self.sender.start()
+        while time.monotonic() - debut < 15:
+            if self.errors:
+                raise RuntimeError(f"erreurs de session: {self.errors}")
+            if self.receiver.stats().frames > 0:
+                premiere_trame.set()
+                break
+            await asyncio.sleep(0.1)
+        if not premiere_trame.is_set():
+            raise RuntimeError("aucune trame décodée en 15 s")
+
+        avant = self.receiver.stats()
+        instant = time.monotonic()
+        await asyncio.sleep(duration / 2)
+        self.receiver.request_keyframe()
+        await asyncio.sleep(duration / 2)
+        apres = self.receiver.stats()
+        ecoule = time.monotonic() - instant
+        apres.fps = (apres.frames - avant.frames) / ecoule if ecoule > 0 else 0.0
+        return apres
+
+    # --- callbacks ---------------------------------------------------------
+    def _sender_description(self, description: SdpDescription) -> None:
+        print(f"\n=== SDP d'offre du téléphone simulé ({description.typ}) ===\n{description.sdp}")
+        self.receiver.set_remote_description(description)
+        self.receiver.create_answer()
+
+    def _sender_candidate(self, candidate: IceCandidate) -> None:
+        self.receiver.add_remote_candidate(candidate)
+
+    def _receiver_description(self, description: SdpDescription) -> None:
+        print(f"\n=== SDP local de notre session ({description.typ}) ===\n{description.sdp}")
+        self.answer_sdp = description.sdp
+        self.sender.set_remote_description(description)
+
+    def _receiver_candidate(self, candidate: IceCandidate) -> None:
+        self.sender.add_remote_candidate(candidate)
+
+    def _receiver_stats(self, stats: MediaStats) -> None:
+        self.stats_seen += 1
+        self.last_stats = stats
+
+
+async def amain(args) -> int:
+    print(f"GStreamer {Gst.version_string()}")
+    print(f"sink demandé: {args.sink} ; source: {args.source} ({args.codec})")
+    boucle = Loopback(args)
+
+    print("\n--- phase 1 : offre de notre session, plage de débit injectée ---")
+    offer = await boucle.offer_artifact()
+    print(f"\n=== SDP d'offre de NOTRE session (artefact) ===\n{offer}")
+
+    print("\n--- phase 2 : boucle émetteur -> GstMediaSession ---")
+    stats = await boucle.loopback(args.duration)
+
+    pli = {}
+    if boucle.sender is not None:
+        compteur = boucle.sender.fetch_pli_count()
+        for _ in range(20):
+            if compteur["pli"] is not None:
+                break
+            await asyncio.sleep(0.05)
+        pli = compteur
+
+    print("\n=== RÉSULTATS ===")
+    print(f"trames décodées : {stats.frames}")
+    print(f"fps mesuré      : {stats.fps:.2f}")
+    print(f"résolution      : {stats.width}x{stats.height}")
+    print(f"codec décodé    : {stats.codec}")
+    print(f"débit mesuré    : {stats.bitrate_kbps:.1f} kbps")
+    print(f"paquets perdus  : {stats.dropped}")
+    print(f"PLI reçus par l'émetteur après request_keyframe : {pli.get('pli')}")
+    print(f"callbacks on_stats reçus : {boucle.stats_seen}")
+    print(f"erreurs de session : {boucle.errors or 'aucune'}")
+
+    ok = stats.frames > 0 and stats.fps > 1.0 and stats.codec in sdp_tools.VIDEO_CODECS
+    if boucle.sender is not None:
+        boucle.sender.close()
+    if boucle.receiver is not None:
+        boucle.receiver.close()
+    print("\nVERDICT:", "OK" if ok else "ÉCHEC")
+    return 0 if ok else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Autotest du plan média (sans téléphone)")
+    parser.add_argument("--source", default=DEFAULT_SOURCE)
+    parser.add_argument("--codec", choices=("h265", "h264"), default="h265")
+    parser.add_argument("--duration", type=float, default=6.0)
+    parser.add_argument("--sink", default="auto", choices=("auto", "gl", "wayland", "fake"))
+    parser.add_argument("--width", type=int, default=DEFAULT_WIDTH)
+    parser.add_argument("--height", type=int, default=DEFAULT_HEIGHT)
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)-7s %(name)s: %(message)s",
+    )
+    Gst.init(None)
+    return asyncio.run(amain(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

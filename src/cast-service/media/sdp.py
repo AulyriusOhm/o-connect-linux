@@ -1,0 +1,153 @@
+"""Construction et retouche du SDP local.
+
+Répartition officielle reproduite ici (`docs/ODMF-SINK-SPEC.md` §3.2 et §4.4) :
+
+* l'officiel ajoute un transceiver **audio** puis un transceiver **vidéo**, tous deux
+  `kRecvOnly` (`PCC/FUN_18044ebb0`) : le SDP local porte donc `m=audio` puis
+  `m=video`, chacun `a=recvonly` ;
+* les codecs proposés sont ceux que le téléphone encode réellement (captures :
+  H265 puis H264 en tête, VP8/VP9 en secours — cf. `odmf_sdp_answer_10nov_*.txt`) ;
+* le levier de qualité n°1 (`SetVideoResolutionAndBitrate`) est traduit en
+  attributs SDP sur la section `m=video` : `b=AS:` et
+  `a=x-google-min-bitrate` / `a=x-google-max-bitrate`, calculés par `quality.py`.
+
+Les `a=rtpmap` / `a=fmtp` de GStreamer ne sont jamais réécrits : on ne réinvente
+ni les numéros de payload ni les paramètres de codec.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Iterable, Sequence
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gst  # noqa: E402
+
+log = logging.getLogger(__name__)
+
+AUDIO_CODEC = "OPUS"
+AUDIO_CLOCK_RATE = 48000
+AUDIO_PAYLOAD = 111
+
+VIDEO_CODECS: tuple[str, ...] = ("H265", "H264", "VP8", "VP9")
+VIDEO_CLOCK_RATE = 90000
+VIDEO_PAYLOADS: dict[str, int] = {"H265": 96, "H264": 97, "VP8": 98, "VP9": 99}
+
+RECVONLY = "recvonly"
+
+
+def audio_codec_preferences() -> Gst.Caps:
+    """Caps `recvonly` du transceiver audio (OPUS, seul codec audio du téléphone)."""
+    return Gst.Caps.from_string(
+        "application/x-rtp,media=audio,encoding-name=%s,clock-rate=%d,payload=%d"
+        % (AUDIO_CODEC, AUDIO_CLOCK_RATE, AUDIO_PAYLOAD)
+    )
+
+
+def video_codec_preferences(codecs: Sequence[str] = VIDEO_CODECS) -> Gst.Caps:
+    """Caps `recvonly` du transceiver vidéo, H265 puis H264 en tête."""
+    inconnus = [codec for codec in codecs if codec not in VIDEO_PAYLOADS]
+    if inconnus:
+        raise ValueError(f"codecs vidéo non gérés: {inconnus}")
+    return Gst.Caps.from_string(
+        ";".join(
+            "application/x-rtp,media=video,encoding-name=%s,clock-rate=%d,payload=%d"
+            % (codec, VIDEO_CLOCK_RATE, VIDEO_PAYLOADS[codec])
+            for codec in codecs
+        )
+    )
+
+
+def inject_bitrate(sdp: str, min_kbps: int, max_kbps: int) -> str:
+    """Impose la plage de débit du téléphone sur la section `m=video`.
+
+    `b=AS:` porte la borne haute (bande passante maximale de la session, en kbps) ;
+    les deux `x-google-*` portent la plage exacte attendue par l'encodeur distant.
+    Idempotent : les lignes déjà présentes sont remplacées.
+    """
+    if min_kbps < 1 or max_kbps < 1:
+        raise ValueError(f"plage de débit invalide: {min_kbps}..{max_kbps} kbps")
+    if min_kbps > max_kbps:
+        raise ValueError(f"plage de débit incohérente: min={min_kbps} > max={max_kbps}")
+
+    lines, separator = _split_lines(sdp)
+    start, end = _video_section(lines)
+
+    section = [
+        line
+        for line in lines[start:end]
+        if not line.startswith(("b=AS:", "a=x-google-min-bitrate:", "a=x-google-max-bitrate:"))
+    ]
+
+    insertion = 1
+    for index, line in enumerate(section):
+        if line.startswith("c="):
+            insertion = index + 1
+            break
+    section.insert(insertion, "b=AS:%d" % max_kbps)
+    section.append("a=x-google-min-bitrate:%d" % min_kbps)
+    section.append("a=x-google-max-bitrate:%d" % max_kbps)
+
+    log.info(
+        "SDP: m=video contrainte à %d..%d kbps (b=AS:%d)", min_kbps, max_kbps, max_kbps
+    )
+    return separator.join(lines[:start] + section + lines[end:])
+
+
+def media_kinds(sdp: str) -> list[str]:
+    """Types de média dans l'ordre des sections (`audio`, `video`, `application`…)."""
+    return [line.split(" ", 1)[0][2:] for line in _split_lines(sdp)[0] if line.startswith("m=")]
+
+
+def directions(sdp: str) -> dict[str, str]:
+    """Direction négociée de chaque section (`sendonly`, `recvonly`, `sendrecv`…)."""
+    resultat: dict[str, str] = {}
+    kind: str | None = None
+    for line in _split_lines(sdp)[0]:
+        if line.startswith("m="):
+            kind = line.split(" ", 1)[0][2:]
+            resultat[kind] = "sendrecv"
+        elif kind is not None and line.startswith("a="):
+            attribut = line[2:]
+            if attribut in ("sendonly", "recvonly", "sendrecv", "inactive"):
+                resultat[kind] = attribut
+    return resultat
+
+
+def validate_local_description(sdp: str) -> None:
+    """Échoue si le SDP local ne suit pas la forme officielle.
+
+    L'officiel ajoute l'audio **puis** la vidéo, tous deux `recvonly` : toute autre
+    forme signale une régression de notre plan média.
+    """
+    kinds = media_kinds(sdp)
+    if "video" not in kinds:
+        raise RuntimeError(f"SDP local sans m=video: {kinds}")
+    if "audio" in kinds and kinds.index("audio") > kinds.index("video"):
+        raise RuntimeError(f"SDP local: m=audio doit précéder m=video: {kinds}")
+    sens = directions(sdp)
+    for kind in ("audio", "video"):
+        if kind in sens and sens[kind] not in (RECVONLY, "inactive"):
+            raise RuntimeError(f"SDP local: {kind} doit être recvonly, reçu {sens[kind]}")
+
+
+def _split_lines(sdp: str) -> tuple[list[str], str]:
+    separator = "\r\n" if "\r\n" in sdp else "\n"
+    return sdp.split(separator), separator
+
+
+def _video_section(lines: Iterable[str]) -> tuple[int, int]:
+    lines = list(lines)
+    start = None
+    for index, line in enumerate(lines):
+        if line.startswith("m=video "):
+            start = index
+            break
+    if start is None:
+        raise RuntimeError("SDP sans section m=video")
+    end = start + 1
+    while end < len(lines) and not lines[end].startswith("m="):
+        end += 1
+    return start, end

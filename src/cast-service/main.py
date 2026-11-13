@@ -1,0 +1,105 @@
+"""Point d'entrée de cast-service — équivalent Linux de `app_process/phoneCast.exe`.
+
+`phoneCast.exe` est lancé par le main process Electron avec `["1","0"]` (cast) ou
+`["1","1",<PhoneModel>]` (fenêtre de réglages esport) — NATIFS-CONTRATS §1.3 ; les
+arguments sont acceptés et journalisés, ils ne changent ici que le mode annoncé.
+
+Le service démarre les deux transports locaux (HTTP sur socket Unix, flux
+d'événements) puis le serveur de signalisation ODMF, et émet `cast_service_enable`
+dès qu'il est prêt (attendus du main : retry 20 × 500 ms, §4.2).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+import sys
+from typing import Optional
+
+import config
+from ipc.events import EventBus
+from ipc.http_server import UnixHttpServer
+from ipc.routes import CastRoutes
+from odmf.auth import Identity
+from odmf.signaling import SignalingServer
+
+LOG = logging.getLogger("cast")
+
+
+def parse_argv(argv) -> tuple[str, str]:
+    """`argv` compatible `phoneCast.exe` : `[prog, "1", mode, PhoneModel?]`.
+
+    `mode` "0" = cast, "1" = réglages esport ; `argv[0]` vaut toujours "1" chez
+    l'officiel. Le mode n'est pas prouvé côté binaire (§7.1 des inconnues).
+    """
+    args = [str(value) for value in list(argv)[1:]]
+    mode = "setting" if len(args) >= 2 and args[1] == "1" else "cast"
+    phone_model = args[2] if len(args) > 2 else ""
+    return mode, phone_model
+
+
+def setup_logging(level: Optional[str] = None) -> None:
+    logging.basicConfig(
+        level=getattr(logging, (level or config.LOG_LEVEL).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        stream=sys.stderr,
+    )
+
+
+async def serve(argv=None) -> None:
+    argv = sys.argv if argv is None else argv
+    mode, phone_model = parse_argv(argv)
+    LOG.info("cast-service démarrage (mode=%s, phone_model=%r, argv=%s)",
+             mode, phone_model, list(argv)[1:])
+
+    identity = Identity.load_or_create(config.IDENTITY_KEY_PATH, config.IDENTITY_ID_PATH)
+    cfg = config.build_config()
+    events = EventBus(config.EVENT_SOCKET, log=LOG.info)
+    await events.start()
+
+    server = SignalingServer(factory=config.make_media_session, cfg=cfg,
+                             identity=identity, events=events, log=LOG.info)
+    http = UnixHttpServer(config.IPC_SOCKET, CastRoutes(server, log=LOG.info),
+                          log=LOG.info)
+    try:
+        await http.start()
+        port = await server.start()
+    except Exception as exc:
+        events.service_unable(str(exc))
+        await events.stop()
+        raise
+    LOG.info("cast-service prêt : signalisation %s:%d, IPC %s, événements %s "
+             "(odmf_id=%s)", cfg.host, port, config.IPC_SOCKET, config.EVENT_SOCKET,
+             identity.id_b64)
+    events.service_ready()
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signame in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(signame, stop.set)
+        except NotImplementedError:
+            signal.signal(signame, lambda *_: stop.set())
+    await stop.wait()
+
+    LOG.info("cast-service arrêt demandé")
+    await server.stop()
+    await http.stop()
+    await events.stop()
+
+
+def main(argv=None) -> int:
+    setup_logging()
+    try:
+        asyncio.run(serve(argv))
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:                                  # noqa: BLE001
+        LOG.error("cast-service arrêt sur erreur : %r", exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

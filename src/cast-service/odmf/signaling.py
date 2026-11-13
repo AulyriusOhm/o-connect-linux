@@ -1,0 +1,766 @@
+"""Serveur de signalisation ODMF : appairage des 2 sockets d'un device, auth, commandes.
+
+Sources (docs/ODMF-SINK-SPEC.md) :
+  §1.3  1 socket TCP accepté par bus (vidéo, audio), préfixe 16 bits BE
+  §1.2  le port vient de l'application, `odmf.dll` n'en a aucun par défaut
+  §2     auth ECDH P-256 + AES-256-GCM ; `PairSuccess` ouvre le chiffrement des trames
+  §3.3  `is_initiator` : le bus initiateur offre, l'autre répond (les deux diffèrent)
+  §3.4  `send{type:offer|answer,sdp}` (JSON en chaîne) et
+         `send{type:candidate,id,label,candidate}` ; aucun SDP avant `PairSuccess`
+  §4.2  `interaction` -> `SET_PARAMETER` immédiat avec les valeurs courantes
+  Annexes A : `OdmfAuthRequest`/`OdmfAuthResponse`/`PairSuccess`/`ping`/`pong`/
+         `customBroadcast`/`TimeSyncResult`
+
+Le plan de contrôle ne connaît ni GStreamer ni les codecs : il parle uniquement à
+`media.base.MediaSession`, instancié par la fabrique injectée (config.make_media_session,
+remplacée par media/fake.py dans les selftests).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+from media.base import IceCandidate, MediaSession, MediaStats, SdpDescription
+
+from . import commands, framing
+from .auth import Identity, encrypt, make_odmf_key
+
+KEEPALIVE_SECS = 20.0          # §2 keepalive : `{"cmd":"ping"}` / fenêtre pong 20 000 ms
+RETRY_SECS = 2.0               # `OnClose@180449ad0` : « retrying in 2 seconds »
+READ_CHUNK = 65536
+
+PLAIN_CMDS = frozenset({"OdmfAuthRequest", "OdmfAuthResponse", "AuthSuccess", "AuthFail",
+                        "PairRequest", "PairSuccess", "ping", "pong", "server_overload"})
+
+
+def is_audio_bus(bus_id: str) -> bool:
+    """Bus audio = `createTransportBus` (id `%013d`) ; le bus vidéo est
+    `createTransportBus ONLY_VIDEO` (id non paddé, 8 chiffres) — odmf_server.py."""
+    return len(bus_id) > 8
+
+
+@dataclass
+class ControlConfig:
+    """Valeurs du plan de contrôle. Chaque valeur non prouvée porte sa référence."""
+
+    port: int = 7236                       # non prouvé côté PC : §8.1 (reverse Android)
+    host: str = "0.0.0.0"                  # §8.2 : adresse de connexion locale non résolue
+    offer_bus: str = "video"               # §8.12 : quel bus offre n'est pas isolé
+    platform: str = "windows"              # §2.3 verbatim (le pair attend cette chaîne)
+    local_user_name: str = "win_client"    # §2.3 verbatim
+    local_user_id: str = "1234"            # §2.3 verbatim
+    x264: str = "1"                        # §2.3 verbatim (`x264:"1"` = capacité codec)
+    application_id: str = "oplus-cast"     # valeur locale, non porteuse de protocole
+    sink_model: str = ""                   # §8.7 : contenu des champs non prouvé
+    sink_ota: str = ""
+    sink_version: str = ""
+    width: int = 0                         # cible de `SET_PARAMETER` (§4.2), issue de /start_mirror
+    height: int = 0
+    fps: int = 60                          # §4.7 : plafond GetMaxCastFrameRate, repli 60
+    rotates_with_content: bool = True      # §4.2 : clés prouvées, valeurs non prouvées
+    fold_rotates_with_content: bool = False
+    image_quality: str = "auto"            # §4.4 : "auto" | "720" | "1080" | "1440"
+    audio_output_source: int = 0           # §4.3 : 0 = PC, 1 = téléphone
+    theme: str = "LIGHT"                   # §4.3 (`LIGHT` par défaut)
+    shortcut_keys: dict = field(default_factory=dict)
+    hardware_acceleration: bool = False    # §4.7 : sonde matérielle hors périmètre
+    hardware_info: dict = field(default_factory=dict)   # corps §4.6a
+
+
+class Link:
+    """Un socket TCP de signalisation (un des deux bus d'un device)."""
+
+    def __init__(self, server: "SignalingServer", reader: asyncio.StreamReader,
+                 writer: asyncio.StreamWriter) -> None:
+        self.server = server
+        self.reader = reader
+        self.writer = writer
+        peer = writer.get_extra_info("peername")
+        self.peer_ip = peer[0] if peer else ""
+        self.peer_port = peer[1] if peer else 0
+        self.tag = f"{self.peer_ip}:{self.peer_port}"
+        self.log = server.log
+        self.framer = framing.FrameReader(log=lambda m: self.log(f"{self.tag} {m}"))
+        self.odmf_key: Optional[bytes] = None
+        self.shared: Optional[bytes] = None
+        self.info: dict = {}
+        self.bus_id = ""
+        self.application_id: Optional[str] = None
+        self.peer_public_key: Optional[str] = None
+        self.is_audio = False
+        self.is_initiator: Optional[bool] = None
+        self.authed = False
+        self.paired = False
+        self.can_send = False
+        self.sent_auth_request = False
+        self.pong_received = False
+        self.beats = 0
+        self.pending: list[bytes] = []
+        self.closed = False
+        self.session: Optional["CastSession"] = None
+
+    def close(self) -> None:
+        self.closed = True
+        self.can_send = False
+        try:
+            self.writer.close()
+        except (ConnectionError, RuntimeError):
+            pass
+
+    # --- envoi -------------------------------------------------------------
+    def write(self, raw: bytes) -> None:
+        if self.closed:
+            return
+        try:
+            self.writer.write(raw)
+        except (ConnectionError, RuntimeError) as exc:
+            self.log(f"{self.tag} SEND ECHEC {exc!r} (session perdue)")
+            self.close()
+
+    def send(self, message) -> None:
+        self._emit(framing.to_payload(message), allow_queue=True)
+
+    def _emit(self, body: bytes, allow_queue: bool) -> None:
+        try:
+            cmd = json.loads(body).get("cmd")
+        except ValueError:
+            cmd = None
+        if allow_queue and cmd == "send" and not self.can_send:
+            self.pending.append(body)
+            self.log(f"{self.tag} queuing SDP, still no make a pair "
+                     f"({len(self.pending)} en file)")
+            return
+        if self.odmf_key is not None and cmd not in PLAIN_CMDS:
+            body = framing.seal(self.odmf_key, body)
+        self.write(framing.frame(body))
+
+    def flush(self) -> int:
+        if not self.pending:
+            return 0
+        if not self.can_send:
+            self.log(f"{self.tag} SendMessageInQueue abort, still no make a pair "
+                     f"({len(self.pending)} en file)")
+            return 0
+        pending, self.pending = self.pending, []
+        for body in pending:
+            self._emit(body, allow_queue=False)
+        return len(pending)
+
+    # --- boucle ------------------------------------------------------------
+    async def run(self) -> None:
+        heartbeat = asyncio.create_task(self._heartbeat())
+        try:
+            while not self.closed:
+                chunk = await self.reader.read(READ_CHUNK)
+                if not chunk:
+                    break
+                self.framer.feed(chunk)
+                while True:
+                    payload = self.framer.pop()
+                    if payload is None:
+                        break
+                    self.server.on_frame(self, payload)
+                    if self.closed:
+                        break
+                await self.writer.drain()
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            heartbeat.cancel()
+            self.close()
+            self.server.on_link_closed(self)
+
+    async def _heartbeat(self) -> None:
+        """`SendPing@180445b70` + fenêtre de pong 20 000 ms (`Heartbeat@180447020`)."""
+        try:
+            while not self.closed:
+                await asyncio.sleep(KEEPALIVE_SECS)
+                if self.closed:
+                    return
+                if self.beats and not self.pong_received:
+                    self.log(f"{self.tag} Has not received pong for "
+                             f"{int(KEEPALIVE_SECS * 1000)} ms, heartbeat check failed, "
+                             f"signaling server disconnected")
+                    self.close()
+                    return
+                self.pong_received = False
+                self.beats += 1
+                self.send({"cmd": "ping"})
+        except asyncio.CancelledError:
+            raise
+
+
+class CastSession:
+    """Une session miroir = 2 sockets appairés + une `MediaSession` (media/base.py)."""
+
+    def __init__(self, server: "SignalingServer", video: Link, audio: Link) -> None:
+        self.server = server
+        self.video = video
+        self.audio = audio
+        self.log = server.log
+        self.peer_ip = video.peer_ip
+        self.device_id = getattr(server, "device_id", None)
+        self.control = video
+        self.rotation = 0
+        self.fold: Optional[int] = None
+        self.disconnected = False
+        self.success = False
+        self.last_stats: Optional[MediaStats] = None
+        self.remote_description: Optional[SdpDescription] = None
+        self.media: MediaSession = server.factory(
+            on_local_description=self._on_local_description,
+            on_local_candidate=self._on_local_candidate,
+            on_stats=self._on_stats,
+            on_error=self._on_error,
+        )
+
+    def start(self) -> None:
+        """§3.3 : le bus initiateur offre, l'autre répond (`is_initiator` différent)."""
+        if self.server.cfg.offer_bus == "audio":
+            self.control = self.audio
+        other = self.audio if self.control is self.video else self.video
+        self.control.is_initiator = True
+        other.is_initiator = False
+        self.log(f"SESSION {self.peer_ip} bus vidéo={self.video.tag} "
+                 f"bus audio={self.audio.tag} offre sur "
+                 f"{'audio' if self.control is self.audio else 'vidéo'} "
+                 f"(device {self.device_id})")
+        self.media.create_offer()
+
+    # --- callbacks de la MediaSession (peuvent venir d'un autre thread) -----
+    def _on_local_description(self, description: SdpDescription) -> None:
+        self.server.call_soon(self._send_description, description)
+
+    def _on_local_candidate(self, candidate: IceCandidate) -> None:
+        self.server.call_soon(self._send_candidate, candidate)
+
+    def _on_stats(self, stats: MediaStats) -> None:
+        self.server.call_soon(self._handle_stats, stats)
+
+    def _on_error(self, message: str) -> None:
+        self.server.call_soon(self._handle_error, message)
+
+    def _send_description(self, description: SdpDescription) -> None:
+        inner = json.dumps({"type": description.typ, "sdp": description.sdp},
+                           separators=(",", ":"))
+        self.control.send({"cmd": "send", "msg": inner})
+
+    def _send_candidate(self, candidate: IceCandidate) -> None:
+        self.control.send({"cmd": "send", "type": "candidate", "id": candidate.mid,
+                           "label": candidate.index, "candidate": candidate.candidate})
+
+    def _handle_stats(self, stats: MediaStats) -> None:
+        self.last_stats = stats
+        if not self.success and stats.frames > 0:
+            self.success = True
+            self.log(f"SESSION {self.peer_ip} première trame décodée "
+                     f"({stats.width}x{stats.height}) -> onCastSuccess")
+            self.server.emit("onCastSuccess", {})
+
+    def _handle_error(self, message: str) -> None:
+        self.log(f"SESSION {self.peer_ip} erreur média: {message}")
+        self.server.emit("onCastFailed", {"error": message})
+        self.end(f"erreur média: {message}", close_media=False)
+
+    # --- messages du téléphone --------------------------------------------
+    def on_description(self, body: dict) -> None:
+        typ = body.get("type")
+        sdp = body.get("sdp") or ""
+        self.remote_description = SdpDescription(sdp=sdp, typ=typ)
+        self.log(f"SDP {typ} reçu ({len(sdp)} o) sur {self.control.tag}")
+        self.media.set_remote_description(self.remote_description)
+        if typ == "offer":
+            self.media.create_answer()
+
+    def on_candidate(self, body: dict) -> None:
+        candidate = IceCandidate(mid=str(body.get("id", "0")),
+                                 index=int(body.get("label", 0) or 0),
+                                 candidate=str(body.get("candidate", "")))
+        self.log(f"CANDIDATE {candidate.mid}/{candidate.index} {candidate.candidate}")
+        self.media.add_remote_candidate(candidate)
+
+    def on_command(self, body: dict) -> None:
+        name = commands.name(body)
+        if name not in commands.COMMANDS:
+            self.log(f"COMMAND hors table: {str(body)[:200]}")
+            return
+        self.log(f"COMMAND {name} {json.dumps(body, separators=(',', ':'))[:200]}")
+        if name == "interaction":
+            self.send_set_parameter("interaction")
+        elif name == "ROTATION":
+            degrees = (int(body.get("rotation", 0) or 0) & 3) * 90
+            if degrees == self.rotation:
+                self.log(f"OnSourceRotation skip, already notified, rotation: {degrees}")
+                return
+            self.rotation = degrees
+            if self.last_stats is not None:
+                self.send(commands.display_resolution(self.last_stats.width,
+                                                      self.last_stats.height, degrees))
+        elif name == "RECONFIG_ACK":
+            self.log(f"OnSetParamsResult result={body.get('result')}")
+        elif name == "SOURCE_STATUS":
+            fold = int(body.get("fold", 0) or 0)
+            if fold != self.fold:
+                self.fold = fold
+                self.log(f"OnPhoneFoldStatus fold={fold}")
+        elif name == "REMOTE_DISCONNECT":
+            self.end(f"REMOTE_DISCONNECT: {body.get('error')}")
+        else:
+            self.log(f"COMMAND {name} reçu du téléphone (sans effet côté PC)")
+
+    def send(self, body: dict) -> None:
+        """Canal `customBroadcast` (Annexes A : `SET_PARAMETER`, `ROTATION`,
+        `DISPLAY_RESOLUTION`, `REMOTE_DISCONNECT` passent par là faute de DataChannel)."""
+        message = json.dumps(body, separators=(",", ":"))
+        self.control.send({"cmd": "customBroadcast", "data": {"msg": message}})
+
+    def send_set_parameter(self, why: str = "") -> None:
+        target = self.server.cfg
+        self.send(commands.set_parameter(target.width, target.height, target.fps,
+                                         target.rotates_with_content,
+                                         target.fold_rotates_with_content))
+        self.log(f"SET_PARAMETER {target.width}x{target.height}@{target.fps} ({why})")
+
+    def end(self, reason: str, close_media: bool = True) -> None:
+        """Fin de session, dédupliquée (§4.5 : `client+0x9c` évite le double
+        `REMOTE_DISCONNECT`)."""
+        if self.disconnected:
+            return
+        self.disconnected = True
+        self.log(f"SESSION FIN {self.peer_ip} ({reason})")
+        if close_media:
+            try:
+                self.media.close()
+            except Exception as exc:                          # noqa: BLE001
+                self.log(f"media.close: {exc!r}")
+        for link in (self.video, self.audio):
+            link.can_send = False
+            link.close()
+        self.server.emit("onCastEnd", {})
+        self.server.drop_session(self)
+
+
+class SignalingServer:
+    """Serveur TCP de signalisation ODMF (§1.3, §2, §3.3)."""
+
+    def __init__(self, *, factory: Callable[..., MediaSession], cfg: Optional[ControlConfig] = None,
+                 identity: Optional[Identity] = None, events=None,
+                 log: Optional[Callable[[str], None]] = None) -> None:
+        self.factory = factory
+        self.cfg = cfg or ControlConfig()
+        self.identity = identity or Identity.generate()
+        self.events = events
+        self.log = log or logging.getLogger("cast.signaling").info
+        self.odmf_key = make_odmf_key()
+        self.sessions: list[CastSession] = []
+        self.last_start_mirror: dict = {}
+        self.device_id: Optional[str] = None
+        self._authed: list[Link] = []
+        self._links: set[Link] = set()
+        self._server: Optional[asyncio.AbstractServer] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._bus_counter = 0
+
+    # --- cycle de vie ------------------------------------------------------
+    async def start(self) -> int:
+        self._loop = asyncio.get_running_loop()
+        self._server = await asyncio.start_server(self._on_connect, self.cfg.host,
+                                                  self.cfg.port)
+        ports = sorted({sock.getsockname()[1] for sock in self._server.sockets})
+        self.log(f"New connection listener ready, Server listening on port: "
+                 f"{', '.join(str(p) for p in ports)}")
+        return ports[-1]
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        for session in list(self.sessions):
+            session.end("arrêt du service")
+        for link in list(self._links):
+            link.close()
+        self._links.clear()
+        self._authed.clear()
+
+    async def _on_connect(self, reader: asyncio.StreamReader,
+                          writer: asyncio.StreamWriter) -> None:
+        link = Link(self, reader, writer)
+        self._links.add(link)
+        self.log(f"New connection {link.tag}")
+        await link.run()
+
+    def call_soon(self, callback, *args) -> None:
+        loop = self._loop
+        if loop is None:
+            callback(*args)
+        else:
+            loop.call_soon_threadsafe(callback, *args)
+
+    def emit(self, event: str, body: Optional[dict] = None) -> None:
+        if self.events is not None:
+            self.events.emit(event, body)
+
+    # --- réception ---------------------------------------------------------
+    def on_frame(self, link: Link, payload: bytes) -> None:
+        self._request_auth(link)
+        try:
+            plain = framing.open_frame([link.odmf_key, self.odmf_key], payload)
+        except ValueError as exc:
+            self.log(f"{link.tag} INDECHIFFRABLE {exc!r} {payload[:32].hex()}")
+            return
+        body = commands.parse(plain)
+        if body is None:
+            self.log(f"{link.tag} trame non JSON: {plain[:200]!r}")
+            return
+        self.dispatch(link, body)
+
+    def dispatch(self, link: Link, body: dict) -> None:
+        cmd = body.get("cmd")
+        if cmd is None:
+            if commands.name(body) in commands.COMMANDS:
+                self._on_command(link, body)
+                return
+            if body.get("type"):
+                self._on_send(link, body)
+                return
+            if body.get("iv") and (body.get("data") or body.get("encrypt_cipher")):
+                self._on_client_identity(link, body)
+                return
+            self.log(f"{link.tag} message sans cmd: {str(body)[:200]}")
+            return
+        if not link.authed and cmd not in PLAIN_CMDS:
+            self.log(f"{link.tag} admission refusée avant auth: {cmd!r}")
+            return
+        if cmd == "ping":
+            link.send({"cmd": "pong"})
+        elif cmd == "pong":
+            link.pong_received = True
+        elif cmd == "OdmfAuthRequest":
+            link.peer_public_key = body.get("public_key") or link.peer_public_key
+            link.send(self._auth_response(link))
+        elif cmd == "OdmfAuthResponse":
+            self._on_auth_response(link, body)
+        elif cmd == "PairRequest":
+            self._on_pair_request(link)
+        elif cmd in ("AuthSuccess", "AuthFail"):
+            self.log(f"{link.tag} {cmd}: {str(body)[:160]}")
+            if cmd == "AuthFail":
+                link.close()
+        elif cmd in ("bye", "bye_ack"):
+            link.close()
+        elif cmd == "send":
+            self._on_send(link, body)
+        elif cmd == "customBroadcast":
+            self._on_custom_broadcast(link, body)
+        elif cmd == "TimeSyncResult":
+            self.log(f"{link.tag} TimeSyncResult offset={body.get('TimeSyncOffset')} "
+                     f"rtt={body.get('TimeSyncRtt')}")
+        elif cmd == "start_play":
+            self.log(f"{link.tag} start_play")
+        else:
+            self.log(f"{link.tag} cmd inconnu: {cmd!r}")
+
+    def _request_auth(self, link: Link) -> None:
+        """`OdmfAuthRequest` part après la première trame reçue : le client ignore
+        l'auth tant que son état n'est pas CONNECTED (odmf_server.py, §2.3)."""
+        if link.sent_auth_request or link.authed:
+            return
+        link.sent_auth_request = True
+        link.send({"cmd": "OdmfAuthRequest", "msg": int(time.time() * 1000),
+                   "auth_version": 1})
+        self.log(f"{link.tag} OdmfAuthRequest envoyé (id={self.identity.id_b64})")
+
+    def _auth_response(self, link: Link) -> dict:
+        """§2.3 verbatim (le PC se présente à un téléphone qui demande l'auth)."""
+        self._bus_counter += 1
+        return {"cmd": "OdmfAuthResponse",
+                "local_user_name": self.cfg.local_user_name,
+                "local_user_id": self.cfg.local_user_id,
+                "local_transportbus_id": f"{self._bus_counter:08d}",
+                "local_application_id": self.cfg.application_id,
+                "platform": self.cfg.platform,
+                "high_performance": "1",
+                "x264": self.cfg.x264,
+                "is_local_client": False}
+
+    def _on_auth_response(self, link: Link, body: dict) -> None:
+        info = body.get("auth_info")
+        if info is None:
+            self.log(f"{link.tag} OdmfAuthResponse sans auth_info -> AuthFail")
+            link.send({"cmd": "AuthFail"})
+            return
+        if isinstance(info, str):
+            info = commands.parse(info) or {}
+        try:
+            shared = self.identity.verify_client_identity(
+                info["public_key"], info["iv"], info["encrypt_cipher"],
+                info.get("timestamp"))
+        except (KeyError, ValueError, TypeError) as exc:
+            self.log(f"{link.tag} AUTH ECHEC {exc!r}")
+            link.send({"cmd": "AuthFail"})
+            return
+        link.shared = shared
+        link.odmf_key = self.odmf_key
+        link.authed = True
+        link.info = {key: body.get(key) for key in (
+            "local_user_id", "local_user_name", "local_transportbus_id",
+            "local_application_id", "remote_transportbus_id", "model_name",
+            "ota_version", "odmf_version")}
+        ts = framing.timestamp_meta()
+        inner = framing.dumps({"id": self.identity.id_b64,
+                               "key": base64.b64encode(self.odmf_key).decode("ascii")})
+        iv, ciphertext = encrypt(shared, inner, ts)
+        link.send({"timestamp": ts.decode("ascii"),
+                   "iv": base64.b64encode(iv).decode("ascii"),
+                   "cmd": "AuthSuccess",
+                   "encrypt_cipher": base64.b64encode(ciphertext).decode("ascii"),
+                   "auth_version": 1})
+        self.log(f"{link.tag} AUTH SUCCESS bus={link.info.get('local_transportbus_id')}")
+        self._register(link, str(link.info.get("local_transportbus_id") or ""),
+                       link.info.get("local_application_id"))
+
+    def _on_client_identity(self, link: Link, body: dict) -> None:
+        """§2.3 étape 3 : le téléphone renvoie `{id, iv, data}` (3 chaînes base64)."""
+        if not link.peer_public_key:
+            self.log(f"{link.tag} identité sans clé publique connue -> AuthFail")
+            link.send({"cmd": "AuthFail"})
+            return
+        try:
+            link.shared = self.identity.verify_client_identity(
+                link.peer_public_key, body.get("iv"), body.get("data") or body.get("encrypt_cipher"))
+        except (ValueError, TypeError) as exc:
+            self.log(f"{link.tag} AUTH ECHEC {exc!r}")
+            link.send({"cmd": "AuthFail"})
+            return
+        link.odmf_key = self.odmf_key
+        link.authed = True
+        self.log(f"{link.tag} AUTH SUCCESS (VerifyClientIdentity)")
+        self._register(link, str(body.get("local_transportbus_id") or ""),
+                       body.get("local_application_id"))
+
+    def _register(self, link: Link, bus_id: str, application_id) -> None:
+        link.bus_id = bus_id
+        link.is_audio = is_audio_bus(bus_id)
+        link.application_id = application_id
+        self.log(f"{link.tag} , pairing_is_audio: {int(link.is_audio)} "
+                 f"(bus {bus_id or '-'}, application_id {application_id!r})")
+        self._try_pair(link)
+
+    def _try_pair(self, link: Link) -> None:
+        for other in list(self._authed):
+            if other.closed:
+                self._authed.remove(other)
+                continue
+            if other is link:
+                continue
+            if other.peer_ip != link.peer_ip:
+                continue
+            if other.application_id != link.application_id:
+                self.log(f" skip: application_id mismatch ({other.tag} "
+                         f"{other.application_id!r} != {link.application_id!r})")
+                continue
+            if other.is_audio == link.is_audio:
+                self.log(f" skip candidate : already_paired={int(bool(other.session))}, "
+                         f"same_initiator={int(bool(link.is_initiator == other.is_initiator))} "
+                         f"(is_audio identique)")
+                continue
+            self._authed.remove(other)
+            video, audio = (other, link) if not other.is_audio else (link, other)
+            self._start_session(video, audio)
+            return
+        self._authed.append(link)
+        self.log(f" no matching socket, authed_sockets_.size(): {len(self._authed)}")
+
+    def _start_session(self, video: Link, audio: Link) -> Optional[CastSession]:
+        try:
+            session = CastSession(self, video, audio)
+            session.start()
+        except Exception as exc:                          # noqa: BLE001 — panne média
+            self.log(f" PAIRED {video.tag} <-> {audio.tag} mais MediaSession impossible: {exc!r}")
+            self.emit("onCastFailed", {"error": str(exc)})
+            video.close()
+            audio.close()
+            return None
+        video.session = session
+        audio.session = session
+        self.sessions.append(session)
+        self.log(f" PAIRED {video.tag} <-> {audio.tag} (is_audio 0/1)")
+        return session
+
+    def _on_pair_request(self, link: Link) -> None:
+        link.paired = True
+        link.can_send = True
+        session = link.session
+        if session is not None:
+            for other in (session.video, session.audio):
+                other.can_send = True
+        pair = {"cmd": "PairSuccess",
+                "remote_user_id": link.info.get("local_user_id") or "",
+                "remote_user_name": link.info.get("local_user_name") or "",
+                "remote_transportbus_id": link.bus_id,
+                "platform": self.cfg.platform,
+                "high_performance": "1",
+                "x264": self.cfg.x264,
+                "model_name": self.cfg.sink_model,
+                "ota_version": self.cfg.sink_ota,
+                "odmf_version": self.cfg.sink_version}
+        link.send(pair)
+        sent = link.flush()
+        self.log(f" PAIRED {link.tag} bus={link.bus_id} PairSuccess "
+                 f"({sent} SDP en file vidés)")
+        if session is not None and link is session.control:
+            session.send_set_parameter("PairSuccess")
+
+    def _on_send(self, link: Link, body: dict) -> None:
+        session = link.session
+        inner = body.get("msg")
+        if isinstance(inner, str):
+            body = commands.parse(inner) or {}
+        if session is None:
+            self.log(f"{link.tag} send sans session appairée: {str(body)[:160]}")
+            return
+        typ = body.get("type")
+        if typ in ("offer", "answer"):
+            session.on_description(body)
+        elif typ == "candidate":
+            session.on_candidate(body)
+        elif typ == "remove_candidate":
+            self.log(f"{link.tag} remove_candidate ignoré")
+        elif typ == "pc_codec":
+            self.log(f"{link.tag} pc_codec={body.get('codec')}")
+        else:
+            self.log(f"{link.tag} send type={typ!r} sans effet")
+
+    def _on_custom_broadcast(self, link: Link, body: dict) -> None:
+        data = body.get("data")
+        message = data.get("msg") if isinstance(data, dict) else data
+        inner = commands.parse(message) if message is not None else None
+        if inner is None:
+            self.log(f"{link.tag} customBroadcast non JSON: {str(message)[:160]}")
+            return
+        if link.session is None:
+            self.log(f"{link.tag} customBroadcast sans session: {str(inner)[:160]}")
+            return
+        if commands.name(inner):
+            link.session.on_command(inner)
+        elif inner.get("type"):
+            self._on_send(link, inner)
+        else:
+            self.log(f"{link.tag} customBroadcast {str(inner)[:160]}")
+
+    def _on_command(self, link: Link, body: dict) -> None:
+        if link.session is None:
+            self.log(f"{link.tag} COMMAND sans session: {str(body)[:160]}")
+            return
+        link.session.on_command(body)
+
+    # --- perte de socket ---------------------------------------------------
+    def on_link_closed(self, link: Link) -> None:
+        self._links.discard(link)
+        if link in self._authed:
+            self._authed.remove(link)
+        session = link.session
+        self.log(f" Connection closed {link.tag} (session={bool(session)})")
+        if session is not None and not session.disconnected:
+            self.log(f" Connection refused; retrying in {RETRY_SECS:g} seconds")
+            if self._loop is not None:
+                self._loop.call_later(RETRY_SECS, session.end, f"socket {link.tag} perdu")
+
+    def drop_session(self, session: CastSession) -> None:
+        if session in self.sessions:
+            self.sessions.remove(session)
+        for link in (session.video, session.audio):
+            link.session = None
+            if link in self._authed:
+                self._authed.remove(link)
+
+    # --- commandes IPC (ipc/routes.py) -------------------------------------
+    def start_mirror(self, params: dict) -> dict:
+        """`/start_mirror` (§4.3) : mémorise la cible, puis `SET_PARAMETER` (§4.2)."""
+        self.last_start_mirror = dict(params or {})
+        self.device_id = params.get("deviceId") or self.device_id
+        width = int(params.get("phone_width") or 0)
+        height = int(params.get("phone_height") or 0)
+        if width > 0 and height > 0:
+            self.cfg.width, self.cfg.height = width, height
+        if params.get("image_quality"):
+            self.cfg.image_quality = str(params["image_quality"])
+        if params.get("audio_output_source") is not None:
+            self.cfg.audio_output_source = int(params["audio_output_source"])
+        if params.get("theme"):
+            self.cfg.theme = str(params["theme"])
+        for session in self.sessions:
+            session.device_id = self.device_id
+            session.send_set_parameter("start_mirror")
+        self.log(f"/start_mirror device={self.device_id} "
+                 f"target={self.cfg.width}x{self.cfg.height}@{self.cfg.fps} "
+                 f"image_quality={self.cfg.image_quality} sessions={len(self.sessions)}")
+        return {"device_id": self.device_id, "image_quality": self.cfg.image_quality,
+                "width": self.cfg.width, "height": self.cfg.height, "fps": self.cfg.fps}
+
+    def stop_mirror(self, component_name: str = "", device_id=None) -> dict:
+        closed = 0
+        for session in list(self.sessions):
+            if device_id and session.device_id and session.device_id != device_id:
+                continue
+            session.end(f"stop_mirror {component_name}".strip())
+            closed += 1
+        self.log(f"/stop_mirror component={component_name!r} device={device_id} "
+                 f"-> {closed} session(s)")
+        return {"closed": closed}
+
+    def stop_all_cast(self) -> dict:
+        closed = len(self.sessions)
+        for session in list(self.sessions):
+            session.end("stop_all_cast")
+        self.log(f"/stop_all_cast -> {closed} session(s)")
+        return {"closed": closed}
+
+    def change_image_quality(self, image_quality: str) -> dict:
+        """§4.4 : seule clé de qualité connue de l'UI. L'effet sur l'encodeur
+        (plage de débit, résolution) appartient à media/quality.py."""
+        self.cfg.image_quality = str(image_quality)
+        self.log(f"/change_image_quality image_quality={self.cfg.image_quality}")
+        return {"image_quality": self.cfg.image_quality}
+
+    def change_audio_output(self, source: int) -> dict:
+        """§4.3 : `audio_output_source` 0 = PC, 1 = téléphone."""
+        self.cfg.audio_output_source = int(source)
+        self.emit("onAudioOutputChanged",
+                  {"audio_output_source": self.cfg.audio_output_source})
+        self.log(f"/change_audio_output audio_output_source={self.cfg.audio_output_source}")
+        return {"audio_output_source": self.cfg.audio_output_source}
+
+    def change_theme(self, theme: str) -> dict:
+        self.cfg.theme = str(theme)
+        self.log(f"/change_theme theme={self.cfg.theme}")
+        return {"theme": self.cfg.theme}
+
+    def set_shortcut_keys(self, keys: dict) -> dict:
+        self.cfg.shortcut_keys.update(keys or {})
+        self.log(f"/change_set_short_cut_key {len(self.cfg.shortcut_keys)} touche(s)")
+        return {"shortcut_key": dict(self.cfg.shortcut_keys)}
+
+    def change_hardware_acceleration(self, is_first_launch: bool, switch: bool) -> dict:
+        """§4.3 : le natif répond `{supported, switch, isFirstLaunch}`."""
+        self.cfg.hardware_acceleration = bool(switch)
+        reply = {"supported": self.cfg.hardware_acceleration,
+                 "switch": bool(switch),
+                 "isFirstLaunch": bool(is_first_launch)}
+        self.log(f"/change_hardware_acceleration switch={switch} "
+                 f"isFirstLaunch={is_first_launch} -> {reply}")
+        return reply
+
+    def start_gamecast_setting(self) -> dict:
+        """`show_esports_setting_dialog` : l'officiel relance `phoneCast.exe` en mode
+        réglages (`argv=["1","1",PhoneModel]`, NATIFS-CONTRATS §1.3). Aucune fenêtre
+        Qt dans ce service : la demande est seulement journalisée."""
+        self.log("/start_gamecast_setting (mode réglages esport : sans effet ici)")
+        return {"component_name": ""}
