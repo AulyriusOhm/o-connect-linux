@@ -1,0 +1,13 @@
+# Artefacts dérivés de l'installation Windows officielle (régénérables par tools/)
+official/
+node_modules/
+harness/logs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Runtime local
+*.log
+.plasma/
