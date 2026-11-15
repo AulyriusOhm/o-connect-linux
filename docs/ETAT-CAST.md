@@ -100,3 +100,39 @@ après le tap Screencast) n'a pas fonctionné non plus.
 À noter dans `CastInfo` à l'arrêt : `isSupportOdmf=false`, `supportMirror=false` — l'état
 final se construit par défaut, ne pas en conclure que le PC est mal annoncé (le `startCast`
 journalise bien `isSupportOdmf = true`).
+
+## Piste majeure trouvée en fin de session : `screen_record_authorize`
+
+Le PC publie `screen_record_authorize {allow_value: 0}` devant chaque cast. Or
+`docs/OFFICIEL-TELEPHONE.md:331` : c'est la **réponse à la demande d'enregistrement
+d'écran** du téléphone (`{allow_value: 0|1}`), et `:656` note explicitement ce point comme
+**« Incomplet : `0` sans savoir si l'utilisateur a autorisé l'enregistrement »**.
+
+Autrement dit le PC répondait **« enregistrement non autorisé »** à chaque demande. C'est
+cohérent avec `RecordVideoPermissionActivity` qui se referme en 180 ms sans créer de
+`virtualDisplay`.
+
+Valeurs observées côté téléphone dans une même session : `allow_value = 2` puis `0`
+(états internes), et le PC répondait `0`.
+
+**Corrigé** : `epi_tl` répond désormais `{allow_value: 1}` à la réception (garde
+`record_authorized_reply` pour éviter la boucle), et la valeur par défaut de `CAST_EXTRA`
+passe de `0` à `1` dans `config.py` **et** `media/mediastream_protocol.py` (cette variable
+d'environnement écrasait le défaut). Non encore validé sur le téléphone : la session de
+test a été interrompue par un changement d'IP du téléphone (`192.168.42.59` →
+`192.168.42.16`, DHCP) qui a cassé adb Wi-Fi puis la découverte.
+
+## État des services à la fin de session
+
+* `cast-service` : à l'écoute sur 7236, identité publiée, plan média GStreamer prêt.
+* cœur legacy : à relancer avec `OCONNECT_EXTERNAL_CAST=1`.
+* téléphone : IP **192.168.42.16** (l'IP inscrite en dur dans les journaux de l'app est
+  désormais la bonne, par hasard).
+
+## Prochaine action (courte et précise)
+
+1. `oconnect connect` avec `OCONNECT_EXTERNAL_CAST=1`, orchestrateur avec `--device-ip 192.168.42.16`.
+2. Panneau O+ Connect → DeepPurple → Connecter → Screencast.
+3. Vérifier dans le logcat du téléphone la présence de `createVirtualDisplay` **et** de
+   `virtualDisplay != null`. Si oui, les trames doivent arriver et `onCastSuccess` se
+   déclencher côté PC.
