@@ -293,7 +293,7 @@ class PhoneSocket:
         assert encrypted is False, "PairSuccess doit être en clair"
 
     async def wait_send(self, send_type: str, timeout: float = 5.0) -> tuple:
-        """Prochaine trame `send{type:...}` (offer/answer via `msg`, candidate à plat)."""
+        """Prochaine trame `send{type:...}` (offer/answer/candidate via `msg`)."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
@@ -389,11 +389,11 @@ async def check_signaling() -> None:
     check(offer_inner.get("sdp") == FAKE_OFFER_SDP,
           "le SDP transmis est celui rendu par la MediaSession")
 
-    candidate_encrypted, candidate_body, _ = await video.wait_send("candidate")
-    check(candidate_encrypted and candidate_body.get("id") == "0"
-          and candidate_body.get("label") == 0,
-          "candidat ICE local : send{type:candidate,id,label,candidate}",
-          str(candidate_body.get("candidate"))[:48])
+    candidate_encrypted, _, candidate_inner = await video.wait_send("candidate")
+    check(candidate_encrypted and candidate_inner.get("id") == "0"
+          and candidate_inner.get("label") == 0,
+          "candidat ICE local : send{msg:{type:candidate,id,label,candidate}}",
+          str(candidate_inner.get("candidate"))[:48])
 
     await video.drain(0.2)
     set_parameter = [commands.parse(body["data"]["msg"]) for _, body in video.transcript

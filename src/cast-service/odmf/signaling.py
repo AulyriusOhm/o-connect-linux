@@ -119,6 +119,7 @@ class Link:
         self.sent_auth_request = False
         self.pong_received = False
         self.beats = 0
+        self.last_rx = time.monotonic()
         self.pending: list[bytes] = []
         self.closed = False
         self.session: Optional["CastSession"] = None
@@ -178,6 +179,7 @@ class Link:
                 chunk = await self.reader.read(READ_CHUNK)
                 if not chunk:
                     break
+                self.last_rx = time.monotonic()
                 self.framer.feed(chunk)
                 while True:
                     payload = self.framer.pop()
@@ -195,20 +197,23 @@ class Link:
             self.server.on_link_closed(self)
 
     async def _heartbeat(self) -> None:
-        """`SendPing@180445b70` + fenêtre de pong 20 000 ms (`Heartbeat@180447020`)."""
+        """Vivacité fondée sur les trames reçues, pas sur un pong.
+
+        Le téléphone ping toutes les ~3 s mais ne répond pas au ping du serveur par
+        un pong : exiger un pong tuait le cast à 20 s (`Has not received pong`, 20/11).
+        On coupe seulement si plus aucune trame n'arrive pendant `KEEPALIVE_SECS`.
+        """
         try:
             while not self.closed:
-                await asyncio.sleep(KEEPALIVE_SECS)
+                await asyncio.sleep(5.0)
                 if self.closed:
                     return
-                if self.beats and not self.pong_received:
-                    self.log(f"{self.tag} Has not received pong for "
-                             f"{int(KEEPALIVE_SECS * 1000)} ms, heartbeat check failed, "
-                             f"signaling server disconnected")
+                silence = time.monotonic() - self.last_rx
+                if silence > KEEPALIVE_SECS:
+                    self.log(f"{self.tag} Has not received any frame for {silence:.0f} s, "
+                             f"heartbeat check failed, signaling server disconnected")
                     self.close()
                     return
-                self.pong_received = False
-                self.beats += 1
                 self.send({"cmd": "ping"})
         except asyncio.CancelledError:
             raise
@@ -249,8 +254,34 @@ class CastSession:
                  f"bus audio={self.audio.tag} offre sur "
                  f"{'audio' if self.control is self.audio else 'vidéo'} "
                  f"(device {self.device_id})")
+        self.control.send({"cmd": "start_play"})
+        self.log(f"{self.control.tag} START_PLAY envoyé (arme le pipeline média du téléphone)")
+        self.schedule_consult()
         self.apply_bitrate_range()
         self.media.create_offer()
+
+    def schedule_consult(self) -> None:
+        """`SET_PARAMETER` par customBroadcast, plusieurs fois (legacy `consult_schedule`).
+
+        Le téléphone met les paramètres en cache (`OdmfManager.onCustomBroadcastReceived`,
+        champ `f8303r`) puis, sur `MEDIA_CONNECTED`, si le cache est non nul il applique
+        et crée le virtual display SANS interaction (`apply pre-cached sink consult
+        params, skip sendInteraction`, C2215a.java:359). Le cache doit donc être posé
+        APRÈS enregistrement du listener OdmfManager mais AVANT MEDIA_CONNECTED.
+        webrtcbin connecte l'ICE en ~0,1 s (contre plusieurs s pour aiortc) : on tire
+        dès 50 ms puis en rafale courte pour couvrir cette fenêtre, plus des rappels
+        tardifs (legacy `consult_schedule` : 1,3,6,10 s) au cas où.
+        """
+        loop = self.server._loop
+        if loop is None:
+            return
+        for delay in (0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 3.0, 6.0, 10.0):
+            loop.call_later(delay, self._consult_shot, delay)
+
+    def _consult_shot(self, delay: float) -> None:
+        if self.disconnected or self.control.closed:
+            return
+        self.send_set_parameter(f"consult t+{delay:g}s")
 
     def apply_bitrate_range(self) -> None:
         """`PeerConnectionClient::SetVideoResolutionAndBitrate` (spec §4.4).
@@ -293,8 +324,10 @@ class CastSession:
 
     def _send_candidate(self, candidate: IceCandidate) -> None:
         self.log(f"CANDIDATE local {candidate.mid}/{candidate.index} {candidate.candidate}")
-        self.control.send({"cmd": "send", "type": "candidate", "id": candidate.mid,
-                           "label": candidate.index, "candidate": candidate.candidate})
+        inner = json.dumps({"type": "candidate", "id": candidate.mid,
+                            "label": candidate.index, "candidate": candidate.candidate},
+                           separators=(",", ":"))
+        self.control.send({"cmd": "send", "msg": inner})
 
     def _handle_stats(self, stats: MediaStats) -> None:
         self.last_stats = stats
@@ -614,10 +647,6 @@ class SignalingServer:
             if other is link:
                 continue
             if other.peer_ip != link.peer_ip:
-                continue
-            if other.application_id != link.application_id:
-                self.log(f" skip: application_id mismatch ({other.tag} "
-                         f"{other.application_id!r} != {link.application_id!r})")
                 continue
             if other.is_audio == link.is_audio:
                 self.log(f" skip candidate : already_paired={int(bool(other.session))}, "

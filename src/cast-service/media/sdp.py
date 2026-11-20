@@ -35,6 +35,16 @@ VIDEO_CODECS: tuple[str, ...] = ("H265", "H264", "VP8", "VP9")
 VIDEO_CLOCK_RATE = 90000
 VIDEO_PAYLOADS: dict[str, int] = {"H265": 96, "H264": 97, "VP8": 98, "VP9": 99}
 
+# Paramètres `fmtp` par codec, repris de l'answer officielle capturée le 12/11
+# (`captures/odmf_sdp_answer_10nov_1206_h265.txt` : H264 `profile-level-id=42e01f`,
+# H265 `level-id=93`). Sans eux le téléphone ne reconnaît pas H264_BASELINE
+# (`No payload types with name H264`, 20/11) et l'encodeur ne démarre pas.
+VIDEO_FMTP: dict[str, str] = {
+    "H265": "level-id=(string)93",
+    "H264": ("profile-level-id=(string)42e01f,packetization-mode=(string)1,"
+             "level-asymmetry-allowed=(string)1"),
+}
+
 RECVONLY = "recvonly"
 
 
@@ -53,8 +63,9 @@ def video_codec_preferences(codecs: Sequence[str] = VIDEO_CODECS) -> Gst.Caps:
         raise ValueError(f"codecs vidéo non gérés: {inconnus}")
     return Gst.Caps.from_string(
         ";".join(
-            "application/x-rtp,media=video,encoding-name=%s,clock-rate=%d,payload=%d"
-            % (codec, VIDEO_CLOCK_RATE, VIDEO_PAYLOADS[codec])
+            "application/x-rtp,media=video,encoding-name=%s,clock-rate=%d,payload=%d%s"
+            % (codec, VIDEO_CLOCK_RATE, VIDEO_PAYLOADS[codec],
+               "," + VIDEO_FMTP[codec] if codec in VIDEO_FMTP else "")
             for codec in codecs
         )
     )
@@ -96,6 +107,19 @@ def inject_bitrate(sdp: str, min_kbps: int, max_kbps: int) -> str:
         "SDP: m=video contrainte à %d..%d kbps (b=AS:%d)", min_kbps, max_kbps, max_kbps
     )
     retouche = separator.join(lines[:start] + section + lines[end:])
+    return retouche + separator if sdp.endswith(separator) else retouche
+
+
+def strip_rtcp_mux_only(sdp: str) -> str:
+    """Retire `a=rtcp-mux-only` (RFC 8858), absent du SDP officiel.
+
+    webrtcbin l'ajoute par défaut ; le téléphone (libortc) le refuse :
+    `Invalid state for RTCP mux answer` -> `Failed to setup RTCP mux` ->
+    `MEDIA_FAILED` (capture du 20/11). `a=rtcp-mux` seul suffit et est officiel.
+    """
+    lines, separator = _split_lines(sdp)
+    epure = [line for line in lines if line.strip() != "a=rtcp-mux-only"]
+    retouche = separator.join(epure)
     return retouche + separator if sdp.endswith(separator) else retouche
 
 

@@ -232,6 +232,10 @@ class GstMediaSession(MediaSession):
             self._webrtc.emit("add-transceiver", direction, sdp_tools.audio_codec_preferences())
         self._webrtc.emit("add-transceiver", direction, sdp_tools.video_codec_preferences())
 
+        # Pas de DataChannel WebRTC (`m=application`) : le téléphone le rejette dans
+        # son answer (video-seul, 20/11). Le consult passe par customBroadcast ; il
+        # doit être caché avant MEDIA_CONNECTED (cf. schedule_consult côté signalisation).
+
         self._bus = self._pipeline.get_bus()
         self._stats_source = self._runner.add_timeout(STATS_INTERVAL_MS, self._tick)
         self._pipeline.set_state(Gst.State.PLAYING)
@@ -314,6 +318,7 @@ class GstMediaSession(MediaSession):
     def _tune(self, sdp: str) -> tuple[str, GstSdp.SDPMessage]:
         with self._state_lock:
             plage = self._bitrate
+        sdp = sdp_tools.strip_rtcp_mux_only(sdp)
         if plage is None:
             log.info("SDP local: aucune plage de débit imposée (set_bitrate_range non appelé)")
             tuned = sdp

@@ -120,12 +120,19 @@ def make_media_session(
 
     `odmf/signaling.py` l'appelle une fois par session appairée, avec exactement ces
     quatre callbacks nommés ; les tests injectent `media.fake.FakeMediaSession`.
+
+    `video_only=True` : le téléphone est `ONLY_VIDEO` sur le chemin PC_CAST (même
+    audio REMOTE) et rejette le `m=audio` ; comme la vidéo est `bundle-only`, ce
+    rejet casse le transport (`Failed to setup RTCP mux`, 20/11). L'offre vidéo-seule
+    est celle qui marchait le 12/11 (`captures/odmf_sdp_answer_10nov_1358_sendonly.txt`,
+    `BUNDLE 0` sans audio).
     """
     factory = _resolve_session_class()
     return factory(on_local_description=on_local_description,
                    on_local_candidate=on_local_candidate,
                    on_stats=on_stats,
-                   on_error=on_error)
+                   on_error=on_error,
+                   video_only=True)
 
 
 def hardware_info() -> dict:
