@@ -1,0 +1,14 @@
+{
+  "name": "oplus-connect-linux-harness",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Experimental harness: run O+ Connect official asar under Electron on Linux",
+  "scripts": {
+    "harness": "./harness/run.sh",
+    "harness:rebuild": "./harness/patches/reset.sh",
+    "harness:verify": "node harness/patches/verify.js"
+  },
+  "devDependencies": {
+    "electron": "^26.6.10"
+  }
+}

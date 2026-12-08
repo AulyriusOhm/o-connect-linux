@@ -2,6 +2,8 @@
 official/
 node_modules/
 harness/logs/
+# copie de travail du harness, reconstruite par harness/patches/reset.sh (~180 Mo)
+harness/app/
 
 # Python
 __pycache__/
