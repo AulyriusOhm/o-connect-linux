@@ -5,6 +5,7 @@ Imite le serveur RTSP du téléphone 14.x (`libheycastcore.so`, fork
 **pilote tout** à la connexion TCP :
 
     OPTIONS * (CSeq 1)                             -> sink 200 Public
+    (la source attend l'OPTIONS * du sink avant son GET_PARAMETER)
     GET_PARAMETER rtsp://localhost/wfd1.0 (noms)   -> sink 200, VALEURS des capacités
     SET_PARAMETER rtsp://localhost/wfd1.0          -> sink 200
         (paramètres négociés + wfd_presentation_URL: rtsp://<tel>:<port>/wfd1.0/streamid=0 none)
@@ -60,6 +61,7 @@ class WfdSource:
         self.sink_caps_headers: dict = {}
         self.m1_headers: dict = {}
         self.sink_cseqs: list[int] = []
+        self.sink_methods: list[str] = []
         self.sink_rejected: list[str] = []
         self.client_port = 0
         self.played = False
@@ -69,6 +71,7 @@ class WfdSource:
         self._buf = b""
         self._cseq = 0
         self._pending: dict[int, asyncio.Future] = {}
+        self._sink_options: asyncio.Event | None = None
         self._closed = False
 
     async def start(self) -> int:
@@ -107,6 +110,7 @@ class WfdSource:
                          writer: asyncio.StreamWriter) -> None:
         self._writer = writer
         self._closed = False
+        self._sink_options = asyncio.Event()
         driver = asyncio.ensure_future(self._source_handshake())
         try:
             while not self._closed:
@@ -223,6 +227,12 @@ class WfdSource:
             if status != 200:
                 self.errors.append(f"réponse OPTIONS du sink -> {status}")
                 return
+            try:
+                await asyncio.wait_for(self._sink_options.wait(), 3.0)
+            except asyncio.TimeoutError:
+                self.errors.append("le sink n'a pas envoyé son OPTIONS * : "
+                                   "la source reste muette (comportement réel)")
+                return
             names = ("wfd_video_formats\r\nwfd_audio_codecs\r\n"
                      "wfd_client_rtp_ports\r\nwfd_uibc_capability\r\n").encode()
             status, cap_headers, body = await self._request(
@@ -263,9 +273,12 @@ class WfdSource:
         cseq = headers.get("cseq", "0")
         if cseq.isdigit():
             self.sink_cseqs.append(int(cseq))
+        self.sink_methods.append(method)
         session = {"Session": "1;timeout=60"}
         if method == "OPTIONS":
             await self._reply(cseq, 200, {"Public": PUBLIC})
+            if self._sink_options is not None:
+                self._sink_options.set()
         elif method in ("GET_PARAMETER", "SET_PARAMETER"):
             self.sink_rejected.append(method)
             await self._reply(cseq, 454, session)

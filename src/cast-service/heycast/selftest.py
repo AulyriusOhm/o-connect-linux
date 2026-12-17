@@ -4,10 +4,12 @@
     python3 src/cast-service/heycast/selftest.py
 
 Le faux source joue le serveur RTSP du téléphone 14.x (`rtsp://127.0.0.1:<port>/wfd1.0`,
-source qui **pilote tout** : OPTIONS + GET_PARAMETER(noms) -> capacités sink en
-valeurs, puis SET_PARAMETER négocié + `wfd_presentation_URL`, et répond `454` à tout
-GET_PARAMETER/SET_PARAMETER du sink) ; `WfdSink` répond puis enchaîne SETUP + PLAY et
-décode les frames GStreamer (`tsdemux -> h265parse -> libde265dec`).
+« half source-first » : `OPTIONS *` puis attend l'`OPTIONS *` du sink avant son
+`GET_PARAMETER(noms)` -> capacités sink en valeurs, puis `SET_PARAMETER` négocié +
+`wfd_presentation_URL`, puis trigger `wfd_trigger_method: SETUP` ; répond `454` à tout
+`GET_PARAMETER`/`SET_PARAMETER` du sink) ; `WfdSink` répond, envoie son `OPTIONS *`
+puis enchaîne `SETUP` + `PLAY` et décode les frames GStreamer
+(`tsdemux -> h265parse -> libde265dec`).
 """
 
 from __future__ import annotations
@@ -90,11 +92,15 @@ async def run(args) -> int:
     check(source.sink_cseqs and min(source.sink_cseqs) >= 1000,
           "CSeq du sink >= 1000 (pas de collision avec les CSeq 1/2/3 du téléphone)",
           str(source.sink_cseqs))
-    check(not source.sink_rejected,
-          "le sink n'envoie ni GET_PARAMETER ni SET_PARAMETER (454 chez le vrai tél)",
-          str(source.sink_rejected))
-    check(methods[:2] == ["SETUP", "PLAY"],
-          "handshake sink : SETUP -> PLAY sur la wfd_presentation_URL du source",
+    check(source.sink_methods[:3] == ["OPTIONS", "SETUP", "PLAY"]
+          and "GET_PARAMETER" not in source.sink_methods
+          and "SET_PARAMETER" not in source.sink_methods
+          and "TEARDOWN" not in source.sink_methods,
+          "le sink envoie uniquement OPTIONS * puis SETUP et PLAY (jamais "
+          "GET_PARAMETER/SET_PARAMETER/TEARDOWN)",
+          str(source.sink_methods))
+    check(methods[:3] == ["OPTIONS", "SETUP", "PLAY"],
+          "handshake sink : OPTIONS * -> SETUP -> PLAY sur la wfd_presentation_URL",
           str(methods))
     check(all(code == 200 for _, _, code in stats["exchanges"]),
           "toutes les requêtes RTSP du sink -> 200", str(stats["exchanges"]))

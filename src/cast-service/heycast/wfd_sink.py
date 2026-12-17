@@ -6,6 +6,8 @@ serveur RTSP `rtsp://<tel>:7236/wfd1.0` (`org.wfa.wfd1.0`). **Le source pilote t
 (relevé live des fenêtres 16:05/16:09) :
 
     source -> sink  OPTIONS * RTSP/1.0 (Require: org.wfa.wfd1.0)          -> 200 Public
+    sink -> source  OPTIONS * RTSP/1.0 (Require: org.wfa.wfd1.0, CSeq 1000) -> 200 Public
+                    (la source attend NOTRE OPTIONS avant d'envoyer son GET_PARAMETER)
     source -> sink  GET_PARAMETER rtsp://localhost/wfd1.0 (NOMS)          -> 200 text/parameters
                     corps = VALEURS des capacités sink (wfd_video_formats,
                     wfd_audio_codecs, wfd_client_rtp_ports, wfd_uibc_capability…)
@@ -14,9 +16,11 @@ serveur RTSP `rtsp://<tel>:7236/wfd1.0` (`org.wfa.wfd1.0`). **Le source pilote t
     sink -> source  SETUP <wfd_presentation_URL> Transport: RTP/AVP/UDP;unicast;client_port=P-P+1
     sink -> source  PLAY  <wfd_presentation_URL>                          -> RTP/MPEG-TS vers P
 
-Le sink n'envoie NI `OPTIONS` NI `GET_PARAMETER` NI `SET_PARAMETER` : le source répond
-`454 Session Not Found` à tout `GET_PARAMETER` du sink (constaté). CSeq du sink à
-partir de 1000, pas de `Session:` avant la réponse SETUP.
+Le sink n'envoie NI `GET_PARAMETER` NI `SET_PARAMETER` : le source répond
+`454 Session Not Found` + `onDisplayError 2` à tout `GET_PARAMETER` du sink (constaté).
+Seul `OPTIONS *` sortant est requis (la source reste muette 14 s sans lui, puis
+`-104 Connection reset by peer`). CSeq du sink à partir de 1000, pas de `Session:`
+avant la réponse SETUP, jamais de `TEARDOWN` ni de fermeture sur erreur.
 
 Usage :
     source scripts/oc_gst_env.sh
@@ -121,6 +125,7 @@ class WfdSink:
         self._pending: dict[int, asyncio.Future] = {}
         self._session_id = ""
         self._reader_task: asyncio.Task | None = None
+        self._source_options: asyncio.Event | None = None
         self._source_asked: asyncio.Event | None = None
         self._source_params_ready: asyncio.Event | None = None
         self._trigger_setup: asyncio.Event | None = None
@@ -234,6 +239,8 @@ class WfdSink:
         if method == "OPTIONS":
             self.log(f"[wfd] << OPTIONS cseq={cseq}")
             await self._respond(cseq, 200, {"Public": PUBLIC})
+            if self._source_options is not None:
+                self._source_options.set()
         elif method == "GET_PARAMETER":
             names = parse_names(body)
             caps = self.sink_capabilities()
@@ -309,6 +316,7 @@ class WfdSink:
 
     async def handshake(self) -> dict:
         self.reader, self.writer = await self._connect()
+        self._source_options = asyncio.Event()
         self._source_asked = asyncio.Event()
         self._source_params_ready = asyncio.Event()
         self._trigger_setup = asyncio.Event()
@@ -316,15 +324,27 @@ class WfdSink:
         self.log(f"[wfd] connecté {self.host}:{self.port}, port RTP local "
                  f"{self.video_port}")
 
-        # Le source pilote : OPTIONS + GET_PARAMETER(noms) -> nos capacités,
-        # puis SET_PARAMETER(paramètres négociés + wfd_presentation_URL).
+        # 1. La source ouvre : OPTIONS * (CSeq 1) -> 200 Public.
+        try:
+            await asyncio.wait_for(self._source_options.wait(),
+                                   self.handshake_timeout)
+        except asyncio.TimeoutError:
+            raise RuntimeError("la source n'a pas ouvert par OPTIONS *") from None
+        # 2. La source attend NOTRE OPTIONS * avant d'émettre son GET_PARAMETER.
+        status, _h, _b = await self._request(
+            "OPTIONS", "*", {"Require": "org.wfa.wfd1.0"})
+        if status != 200:
+            raise RuntimeError(f"OPTIONS * (sink) -> {status}")
+        self.log("[wfd] OPTIONS * du sink acquitté, la source enchaîne")
+        # 3. OPTIONS + GET_PARAMETER(noms) -> nos capacités en valeurs, puis
+        #    SET_PARAMETER(paramètres négociés + wfd_presentation_URL).
         try:
             await asyncio.wait_for(self._source_asked.wait(),
                                    self.handshake_timeout)
         except asyncio.TimeoutError:
             raise RuntimeError("le source n'a pas demandé nos capacités "
                                "(GET_PARAMETER) à temps") from None
-        self.log("[wfd] M1/M2/M3 : OPTIONS + GET_PARAMETER du source acquittés")
+        self.log("[wfd] M2/M3 : GET_PARAMETER du source acquitté")
         try:
             await asyncio.wait_for(self._source_params_ready.wait(),
                                    self.handshake_timeout)

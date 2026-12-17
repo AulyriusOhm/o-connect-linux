@@ -32,7 +32,11 @@ Séquence observée en live (fenêtres 16:05/16:09, logs tél #130 + sink `/tmp/
 
 1. `source -> sink` `OPTIONS * RTSP/1.0` (`CSeq: 1`, `Require: org.wfa.wfd1.0`) →
    sink `200` avec `Public` (sans `Session`)
-2. `source -> sink` `GET_PARAMETER rtsp://localhost/wfd1.0` (`CSeq: 2`) dont le corps
+2. `sink -> source` `OPTIONS * RTSP/1.0` (`CSeq: 1000`, `Require: org.wfa.wfd1.0`)
+   → `200` : **half source-first**, la source reste muette 14 s (puis
+   `-104 Connection reset by peer` / `onDisplayError 2`) tant qu'elle n'a pas reçu
+   l'`OPTIONS *` du sink
+3. `source -> sink` `GET_PARAMETER rtsp://localhost/wfd1.0` (`CSeq: 2`) dont le corps
    liste les **noms** `wfd_video_formats`, `wfd_audio_codecs`, `wfd_client_rtp_ports`,
    `wfd_uibc_capability` → sink `200 Content-Type: text/parameters` avec ses
    **valeurs** :
@@ -47,16 +51,16 @@ Séquence observée en live (fenêtres 16:05/16:09, logs tél #130 + sink `/tmp/
    corps de son `GET_PARAMETER` → renvoyer **toutes** les capacités (pas de filtre par
    noms demandés). Corps vide ou absence de `wfd_client_rtp_ports` →
    `Sink doesn't report its choice of …` puis `onDisplayError 2`.
-3. `source -> sink` `SET_PARAMETER rtsp://localhost/wfd1.0` (`CSeq: 3`) : le source
+4. `source -> sink` `SET_PARAMETER rtsp://localhost/wfd1.0` (`CSeq: 3`) : le source
    renvoie les paramètres **négociés** (formats/audio/port RTP du sink renvoyés),
    `wfd_presentation_URL: rtsp://192.168.42.10/wfd1.0/streamid=0 none` (sans port :
    on reste sur la **même connexion TCP** 7236), sa propre `wfd_uibc_capability`
    (`input_category_list=GENERIC,HIDC;…;port=4321`) et `Rotation: 0` → sink `200`.
-4. `source -> sink` `SET_PARAMETER` `CSeq: 4` `wfd_trigger_method: SETUP` → sink `200`
-5. `sink -> source` `SETUP <wfd_presentation_URL>` avec
+5. `source -> sink` `SET_PARAMETER` `CSeq: 4` `wfd_trigger_method: SETUP` → sink `200`
+6. `sink -> source` `SETUP <wfd_presentation_URL>` avec
    `Transport: RTP/AVP/UDP;unicast;client_port=P-P+1` → `200` (`Transport:
    RTP/AVP/UDP;unicast;client_port=P-P+1;server_port=S-S+1`, `Session`)
-6. `sink -> source` `PLAY <wfd_presentation_URL>` → `200`, RTP/MPEG-TS vers `P`
+7. `sink -> source` `PLAY <wfd_presentation_URL>` → `200`, RTP/MPEG-TS vers `P`
 
 ⚠️ Ne **jamais** envoyer `GET_PARAMETER`/`SET_PARAMETER`/`TEARDOWN` depuis le sink :
 `GET_PARAMETER` → `454 Session Not Found` + `onDisplayError 2` (c'est ce qui tuait la
@@ -121,6 +125,16 @@ $ python3 src/cast-service/heycast/wfd_sink.py --host 192.168.42.10 --port 7236
 [wfd] branche H265 montée
 [wfd] PREMIÈRE TRAME DÉCODÉE 1272x2772 (H265)
 ```
+
+**SETUP → 403 Forbidden** (reverse `onSetupRequest` / `PlaybackSession::init` /
+`RTPSender::initAsync`, 0xac3c0 / 0x9a18c / 0x8ff70) : l'URL (`rtsp://…/wfd1.0/streamid=0`
+attendue `startsWith("rtsp://")` + `endsWith("/wfd1.0/streamid=0")`) invalide → 404 ; un
+Transport invalide → 461 ; sinon échec de `PlaybackSession::init` → **403** (404 si -2). `init` = `setupPacketizer` puis `MediaSender::initAsync` → `RTPSender::initAsync(
+client-ip, client_port, mode)` (mode 2 = UDP → `ANetworkSession::createUDPSession(
+port local aléatoire 1024..65536, client-ip, client_port)`, 100 tentatives puis
+`E/RTPSender: create rtp Session 100 times failed.` → -38). Le logcat tél (tags
+`RTPSender`, `MediaSender`, `NetworkSession`, `PlaybackSession`, `WifiDisplaySource`)
+donne la cause exacte à l'instant du 403.
 
 ## 4. Reste à valider en réel
 
