@@ -13,6 +13,7 @@
 #   OC_LAN_PHONE_IP=192.168.42.10   IP du téléphone (cible des ANNOUNCE SDP TCP:10150)
 #   OC_LAN_LOG_DIR=/tmp/oc-lan      logs et pidfiles
 #   OC_LAN_DEVICE_TYPE=6            deviceType annoncé (DT: 6 = SYNERGY_PC, valeur du legacy validé)
+#   OC_LAN_GST=1                    source scripts/oc_gst_env.sh (GstWebRTC/GstSdp locaux) ; 0 pour ne pas le faire
 #   OC_LAN_DURATION=0               durée totale en secondes (0 = jusqu'à SIGINT/--stop)
 #   HARNESS_EXIT_MS=180000          durée d'un run Electron (la boucle de relance reprend après)
 #   OC_LAN_LOOP=1                   relance l'UI officielle quand elle sort (1) ; sinon un seul run
@@ -274,13 +275,22 @@ done
 say "pile LAN : PC=$HOST_IP -> téléphone=$PHONE_IP (logs $LOG_DIR)"
 say "env : DSP_LOCAL_IP=$DSP_LOCAL_IP DSP_DEVICE_TYPE=$DSP_DEVICE_TYPE DSP_ANNOUNCE_TARGETS=$DSP_ANNOUNCE_TARGETS CAST_SERVER_IP=$CAST_SERVER_IP CAST_SIGNALING_HOST=$CAST_SIGNALING_HOST"
 
-# --- 0. nettoyage des reliquats ---------------------------------------------
+# --- 1. env GStreamer (GstWebRTC/GstSdp + plugins nice/de265/x264 du préfixe local) ---
+# Indispensable au chemin média réel de cast-service, y compris quand c'est l'UI qui le
+# spawne (phoneCast.exe hérite de l'env d'Electron, donc de celui-ci).
+if [ "${OC_LAN_GST:-1}" = 1 ] && [ -f "$ROOT/scripts/oc_gst_env.sh" ]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/scripts/oc_gst_env.sh"
+  say "env GStreamer : GstWebRTC=$([ -f "${GI_TYPELIB_PATH%%:*}/GstWebRTC-1.0.typelib" ] && echo ok || echo ABSENT) plugins=${GST_PLUGIN_PATH:-}"
+fi
+
+# --- 2. nettoyage des reliquats ---------------------------------------------
 pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
 kill_worktree_services
 sleep 0.5
 rm -f /tmp/oplus-dsp-ipc /tmp/oplus-dsp-event /tmp/oplus-cast-ipc /tmp/oplus-cast-event
 
-# --- 1. cast-service : identité ODMF + signalisation 7236 -------------------
+# --- 3. cast-service : identité ODMF + signalisation 7236 -------------------
 printf '===== %s cast-service (identité ODMF, signalisation %s) =====\n' "$(date -Is)" "$CAST_SIGNALING_PORT" >> "$LOG_DIR/cast-service.log"
 ( cd "$ROOT/src/cast-service" && exec python3 -m main ) >> "$LOG_DIR/cast-service.log" 2>&1 &
 echo $! > "$LOG_DIR/cast-service.pid"
@@ -305,7 +315,7 @@ else
   say "cast-service laissé actif (mode stack seule)"
 fi
 
-# --- 2. dsp-service : SDP/SCP/EPI + ANNOUNCE vers le téléphone --------------
+# --- 4. dsp-service : SDP/SCP/EPI + ANNOUNCE vers le téléphone --------------
 printf '===== %s dsp-service (PC=%s téléphone=%s) =====\n' "$(date -Is)" "$HOST_IP" "$PHONE_IP" >> "$LOG_DIR/dsp-service.log"
 ( cd "$ROOT/src/dsp-service" && exec python3 -m main ) >> "$LOG_DIR/dsp-service.log" 2>&1 &
 echo $! > "$LOG_DIR/dsp-service.pid"
@@ -344,7 +354,7 @@ if [ "$MODE" = stack ]; then
   exit 0
 fi
 
-# --- 3. UI officielle 16.0.33 sous harnais Electron -------------------------
+# --- 5. UI officielle 16.0.33 sous harnais Electron -------------------------
 cp -p "$ROOT/harness/harness-main.js" "$ROOT/harness/app/resources/app/harness-main.js"
 # Le lanceur phoneCast.exe du harnais écrit dans un pipe que l'UI jette : on le régénère
 # (artéfact runtime ignoré par git) avec redirection vers $LOG_DIR/cast-service.log pour
