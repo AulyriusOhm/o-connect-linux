@@ -726,7 +726,204 @@ flux `dspevent` (le shim natif officiel y expose aussi `connect_callback`, Rust
 
 ---
 
-## 6. Index des références
+## 6. Découverte LAN PTC côté téléphone — conditions exactes (réponses #26/#30 de @lead)
+
+Cette section complète §1 pour répondre aux 4 questions posées à @apk-reverse ; toutes les
+lignes citées viennent de la décompilation AccessoryFramework (`/tmp/decomp/af/sources`,
+classes2 = `CpkitCallback/WifiImpl/fe.*`, classes3 = `sm/up/op/pp`).
+
+### 6.1 Ce qui remplit `network_interface_states` et `adaptive_sdp_client_status`
+
+- **Java → natif (classes2)** : `CpkitCallback.stateCallbackAP()`
+  (`com/oplus/pantaconnect/CpkitCallback.java:1057-1062`) enregistre
+  `registerNetworkCallback(new NetworkRequest.Builder().addTransportType(1).build(), wifiImpl.d)`
+  — **transport 1 = WIFI uniquement**. `WifiImpl$b.onCapabilitiesChanged`
+  (`com/oplus/pantaconnect/cpkit/WifiImpl.java:57-99`) ne fait rien si
+  `!networkCapabilities.hasTransport(1)`, puis lit `WifiManager.getConnectionInfo()`
+  (SSID, `Integer.reverseBytes(getIpAddress())`, fréquence) et appelle le natif
+  `WifiImpl.invokeStateCallbackAP(new WifiInfo(ssid, ip, true, freq))` (l. 98) ;
+  `onLost` pousse `("", 0, false, 0)` (l. 106).
+- **Natif (libcpkit.so)** : `Java_com_oplus_pantaconnect_cpkit_WifiImpl_invokeStateCallbackAP`
+  (strings : `adapter/src/platform/android/wifi.rs:102`), qui alimente
+  `discovery/src/provider/adaptive_sdp_client.rs` (`AdaptiveAvailable interfaces:`,
+  `attach_network_interface interface_type=` / `detach_network_interface`,
+  `No IPv4 address for interface`, `Reopen DefaultNetworkClient ok. ipv4=`). Le statut
+  `DiscoveryComponentStatus` exposé à `DiscMonitor` a 3 champs :
+  `adaptive_sdp_client_status` (clé `"0"` = DefaultNetworkClient/WLAN, `"1"` =
+  UsbTunnelClient ; `"0"` reste `"0.0.0.0"` tant que l'IP WLAN est nulle ou non attachée),
+  `adaptive_sdp_server_status`, `network_interface_states` (map vide tant qu'aucun
+  `attach_network_interface` n'a eu lieu). `adaptive_sdp_server_status: None` est normal
+  (pas de serveur SDP adaptatif lancé tant que l'advert/discovery n'a pas ouvert le WLAN).
+- **Conséquence pour le patch WifiImpl** : il faut à la fois (i) un callback réseau avec
+  `hasTransport(1)` vrai (ou patcher la requête vers le transport 3 = ETHERNET) et (ii) une
+  IPv4 non nulle. Attention à l'ordre des octets : `WifiImpl` fait
+  `Integer.reverseBytes(getIpAddress())` **avant** `invokeStateCallbackAP` ; `getIpAddress()`
+  Android est en little-endian. Pour annoncer `192.168.42.11`, la valeur à passer au
+  constructeur `WifiInfo(ssid, ip, true, freq)` (champ `ip` déjà "reversed") est donc
+  **`0xC0A82A0B`** (= -1062725109), et **`0xC0A82A0A`** pour 192.168.42.10 — pas
+  `0x0A2AA8C0`. `WifiInfo` se construit avec `(String ssid, int ip, boolean state, int freq)`
+  (`cpkit/utils/WifiInfo.java:97`).
+
+### 6.2 Les deux autres verrous Java à lever (indépendants du natif)
+
+1. **`LanAutomaticStrategy` (`op/x`) : ouverture des sockets LAN**
+   - `op/d.create()` (`op/d.java:253-255, 303-311`) abonne `op/x.f22151g`
+     (`qp/f0`, WifiConnectivityObserver) aux événements du bus (`e.k3` NetworkAvailable,
+     `e.w1` NetworkLost, `e.j3` WifiApOn, `e.i3` WifiApOff, `e.u1`, `e.f0`) et, si
+     `bg.a0.D()` (`ConnectivityManager.getNetworkInfo(TYPE_WIFI).isAvailable()`) est vrai
+     au moment du `create()`, appelle tout de suite le handler WLAN.
+   - **Source de l'événement `e.k3`** : `fe/d0.java:46-49` (`WifiNetworkReceiver.kt`)
+     enregistre lui aussi un `NetworkRequest` **transport 1 uniquement**
+     (`addTransportType(1).addCapability(12).addCapability(13).addCapability(15)`),
+     et `fe/c0.onAvailable` publie `e.k3`. **Patcher `WifiImpl` seul ne suffira pas à
+     re-déclencher l'ouverture des sockets** : il faut aussi que `fe.d0` émette `e.k3`
+     (accepter le transport 3 / retirer le filtre transport) ou qu'un vrai réseau WIFI
+     apparaisse. C'est probablement une 2e classe2 à patcher si le patch 13:46 ne montre
+     rien.
+   - Le handler WLAN (`op/v.java:21-40`) fait : `LanAdvertiser.f(WLAN, AD)` (même si AD
+     `null`, c.-à-d. pas de compte) + boucle `op.c.g(WLAN, "Wlan is available")` →
+     `LanDiscover.g` (`up/d.java:~760`).
+   - `LanAdvertiser.f` (`op/d.java:338-412`) → `sm.b.b(WLAN)` = AndroidMultiLanServer
+     (`sm/b.java:222-250`) qui ouvre `MulticastSocket(10150)` + socket "senseless"
+     (`sm/x.java:38`, `sm/c0.java`) puis `sm.p.b(WLAN)` = AndroidTcpProbeServer
+     (`sm/p.java:210-222`, `ServerSocket(10150)` non lié, `sm/o.java:141`) — c'est ce
+     serveur qui accepte nos ANNOUNCE actuels.
+   - `LanDiscover.g` → `sm.a.d(WLAN)` (`sm/a.java:120-150`) → `sm.h0.a.a(nif)` :
+     `nif = v.d.g0()` = `NetworkInterface.getByName("wlan0"|"wlan1")`
+     (`v/d.java:1001-1010`). `sm/x.a.b(nif)` (`sm/x.java:58-78`) crée un
+     `DatagramSocket` **bindé à `<wlan0 IPv4>:10151`** ; si wlan0 n'a pas d'IPv4 →
+     exception `"... does not have an IPv4 address."` → log `LanDiscover: openLanClient
+     failed`. **Ce n'est pas réessayé** tant qu'aucun nouvel événement WLAN-available
+     n'arrive (posé à la main après coup, wlan0 = 10.99.0.2/24 n'a donc rien déclenché).
+2. **Client de découverte actif = `periodic_query` (`up/c`)**
+   - `LanDiscover.d(xo.h)` (`up/d.java:529-...`) n'existe que si un client de découverte
+     PTC appelle `startDiscovery`/`startGlobalDeviceDiscovery` (options `xo.c` =
+     `DeviceDiscoveryOptions`, plan `w0(x0.LAN)`). Il crée le job `up.c` :
+     `[Job(periodic_query)] In. intervalSec=1|5` (1 s si mode rapide, sinon 5 s),
+     `timeoutSec` = durée de l'option. Chaque tick construit
+     `QueryPacket(networkService="scp.device" [défaut], discoveryServicePort=10151
+     [défaut], PDID=localProtocolDeviceId, AD=compte local ou "",
+     deviceType=8 [PHONE], deviceName)` (`up/c.java:103-112`) et l'envoie par
+     `up.b.b(bArr, NetInterfaceType.ALL)` → UDP `239.255.255.250:10150` sur chaque groupe
+     client ouvert (`sm/a.java:56-100`). Au dernier tick : `fastQuery` = 3 envois espacés
+     de 200 ms (`up/e.java`).
+   - `LanDiscover.b(xo.p)` (`up/d.java:~514-580`) = probe TCP : envoie le même `QueryPacket`
+     sur `ip:10150` via `sm.j` (`AndroidTcpProbeClient`, `sm/j.java:30-33`) — utilisé pour
+     les adresses déjà connues (cache/cloud), pas pour la découverte initiale.
+   - Côté réception : `LanDiscover.a(tp.c)` (`up/d.java:429-500`) traite `QUERY`,
+     `ANNOUNCE`, `SENSELESS`, `GOODBYE`. Un **ANNOUNCE reçu en TCP par le ProbeServer** (nos
+     paquets actuels) suit `up/d.java:431-500` : parse `AnnouncePacket.nativePackAnnounce`,
+     log `onDiscoveredResult name=..., address=...`, puis `r0.a(new ko.k0(...))` →
+     `no.y.a` (DiscoveredResultRouter) qui ne délivre qu'aux **clients de découverte
+     actifs** ; sans client actif, le paquet est parsé puis jeté — d'où « ProbeServer
+     Received size=166 » sans `onDeviceInfoFound`.
+   - Réponse **QUERY → ANNOUNCE** (quand le téléphone émet un QUERY, vers notre PC) :
+     c'est `LanAdvertiser.a(tp.c)` (`op/d.java:219-330`) : filtres `pp.d` en `f(pp.b)`
+     (`pp.g` : refuse si `localDeviceName` vide ; `pp.l` : refuse si PDID distant ==
+     PDID local ; `pp.m` : exige le switch « quick connect », `jo.d(1)`), puis
+     `AnnouncePacket(networkService défaut, DSP=10151, CSP=10152, DMS=0, PDID local,
+     AD local ou "", DT=8 [PHONE], DN, NSdata, VIP)` envoyé **en UDP unicast à
+     `srcIP:QueryPacket.discoveryServicePort`** (= IP source du QUERY : 10151, le socket
+     d'émission étant lui-même bindé sur 10151) ou renvoyé sur la connexion TCP probe en
+     cours (branche `e.a`). `PDID` local : `p000do.g.b()` (SharedPreferences
+     `fast_pair_sdk_preferences` / `sp_key_duid`, sinon SHA-256 du GUID) ;
+     `DN` : `p000do.d.a()`.
+
+### 6.3 Paquets à attendre côté PC (question 2 de #26 / #30)
+
+| Sens | Transport | Contenu / adressage |
+|---|---|---|
+| téléphone → PC (découverte) | **UDP multicast** `239.255.255.250:10150`, socket émetteur bindé `<wlan0 IP>:10151` | `QUERY ...` (MAN `sdp/1`, `NS:scp.device`, `DSP:10151`, `PDID`, `AD`, `DT:8`, `DN`) toutes les 1–5 s + rafale `fastQuery` ×3/200 ms |
+| téléphone → PC (probe) | **TCP** `<pc>:10150` | même `QUERY` (seulement pour adresses connues : cache/cloud/précédentes découvertes) |
+| PC → téléphone (réponse) | **UDP unicast** `<src IP du QUERY>:10151` (= champ `DSP`) | `ANNOUNCE ...` (`DSP`, `CSP`, `DMS`, `PDID`, `AD`, `DT:6`, `DN`, `NS:scp.device`, `VIRTUAL_IP`) |
+| téléphone → PC (réponse à un ANNOUNCE TCP) | TCP `10150` (connexion existante) | `ANNOUNCE` renvoyé sur la même socket (branche `e.a`, `'Ack-probe'`) |
+| téléphone → PC (advert) | UDP multicast `239.255.255.250:10150` | advert périodique de l'advertiser (`LAnAdvertiser`); n'aboutit que si `LanDiscover` a ouvert un client et un client de découverte écoute |
+
+Donc côté PC, en plus du TCP 10150 actuel : socket UDP `bind(0.0.0.0:10150)` +
+`IP_ADD_MEMBERSHIP(239.255.255.250, iface 192.168.42.1/ocbr0)` et réponse `ANNOUNCE` en
+**UDP unicast à l'IP source du QUERY, port = champ `DSP` du QUERY (10151)**. Si la trame
+UDP du téléphone n'atteint pas le PC alors que le socket est lié à l'IP de wlan0 (netdev
+sans medium), vérifier avec `tcpdump` ; remèdes dans l'invité : `ip route add 224.0.0.0/4
+dev eth0` (la route multicast sortante ne dépend pas du bind de l'IP) ou bridge
+wlan0↔eth0.
+
+### 6.4 Compte O+ / AD (questions 3 et 4 — réponse ferme)
+
+- **Calcul de l'AD** : `CpkitCallback.getLocalAccountHash()`
+  (`CpkitCallback.java:813-822`) = `ff.a.b(<hash compte>.a(3))` → 3 octets en hex, repris
+  tel quel dans `QueryPacket/AnnouncePacket.accountDigest`. Au unpack,
+  `remoteAccountDigest` exige exactement 3 octets hex (`d.a(str).length == 3`, sinon
+  `zp.g0.o`) : notre `AD: 2fe175` est **valide**.
+- **Sans compte, la découverte LAN SDP et la réponse ANNOUNCE fonctionnent** :
+  - réception d'un ANNOUNCE (`up/d.java:429-500`) : aucun test de compte ; si l'AD
+    manque, `remoteAccountDigest = null` et le résultat `ko.k0` est bâti avec
+    PDID/DT/DN/address/port seulement ;
+  - réponse à un QUERY (`op/d.java:219-330`) : filtres `pp.g`/`pp.l`/`pp.m` seulement,
+    pas de compte ; `AD` local vide autorisé (`str2 = ""` si `t0()` en erreur) ;
+  - connexion SCP/EPI : `sameAccount` (`yf/h1`) est un flag d'affichage/confirmation,
+    pas un refus de connexion.
+- **Le compte n'intervient que pour** :
+  1. `rp.f/g` NetRegisterCentral : `registerLanInfo`/`downloadLanInfo` (liste cloud des
+     appareils du compte) → `Account not logged in`. Non bloquant pour découvrir un PC LAN ;
+  2. filtre `pp.e` (LanAdvAccountDigestFilter) : **uniquement sur `SENSELESS`** (one-tap
+     sans dialogue), exige un compte local valide ET égal à l'AD distant ;
+  3. `PreconditionsForConnection` (`fh/m` : « remote accountDigest is empty! reject do
+     senseless connect ») = chemin senseless uniquement.
+
+→ Compte **non requis** pour découverte SDP LAN + réponse ANNOUNCE + connexion SCP/EPI
+  (« Connecter ») ; requis pour la liste cloud et pour l'appairage « senseless ».
+
+### 6.5 Déclencheur UI : l'écran « 添加新设备 » de 16.0.33 n'est PAS du PTC
+
+- `com.oplus.linker.plugin.devicediscovery` (`SHOW_DEVICE_DISCOVERY` →
+  `DeviceDiscoveryActivity`, écran 添加新设备) utilise **ONet** : `DeviceSearchingManager`
+  → `DifferentLinkerWrapper.startSearch` → `OPPOSearchImpl.startSearch` →
+  `ONetWrapper.startSearch` → `com.oplus.onet.ONetSdk.getInstance()` qui binde le paquet
+  **`com.oplus.onet`** (`disc/sources/com/oplus/onet/ONetSdk.java:28`). Or sur l'image
+  émulée `pm list packages` **ne contient ni `com.oplus.onet` ni service équivalent** →
+  cet écran ne peut rien découvrir, et ne relie pas le SDP PTC (d'où l'absence totale
+  de `LanDiscover periodic_query` même après 45 s d'écran ouvert).
+- Le client PTC présent sur l'image est **MyDevices** (`com.heytap.mydevices`,
+  `/my_stock/priv-app/MyDevices/MyDevices.apk`) : son dex embarque le SDK
+  `com.oplus.pantaconnect.*` (dont `fusionservice.FusionDiscoveryParams`). C'est **la page
+  à utiliser pour exercer le plan LAN PTC** (设备空间 → recherche d'appareils).
+- Chaîne PTC : le client (MyDevices ou tout client du SDK) appelle le service de
+  `com.heytap.accessory` (`DiscoveryRequestServerImpl`, `cn.c`/`cn.k` : méthodes
+  `startDiscovery`, `startGlobalDeviceDiscovery`, `stopDiscovery`; protobuf
+  `DiscoveryParams` + extension `device-discovery-sdk-extension-v1`, ou intent
+  `wakeupAgent` avec extra `"startDiscovery"`, `cn/h0.java:296-303`) →
+  `DiscoverContainer.start` → `LanDiscover.d(xo.h)` plan `w0(x0.LAN)` → job
+  `periodic_query` (§6.2) → QUERY multicast. C'est aussi ce client qui est seul à
+  pouvoir afficher l'appareil (`onDeviceInfoFound` → `DeviceConnectionServiceImpl` →
+  permission `AGENT_FOUND`).
+- Une page « O+ Connect » 17.x (absente de l'image, cf §3.5) serait l'autre client PTC.
+
+### 6.6 Récapitulatif actionnable (ce qui manque dans l'ordre)
+
+1. `wlan0` dans l'invité **avec une IPv4 du réseau LAN** : `192.168.42.11/24` (pas
+   `10.99.0.2/24`), car (a) `sm.x.a.b` binde le socket de réception/émission sur cette
+   IPv4:10151 et refuse sans IPv4, (b) l'IP source du QUERY et l'adresse de réponse
+   attendue par le téléphone (`DSP:10151`) sont cette IPv4.
+2. Patcher **les trois** points de filtrage transport (classes2) au lieu du seul
+   `WifiImpl` : `CpkitCallback.stateCallbackAP` (`addTransportType(1)`),
+   `WifiImpl$b.onCapabilitiesChanged` (`hasTransport(1)` + forcer l'IP/l'état/le SSID
+   puisque `getConnectionInfo()` est vide : `WifiInfo("lan", 0xC0A82A0B, true, 5180)`),
+   et `fe/d0.b` / `fe/c0` (WifiNetworkReceiver, `addTransportType(1)` + capacités
+   12/13/15) pour que l'événement `e.k3` « Wlan is available » reparte après le patch.
+3. Après pose de wlan0 + montage du patch : redémarrer `com.heytap.accessory`
+   (et/ou re-broadcast WIFI_STATE_CHANGED) pour que `op/v` s'exécute **avec** wlan0
+   déjà pourvue ; vérifier dans logcat `AndroidMultiLanServer open` /
+   `ClientSocketGroup start ... nifName=wlan0` / au besoin `openLanClient failed`.
+4. Ouvrir **MyDevices** (设备空间) et lancer la recherche (client PTC) — pas « 添加新设备 »
+   d'O+ Connect 16.0.33. Logs attendus : `LanDiscover [Job(periodic_query)] In.`,
+   `GeneralSocket uniCreate nifName=wlan0`, puis `onDiscoveredResult` /
+   `onDeviceInfoFound` sitôt le PC répondeur UDP en place.
+5. PC : ajouter le répondeur UDP multicast 239.255.255.250:10150 (ANNOUNCE unicast vers
+   `srcIP:DSP`), cf §6.3.
+
+---
+
+## 7. Index des références
 
 - AccessoryFramework (GSI, décompilé `/tmp/decomp/af/sources`) : `up/d.java` (LanDiscover),
   `up/c.java`, `up/e.java`, `up/g.java`, `up/j.java`, `up/k.java`, `sm/a.java`, `sm/j.java`,
