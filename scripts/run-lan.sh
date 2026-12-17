@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# Pile PC Linux O+ Connect sur la LAN réelle de l'émulateur ColorOS
+# (hôte 192.168.42.1 sur ocbr0 <-> téléphone 192.168.42.10).
+#
+#   ./scripts/run-lan.sh                # pile complète : identité cast-service -> dsp-service -> UI officielle
+#   ./scripts/run-lan.sh --stack-only   # cast-service + dsp-service vivants, sans Electron (débogage protocole)
+#   ./scripts/run-lan.sh --stop         # arrêt groupé de la pile
+#   ./scripts/run-lan.sh --status       # pids, ports, identité, dernières lignes utiles des logs
+#
+# Env (surcharges) :
+#   OC_LAN_HOST_IP=192.168.42.1     IP du PC sur la LAN (DSP_LOCAL_IP, CAST_SERVER_IP, VIRTUAL_IP SDP)
+#   OC_LAN_PHONE_IP=192.168.42.10   IP du téléphone (cible des ANNOUNCE SDP TCP:10150)
+#   OC_LAN_LOG_DIR=/tmp/oc-lan      logs et pidfiles
+#   OC_LAN_DURATION=0               durée totale en secondes (0 = jusqu'à SIGINT/--stop)
+#   HARNESS_EXIT_MS=180000          durée d'un run Electron (la boucle de relance reprend après)
+#   OC_LAN_LOOP=1                   relance l'UI officielle quand elle sort (1) ; sinon un seul run
+#
+# Ordre de démarrage (imposé) :
+#   1. cast-service : publie l'identité ODMF /tmp/oplus-cast-identity.json (lue par le moteur
+#      dsp au moment de rsp_odmf_key), écoute 0.0.0.0:7236, émet cast_service_enable.
+#      En mode complet il est ARRÊTÉ ensuite : c'est l'UI officielle qui possède le processus
+#      (elle spawne phoneCast.exe -> src/cast-service au moment du cast et teste la collision
+#      de socket d'événements). Les fichiers pem/id/json persistent, la clé publiée est
+#      identique quand l'UI relance cast-service.
+#   2. dsp-service (vrai DspEngine) : SDP 10150 / SCP 10152 / EPI 46888,47888,48888 sur
+#      0.0.0.0, ANNOUNCE TCP vers 192.168.42.10:10150 toutes les OC_LAN_ANNOUNCE_INTERVAL s.
+#      Lancé ici (HARNESS_NO_DSP=1) pour survivre aux relances de l'UI.
+#   3. UI officielle 16.0.33 (Electron + harnais, DISPLAY=:0, HARNESS_LOG dans oc-lan/).
+#      On ne passe pas par harness/run.sh : son kill_leftovers tuerait cast-service et
+#      dsp-service et il efface les sockets d'événements ; on rejoue ses gardes ici
+#      (copie de harness-main.js, --no-sandbox, balayage des Electron reliquats, timeout dur).
+set -u
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT" || exit 1
+
+MODE=full
+case "${1:-}" in
+  --stack-only) MODE=stack ;;
+  --stop)       MODE=stop ;;
+  --status)     MODE=status ;;
+  -h|--help)    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  "")           ;;
+  *)            echo "option inconnue : $1 (--stack-only | --stop | --status)" >&2; exit 2 ;;
+esac
+
+HOST_IP="${OC_LAN_HOST_IP:-192.168.42.1}"
+PHONE_IP="${OC_LAN_PHONE_IP:-192.168.42.10}"
+LOG_DIR="${OC_LAN_LOG_DIR:-/tmp/oc-lan}"
+DURATION="${OC_LAN_DURATION:-0}"
+EXIT_MS="${HARNESS_EXIT_MS:-180000}"
+LOOP="${OC_LAN_LOOP:-1}"
+ANNOUNCE_INTERVAL="${OC_LAN_ANNOUNCE_INTERVAL:-10}"
+
+# --- env LAN hérité par dsp-service, cast-service et l'UI -------------------
+export DSP_LOCAL_IP="$HOST_IP"
+export DSP_HOST="0.0.0.0"
+export DSP_ANNOUNCE_TARGETS="$PHONE_IP"
+export DSP_ANNOUNCE_PORT="${DSP_ANNOUNCE_PORT:-10150}"
+export DSP_ANNOUNCE_INTERVAL="$ANNOUNCE_INTERVAL"
+export CAST_SERVER_IP="$HOST_IP"
+export CAST_SIGNALING_HOST="0.0.0.0"
+export CAST_SIGNALING_PORT="${CAST_SIGNALING_PORT:-7236}"
+export DISPLAY="${DISPLAY:-:0}"
+
+mkdir -p "$LOG_DIR"
+ELECTRON="$ROOT/node_modules/.bin/electron"
+
+say() { printf '[run-lan %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+
+stop_pidfile() {
+  local f="$1" pid i
+  [ -f "$f" ] || return 0
+  pid=$(cat "$f" 2>/dev/null || true)
+  [ -n "$pid" ] || { rm -f "$f"; return 0; }
+  if pid_alive "$pid"; then
+    kill -TERM "$pid" 2>/dev/null
+    for i in $(seq 1 30); do pid_alive "$pid" || break; sleep 0.1; done
+    pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null
+  fi
+  rm -f "$f"
+}
+
+kill_worktree_services() {
+  local pid cwd
+  for pid in $(pgrep -f "python3 -m main" 2>/dev/null); do
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+    case "$cwd" in
+      "$ROOT"/src/cast-service|"$ROOT"/src/dsp-service) kill -9 "$pid" 2>/dev/null ;;
+    esac
+  done
+}
+
+stop_all() {
+  # ordre inverse du démarrage : UI, puis cast-service, puis dsp-service
+  stop_pidfile "$LOG_DIR/electron.pid"
+  pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
+  stop_pidfile "$LOG_DIR/cast-service.pid"
+  stop_pidfile "$LOG_DIR/dsp-service.pid"
+  kill_worktree_services
+  rm -f "$LOG_DIR/run-lan.pid"
+}
+
+wait_file() {  # wait_file <chemin> <secondes>
+  local path="$1" secs="${2:-20}" i
+  for i in $(seq 1 $((secs * 10))); do
+    [ -e "$path" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_gone() {  # wait_gone <chemin> <secondes>
+  local path="$1" secs="${2:-10}" i
+  for i in $(seq 1 $((secs * 10))); do
+    [ -e "$path" ] || return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_tcp() {  # wait_tcp <port> <secondes>
+  local port="$1" secs="${2:-20}" i
+  for i in $(seq 1 $((secs * 10))); do
+    python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1])),0.3); s.close()' "$port" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_log() {  # wait_log <fichier> <motif grep -F> <secondes>
+  local file="$1" pat="$2" secs="${3:-20}" i
+  for i in $(seq 1 $((secs * 10))); do
+    grep -qF -- "$pat" "$file" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+tcp_bound() {  # tcp_bound <port> : le port est-il en écoute (ss)
+  ss -tln 2>/dev/null | grep -qE "[:.]$1[[:space:]]"
+}
+
+# appelle /tmp/oplus-cast-event et vérifie que cast_service_enable est rejoué
+cast_enable_replayed() {
+  python3 - <<'PY' 2>/dev/null
+import json, socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+sock.connect("/tmp/oplus-cast-event")
+data = b""
+while b"\n" not in data:
+    chunk = sock.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+line = data.split(b"\n")[0].decode("utf-8", "replace")
+try:
+    ev = json.loads(line)
+except ValueError:
+    sys.exit(1)
+print(ev.get("event", ""))
+sys.exit(0 if ev.get("event") == "cast_service_enable" else 1)
+PY
+}
+
+identity_ok() {
+  python3 - <<'PY' 2>/dev/null
+import json, sys
+try:
+    with open("/tmp/oplus-cast-identity.json", encoding="utf-8") as fh:
+        obj = json.load(fh)
+except (OSError, ValueError) as exc:
+    print(f"illisible: {exc}")
+    sys.exit(1)
+missing = [k for k in ("id", "public_key", "timestamp", "auth_version") if not obj.get(k)]
+if missing:
+    print("champs manquants: " + ",".join(missing))
+    sys.exit(1)
+print(f"id={obj['id']} public_key={obj['public_key'][:32]}… auth_version={obj['auth_version']}")
+PY
+}
+
+status() {
+  local pid
+  say "mode LAN : PC=$HOST_IP téléphone=$PHONE_IP log_dir=$LOG_DIR"
+  for name in dsp-service cast-service electron; do
+    f="$LOG_DIR/$name.pid"
+    if [ -f "$f" ] && pid_alive "$(cat "$f" 2>/dev/null)"; then
+      say "  $name : pid $(cat "$f") (vivant)"
+    else
+      say "  $name : arrêté"
+    fi
+  done
+  for pid in $(pgrep -f "python3 -m main" 2>/dev/null); do
+    say "  python3 -m main : pid $pid cwd=$(readlink /proc/$pid/cwd 2>/dev/null)"
+  done
+  local p
+  for p in 10150 10152 46888 47888 48888 7236; do
+    if ss -tln 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; then
+      say "  port $p : $(ss -tln | grep -E "[:.]$p[[:space:]]" | awk '{print $4}' | paste -sd, -)"
+    else
+      say "  port $p : FERMÉ"
+    fi
+  done
+  say "  identité ODMF : $(identity_ok 2>&1 | head -1)"
+  say "  sockets : $(ls /tmp/oplus-dsp-ipc /tmp/oplus-dsp-event /tmp/oplus-cast-ipc /tmp/oplus-cast-event 2>/dev/null | paste -sd' ' -)"
+  if [ -f "$LOG_DIR/dsp-service.log" ]; then
+    say "  dsp : $(grep -c 'SDP ANNOUNCE envoyé' "$LOG_DIR/dsp-service.log" 2>/dev/null) ANNOUNCE envoyé(s), $(grep -c 'SDP QUERY' "$LOG_DIR/dsp-service.log" 2>/dev/null) QUERY reçue(s)"
+    grep -E 'SDP (ANNOUNCE|QUERY)|CAST |moteur protocole prêt|\[epi\]' "$LOG_DIR/dsp-service.log" 2>/dev/null | tail -n 8 | sed 's/^/    /'
+  fi
+  for f in "$LOG_DIR/cast-service.log" "$LOG_DIR/harness-internal.log"; do
+    [ -f "$f" ] && say "  $(basename "$f") : $(wc -l < "$f") lignes"
+  done
+  [ -f "$LOG_DIR/harness-internal.log" ] && grep -E 'WINDOW did-finish-load|UNCAUGHT|REJECTION|SPAWN.*phoneCast|SELF-EXIT' "$LOG_DIR/harness-internal.log" | tail -n 6 | sed 's/^/    /'
+  return 0
+}
+
+if [ "$MODE" = stop ]; then
+  say "arrêt groupé"
+  if [ -f "$LOG_DIR/run-lan.pid" ]; then
+    pid=$(cat "$LOG_DIR/run-lan.pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && [ "$pid" != "$$" ] && pid_alive "$pid"; then
+      kill -TERM "$pid" 2>/dev/null
+      for i in $(seq 1 50); do pid_alive "$pid" || break; sleep 0.1; done
+    fi
+  fi
+  stop_all
+  say "arrêté"
+  exit 0
+fi
+
+if [ "$MODE" = status ]; then
+  status
+  exit 0
+fi
+
+# ---------------------------------------------------------------- démarrage
+echo $$ > "$LOG_DIR/run-lan.pid"
+stop_all
+trap 'say "signal reçu, arrêt groupé"; stop_all; exit 0' INT TERM
+trap 'stop_all' EXIT
+
+for argv in "$ROOT/harness/app/resources/app/harness-main.js" \
+            "$ROOT/harness/app/app_process/cast_service/phoneCast.exe" \
+            "$ELECTRON"; do
+  [ -e "$argv" ] || { say "manquant : $argv (lancer harness/reset.sh)"; exit 1; }
+done
+
+say "pile LAN : PC=$HOST_IP -> téléphone=$PHONE_IP (logs $LOG_DIR)"
+say "env : DSP_LOCAL_IP=$DSP_LOCAL_IP DSP_ANNOUNCE_TARGETS=$DSP_ANNOUNCE_TARGETS CAST_SERVER_IP=$CAST_SERVER_IP CAST_SIGNALING_HOST=$CAST_SIGNALING_HOST"
+
+# --- 0. nettoyage des reliquats ---------------------------------------------
+pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
+kill_worktree_services
+sleep 0.5
+rm -f /tmp/oplus-dsp-ipc /tmp/oplus-dsp-event /tmp/oplus-cast-ipc /tmp/oplus-cast-event
+
+# --- 1. cast-service : identité ODMF + signalisation 7236 -------------------
+printf '===== %s cast-service (identité ODMF, signalisation %s) =====\n' "$(date -Is)" "$CAST_SIGNALING_PORT" >> "$LOG_DIR/cast-service.log"
+( cd "$ROOT/src/cast-service" && exec python3 -m main ) >> "$LOG_DIR/cast-service.log" 2>&1 &
+echo $! > "$LOG_DIR/cast-service.pid"
+if ! wait_file /tmp/oplus-cast-event 20 || ! wait_tcp "$CAST_SIGNALING_PORT" 20 || ! wait_file /tmp/oplus-cast-identity.json 20; then
+  say "ÉCHEC cast-service : socket événements / port $CAST_SIGNALING_PORT / identité absents"
+  tail -n 20 "$LOG_DIR/cast-service.log" >&2
+  exit 1
+fi
+say "cast-service prêt : 7236 en écoute, identité $(identity_ok)"
+if ev=$(cast_enable_replayed); then
+  say "cast-service : événement rejoué sur /tmp/oplus-cast-event : $ev"
+else
+  say "AVERTISSEMENT cast-service : cast_service_enable non rejoué sur /tmp/oplus-cast-event"
+fi
+if [ "$MODE" = full ]; then
+  # l'UI officielle spawne elle-même phoneCast.exe (même identité pem/id) : on libère
+  # les sockets pour qu'il n'y ait pas deux cast-service.
+  stop_pidfile "$LOG_DIR/cast-service.pid"
+  rm -f /tmp/oplus-cast-ipc /tmp/oplus-cast-event
+  say "cast-service d'amorçage arrêté (l'UI officielle le relancera via phoneCast.exe)"
+else
+  say "cast-service laissé actif (mode stack seule)"
+fi
+
+# --- 2. dsp-service : SDP/SCP/EPI + ANNOUNCE vers le téléphone --------------
+printf '===== %s dsp-service (PC=%s téléphone=%s) =====\n' "$(date -Is)" "$HOST_IP" "$PHONE_IP" >> "$LOG_DIR/dsp-service.log"
+( cd "$ROOT/src/dsp-service" && exec python3 -m main ) >> "$LOG_DIR/dsp-service.log" 2>&1 &
+echo $! > "$LOG_DIR/dsp-service.pid"
+if ! wait_file /tmp/oplus-dsp-event 20 || ! wait_file /tmp/oplus-dsp-ipc 20; then
+  say "ÉCHEC dsp-service : sockets IPC/événements absents"
+  tail -n 30 "$LOG_DIR/dsp-service.log" >&2
+  exit 1
+fi
+for p in 10150 10152 46888 47888 48888; do
+  if wait_tcp "$p" 15; then
+    say "dsp-service : port $p en écoute ($(ss -tln | grep -E "[:.]$p[[:space:]]" | awk '{print $4}' | paste -sd, -))"
+  else
+    say "ÉCHEC dsp-service : port $p fermé"
+    tail -n 30 "$LOG_DIR/dsp-service.log" >&2
+    exit 1
+  fi
+done
+if wait_log "$LOG_DIR/dsp-service.log" "SDP ANNOUNCE envoyé à $PHONE_IP:10150" 15; then
+  say "ANNOUNCE SDP parti vers $PHONE_IP:10150 (toutes les ${ANNOUNCE_INTERVAL}s)"
+else
+  say "AVERTISSEMENT : aucun ANNOUNCE vers $PHONE_IP:10150 pour l'instant (téléphone injoignable ? relance auto)"
+  grep -E 'SDP ANNOUNCE' "$LOG_DIR/dsp-service.log" | tail -n 3 | sed 's/^/    /'
+fi
+
+START_TS=$(date +%s)
+elapsed() { echo $(( $(date +%s) - START_TS )); }
+
+if [ "$MODE" = stack ]; then
+  say "mode stack seule : cast-service + dsp-service vivants (Ctrl-C ou --stop pour arrêter)"
+  while :; do
+    sleep 1
+    [ "$DURATION" -gt 0 ] && [ "$(elapsed)" -ge "$DURATION" ] && break
+    pid_alive "$(cat "$LOG_DIR/dsp-service.pid" 2>/dev/null)" || { say "dsp-service est mort"; exit 1; }
+  done
+  say "durée atteinte (${DURATION}s), arrêt groupé"
+  exit 0
+fi
+
+# --- 3. UI officielle 16.0.33 sous harnais Electron -------------------------
+cp -p "$ROOT/harness/harness-main.js" "$ROOT/harness/app/resources/app/harness-main.js"
+export HARNESS_NO_DSP=1 HARNESS_EXIT_MS="$EXIT_MS" HARNESS_LOG="$LOG_DIR/harness-internal.log"
+HARD=$(( EXIT_MS / 1000 + 40 ))
+
+while :; do
+  pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
+  sleep 0.5
+  printf '===== %s UI officielle (HARNESS_EXIT_MS=%s DISPLAY=%s) =====\n' "$(date -Is)" "$EXIT_MS" "$DISPLAY" >> "$LOG_DIR/harness.log"
+  say "lancement UI officielle (run borné ${EXIT_MS}ms)"
+  timeout "$HARD" "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
+  echo $! > "$LOG_DIR/electron.pid"
+  wait "$(cat "$LOG_DIR/electron.pid")"
+  rc=$?
+  rm -f "$LOG_DIR/electron.pid"
+  say "UI sortie (code $rc) — $(grep -cE 'UNCAUGHT|REJECTION' "$HARNESS_LOG" 2>/dev/null) UNCAUGHT/REJECTION cumulés, $(grep -c 'WINDOW did-finish-load' "$HARNESS_LOG" 2>/dev/null) fenêtre(s) chargée(s)"
+  grep -E 'onAgentFound|phoneCast|SELF-EXIT' "$HARNESS_LOG" 2>/dev/null | tail -n 3 | sed 's/^/    /'
+
+  [ "$DURATION" -gt 0 ] && [ "$(elapsed)" -ge "$DURATION" ] && break
+  [ "$LOOP" = 1 ] || break
+  sleep 2
+done
+
+say "fin de run, arrêt groupé"
+exit 0
