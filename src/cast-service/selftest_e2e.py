@@ -443,7 +443,7 @@ class EventLog:
 
 
 # --------------------------------------------------------------------- run
-def child_env(tmpdir: Path, port: int, timesync_port: int) -> dict:
+def child_env(tmpdir: Path, port: int, timesync_port: int, sink: str) -> dict:
     env = dict(os.environ)
     env.pop("ODMF_AUTH", None)
     env.update({
@@ -455,7 +455,7 @@ def child_env(tmpdir: Path, port: int, timesync_port: int) -> dict:
         "CAST_SIGNALING_PORT": str(port),
         "CAST_SIGNALING_HOST": "127.0.0.1",
         "CAST_TIMESYNC_PORT": str(timesync_port),
-        "CAST_MEDIA_SINK": "fake",
+        "CAST_MEDIA_SINK": sink,
         "CAST_LOG_LEVEL": "INFO",
     })
     return env
@@ -466,7 +466,7 @@ async def run(args) -> int:
     port = args.port or choose_port()
     timesync_port = free_udp_tcp_port()
     log_path = tmpdir / "cast-service.log"
-    env = child_env(tmpdir, port, timesync_port)
+    env = child_env(tmpdir, port, timesync_port, args.sink)
 
     print(f"GStreamer {Gst.version_string()}")
     print(f"faux téléphone : signalisation 127.0.0.1:{port}, source {args.source}")
@@ -633,6 +633,13 @@ async def run(args) -> int:
               "première trame H265 décodée 1272x2772",
               next((l.strip() for l in log_text.splitlines()
                     if "première trame" in l), "")[-100:])
+        render = next((l.strip() for l in log_text.splitlines()
+                       if "branche vidéo" in l), "")
+        print(f"  rendu PC : {render[-140:]}", flush=True)
+        check("branche vidéo H265" in render
+              and ("glimagesink" in render or "waylandsink" in render
+                   or "fakesink" in render),
+              "branche vidéo montée (glimagesink/waylandsink, fakesink si sans écran)")
         check(phone.candidates_pc > 0 and phone.candidates_phone > 0,
               "candidats ICE échangés dans les deux sens",
               f"pc={phone.candidates_pc} phone={phone.candidates_phone}")
@@ -693,6 +700,7 @@ def main() -> int:
         description="Chaîne cast complète avec un faux téléphone (sans téléphone)")
     parser.add_argument("--source", default=None)
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--sink", default="auto", choices=("auto", "gl", "wayland", "fake"))
     parser.add_argument("--timeout", type=float, default=25.0)
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
