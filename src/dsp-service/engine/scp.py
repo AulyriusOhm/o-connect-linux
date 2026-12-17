@@ -653,3 +653,17 @@ class ScpResponder:
         op_srv = (op | 0x04) if op else 0x3d
         self.log(f"SCP << business {pt!r} (op reçu {op:#04x}) >> accept (op {op_srv:#04x})")
         self._send_channel_frame(session, b"accept", op_srv)
+        if pt == b"interact hello":
+            asyncio.ensure_future(self._probe_peer(session.peer[0]))
+
+    async def _probe_peer(self, ip: str, port: int = 10153) -> None:
+        """Probe LAN exigé par CloudProbeConnection < 2 s après accept."""
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, port), timeout=1.0)
+            self.log(f"SCP probe LAN {ip}:{port} connecté")
+            await asyncio.sleep(0.5)
+            writer.close()
+            await writer.wait_closed()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"SCP probe LAN {ip}:{port} échoué ({exc!r})")

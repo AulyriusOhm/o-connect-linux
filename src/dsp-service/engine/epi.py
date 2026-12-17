@@ -374,6 +374,9 @@ class EpiServer:
             return reply
         if msg_type == MSG_AUTH_CONFIRM:
             session.do_auth_confirm(body)
+            if self.capex_probe and not session.capex_probed:
+                session.capex_probed = True
+                self._spawn(self._capex_probe(session))
             return None
         if msg_type == MSG_KSC_ERROR:
             session.log("KSC_ERROR reçu du téléphone")
