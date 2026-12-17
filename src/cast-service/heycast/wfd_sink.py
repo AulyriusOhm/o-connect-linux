@@ -140,22 +140,21 @@ class WfdSink:
         self._closed = False
 
     # --- capacités du sink --------------------------------------------------
-    def sink_capabilities(self, names: list[str] | None = None) -> dict:
-        values = {
+    def sink_capabilities(self) -> dict:
+        """Toutes les capacités sont renvoyées en M2, même celles que le source
+        ne liste pas dans son GET_PARAMETER (il réclame OSC ROTATES / aes key)."""
+        return {
             "wfd_video_formats": self.video_format or DEFAULT_VIDEO_FORMAT,
             "wfd_audio_codecs": self.audio_codecs or DEFAULT_AUDIO,
             "wfd_client_rtp_ports": (
                 f"RTP/AVP/UDP;unicast {self.video_port} 0 mode=play"),
             "wfd_uibc_capability": SINK_UIBC,
+            "wfd_content_protection": "none",
             "wfd_standby_resume_capability": "supported",
             "osc_display_mode": DEFAULT_OSC_MODE,
+            "osc_rotates_with_content": "true",
             "wfd_videosize_capability": "true;",
         }
-        if names:
-            wanted = [name for name in names if name in values]
-            if wanted:
-                return {name: values[name] for name in wanted}
-        return values
 
     # --- RTSP ---------------------------------------------------------------
     async def _read_loop(self) -> None:
@@ -237,7 +236,7 @@ class WfdSink:
             await self._respond(cseq, 200, {"Public": PUBLIC})
         elif method == "GET_PARAMETER":
             names = parse_names(body)
-            caps = self.sink_capabilities(names)
+            caps = self.sink_capabilities()
             self.log(f"[wfd] << GET_PARAMETER cseq={cseq} noms={names} -> "
                      f"capacités sink en valeurs ({len(caps)})")
             await self._respond(cseq, 200,
@@ -338,10 +337,10 @@ class WfdSink:
         self.log(f"[wfd] wfd_presentation_URL = {url}")
 
         try:
-            await asyncio.wait_for(self._trigger_setup.wait(), 0.5)
+            await asyncio.wait_for(self._trigger_setup.wait(), 1.5)
             self.log("[wfd] trigger SETUP reçu du source")
         except asyncio.TimeoutError:
-            pass
+            self.log("[wfd] pas de trigger SETUP du source : SETUP direct")
 
         transport_in = (f"RTP/AVP/UDP;unicast;client_port="
                         f"{self.video_port}-{self.video_port + 1}")
@@ -466,23 +465,16 @@ class WfdSink:
         }
 
     async def close(self) -> None:
-        try:
-            if self.writer is not None and not self._closed:
-                url = presentation_url_of(self.source_params, self.host, self.port)
-                try:
-                    await self._request("TEARDOWN", url, timeout=1.5)
-                except Exception:                          # noqa: BLE001
-                    pass
-        finally:
-            self._closed = True
-            self._stop_media()
-            if self._reader_task is not None:
-                self._reader_task.cancel()
-            if self.writer is not None:
-                try:
-                    self.writer.close()
-                except Exception:                          # noqa: BLE001
-                    pass
+        """Ferme sans TEARDOWN : un TEARDOWN/exception ferme le cast côté tél."""
+        self._closed = True
+        self._stop_media()
+        if self._reader_task is not None:
+            self._reader_task.cancel()
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except Exception:                              # noqa: BLE001
+                pass
 
 
 async def _amain(args) -> int:

@@ -248,6 +248,13 @@ class WfdSource:
                 self._negotiated_set_parameter())
             if status != 200:
                 self.errors.append(f"réponse SET_PARAMETER du sink -> {status}")
+                return
+            status, _h, _b = await self._request(
+                "SET_PARAMETER", "rtsp://localhost/wfd1.0",
+                {"Content-Type": "text/parameters"},
+                b"wfd_trigger_method: SETUP\r\n")
+            if status != 200:
+                self.errors.append(f"réponse trigger SETUP du sink -> {status}")
         except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
             self.errors.append(f"handshake source interrompu : {exc!r}")
 

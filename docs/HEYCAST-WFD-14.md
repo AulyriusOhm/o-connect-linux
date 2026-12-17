@@ -39,22 +39,31 @@ Séquence observée en live (fenêtres 16:05/16:09, logs tél #130 + sink `/tmp/
    `wfd_video_formats: 00 00 01 01 00000040 00000000 00000000 00 0000 0000 00 none none`,
    `wfd_audio_codecs: AAC 0000000F 00`, `wfd_client_rtp_ports: RTP/AVP/UDP;unicast <P> 0 mode=play`,
    `wfd_uibc_capability: input_category_list=GENERIC;generic_cap_list=Keyboard, Mouse, SingleTouch;hidc_cap_list=none;port=none`,
-   `wfd_standby_resume_capability: supported`. Corps vide ou absence de
-   `wfd_client_rtp_ports` → `Sink doesn't report its choice of …` puis `onDisplayError 2`.
+   `wfd_content_protection: none` (sinon `Sink doesn't report its aes key and iv`),
+   `osc_rotates_with_content: true` (sinon `Sink doesn't report OSC ROTATES`),
+   `osc_display_mode: mode=0;display=1080:2400;dpi=560;fps=30`,
+   `wfd_videosize_capability: true;`, `wfd_standby_resume_capability: supported`.
+   ⚠️ Le source réclame ces champs dans le log même s'il ne les liste pas dans le
+   corps de son `GET_PARAMETER` → renvoyer **toutes** les capacités (pas de filtre par
+   noms demandés). Corps vide ou absence de `wfd_client_rtp_ports` →
+   `Sink doesn't report its choice of …` puis `onDisplayError 2`.
 3. `source -> sink` `SET_PARAMETER rtsp://localhost/wfd1.0` (`CSeq: 3`) : le source
    renvoie les paramètres **négociés** (formats/audio/port RTP du sink renvoyés),
    `wfd_presentation_URL: rtsp://192.168.42.10/wfd1.0/streamid=0 none` (sans port :
    on reste sur la **même connexion TCP** 7236), sa propre `wfd_uibc_capability`
    (`input_category_list=GENERIC,HIDC;…;port=4321`) et `Rotation: 0` → sink `200`.
-4. `sink -> source` `SETUP <wfd_presentation_URL>` avec
+4. `source -> sink` `SET_PARAMETER` `CSeq: 4` `wfd_trigger_method: SETUP` → sink `200`
+5. `sink -> source` `SETUP <wfd_presentation_URL>` avec
    `Transport: RTP/AVP/UDP;unicast;client_port=P-P+1` → `200` (`Transport:
    RTP/AVP/UDP;unicast;client_port=P-P+1;server_port=S-S+1`, `Session`)
-5. `sink -> source` `PLAY <wfd_presentation_URL>` → `200`, RTP/MPEG-TS vers `P`
-6. `TEARDOWN` à la fin
+6. `sink -> source` `PLAY <wfd_presentation_URL>` → `200`, RTP/MPEG-TS vers `P`
 
-Notes : CSeq du sink à partir de **1000** (le tél utilise 1/2/3) ; pas de `Session:`
-dans les réponses M1/M2 ; le sink tolère un `SET_PARAMETER wfd_trigger_method: SETUP`
-du source avant son `SETUP`.
+⚠️ Ne **jamais** envoyer `GET_PARAMETER`/`SET_PARAMETER`/`TEARDOWN` depuis le sink :
+`GET_PARAMETER` → `454 Session Not Found` + `onDisplayError 2` (c'est ce qui tuait la
+session) ; toute fermeture de socket ou exception côté sink → `onDisplayDisconnected`
+→ `release rtsp port:7236` (fenêtre perdue). Le sink ne se ferme plus sur erreur.
+CSeq du sink à partir de **1000** (le tél utilise 1/2/3/4) ; pas de `Session:` dans
+les réponses M1/M2.
 
 Paramètres vus dans le binaire :
 
@@ -76,8 +85,9 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
 
 * `src/cast-service/heycast/wfd_sink.py` — client RTSP (asyncio) + décodage :
   répond à `OPTIONS` + `GET_PARAMETER` du source (capacités en valeurs), attend le
-  `SET_PARAMETER` négocié du source (`wfd_presentation_URL`), puis `SETUP → PLAY`
-  sur la même connexion, puis
+  `SET_PARAMETER` négocié du source (`wfd_presentation_URL`), attend le trigger
+  `SET_PARAMETER wfd_trigger_method: SETUP`, puis `SETUP → PLAY` sur la même
+  connexion (jamais de `TEARDOWN`/fermeture sur erreur), puis
   `udpsrc caps=application/x-rtp,media=video,clock-rate=90000,encoding-name=MP2T`
   `! rtpmp2tdepay ! tsdemux` → branche élémentaire (`h265parse`/`h264parse` →
   `libde265dec`/`openh264dec` → `glupload ! glcolorconvert ! glimagesink`, ou
@@ -86,10 +96,11 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
   `--video-format`/`--audio-codecs` règlent les capacités annoncées en M2.
 * `src/cast-service/heycast/wfd_source.py` — faux source WFD local pour les tests
   (pilote tout : `OPTIONS`, `GET_PARAMETER` noms, `SET_PARAMETER` négocié + URL +
-  `Rotation: 0`, répond `454` à tout `GET_PARAMETER`/`SET_PARAMETER` du sink,
-  RTP/MP2T d'une capture H.265).
+  `Rotation: 0`, trigger `wfd_trigger_method: SETUP`, répond `454` à tout
+  `GET_PARAMETER`/`SET_PARAMETER` du sink, RTP/MP2T d'une capture H.265).
 * `src/cast-service/heycast/selftest.py` — **15/15** : ordre exact du source réel,
-  capacités sink en valeurs, pas de Session en M1/M2, CSeq ≥ 1000, aucun
+  capacités sink complètes en M2 (dont `wfd_content_protection: none`,
+  `osc_rotates_with_content: true`), pas de Session en M1/M2, CSeq ≥ 1000, aucun
   GET_PARAMETER/SET_PARAMETER du sink, SETUP client_port = port UDP du sink,
   H.265 1272x2772 décodé.
 

@@ -64,17 +64,21 @@ async def run(args) -> int:
         await source.stop()
 
     methods = [method for method, _url, _code in stats["exchanges"]]
-    check(source.requests[:3] ==
+    check(source.requests[:4] ==
           [("OPTIONS", "*"), ("GET_PARAMETER", "wfd1.0"),
-           ("SET_PARAMETER", "wfd1.0")]
+           ("SET_PARAMETER", "wfd1.0"), ("SET_PARAMETER", "wfd1.0")]
           and all(code == 200 for code in source.request_statuses),
-          "le source pilote : OPTIONS + GET_PARAMETER(noms) + SET_PARAMETER négocié, "
-          "tous acquittés 200 par le sink",
+          "le source pilote : OPTIONS + GET_PARAMETER(noms) + SET_PARAMETER négocié + "
+          "trigger SETUP, tous acquittés 200 par le sink",
           f"{source.requests} {source.request_statuses}")
     check(all(k in source.sink_caps and source.sink_caps[k]
               for k in ("wfd_video_formats", "wfd_audio_codecs",
-                        "wfd_client_rtp_ports", "wfd_uibc_capability")),
-          "réponse du sink au GET_PARAMETER du source = valeurs de capacités",
+                        "wfd_client_rtp_ports", "wfd_uibc_capability",
+                        "wfd_content_protection", "osc_rotates_with_content",
+                        "osc_display_mode", "wfd_videosize_capability",
+                        "wfd_standby_resume_capability")),
+          "réponse M2 du sink = toutes les capacités (dont content_protection: none, "
+          "osc_rotates_with_content: true)",
           str(list(source.sink_caps)))
     check("session" not in source.m1_headers
           and "session" not in source.sink_caps_headers,
