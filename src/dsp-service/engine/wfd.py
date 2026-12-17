@@ -34,7 +34,7 @@ def wfd_sink_argv(env, script: Path = WFD_SINK_SCRIPT) -> list[str] | None:
     if not host:
         return None
     return [
-        sys.executable, "-u", str(script),
+        sys.executable, str(script),
         "--host", host,
         "--port", env.get("WFD_SINK_PORT", "7236").strip() or "7236",
         "--sink", env.get("WFD_SINK_RENDER", "auto").strip() or "auto",
