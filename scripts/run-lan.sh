@@ -3,6 +3,7 @@
 # (hôte 192.168.42.1 sur ocbr0 <-> téléphone 192.168.42.10).
 #
 #   ./scripts/run-lan.sh                # pile complète : identité cast-service -> dsp-service -> UI officielle
+#   ./scripts/run-lan.sh --daemon       # idem, détachée de la session shell (survit à la fin du lanceur)
 #   ./scripts/run-lan.sh --stack-only   # cast-service + dsp-service vivants, sans Electron (débogage protocole)
 #   ./scripts/run-lan.sh --stop         # arrêt groupé de la pile
 #   ./scripts/run-lan.sh --status       # pids, ports, identité, dernières lignes utiles des logs
@@ -37,9 +38,10 @@ cd "$ROOT" || exit 1
 MODE=full
 case "${1:-}" in
   --stack-only) MODE=stack ;;
+  --daemon)     MODE=daemon ;;
   --stop)       MODE=stop ;;
   --status)     MODE=status ;;
-  -h|--help)    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help)    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   "")           ;;
   *)            echo "option inconnue : $1 (--stack-only | --stop | --status)" >&2; exit 2 ;;
 esac
@@ -235,6 +237,23 @@ fi
 if [ "$MODE" = status ]; then
   status
   exit 0
+fi
+
+if [ "$MODE" = daemon ]; then
+  if [ -f "$LOG_DIR/run-lan.pid" ] && pid_alive "$(cat "$LOG_DIR/run-lan.pid" 2>/dev/null)"; then
+    say "déjà en cours (pid $(cat "$LOG_DIR/run-lan.pid")) — ./scripts/run-lan.sh --stop d'abord"
+    exit 1
+  fi
+  : >> "$LOG_DIR/run-lan.log"
+  setsid bash "$0" < /dev/null >> "$LOG_DIR/run-lan.log" 2>&1 &
+  sleep 3
+  if [ -f "$LOG_DIR/run-lan.pid" ] && pid_alive "$(cat "$LOG_DIR/run-lan.pid" 2>/dev/null)"; then
+    say "pile lancée en arrière-plan (pid $(cat "$LOG_DIR/run-lan.pid"), logs $LOG_DIR/)"
+    exit 0
+  fi
+  say "ÉCHEC du lancement en arrière-plan, voir $LOG_DIR/run-lan.log"
+  tail -n 15 "$LOG_DIR/run-lan.log"
+  exit 1
 fi
 
 # ---------------------------------------------------------------- démarrage
