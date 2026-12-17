@@ -1,0 +1,127 @@
+"""Déclenchement du cast côté téléphone émulé (génération 14.x) au clic UI.
+
+Quand l'UI 16.0.33 lance le cast, elle appelle `GET /start_mirror` sur la socket
+`/tmp/oplus-cast-ipc` (src/cast-service). Pour un téléphone 14.x, le flux miroir
+(serveur RTSP/WFD du téléphone + `wfd_sink.py` lancé par dsp-service) démarre
+quand le PC envoie au téléphone le service intent `PcCastEngineService`
+(`dev.trigger.near`, cf. `scripts/oc-emulator-up.sh`,
+`docs/HEYCAST-WFD-14.md`, `docs/CAST-E2E.md` §6).
+
+Ce module exécute ce trigger `adb` en sous-processus **non bloquant** (timeout
+court, sorties ignorées) : il ne doit jamais ralentir ni casser la réponse
+`/start_mirror` attendue par le main Electron.
+
+Env :
+  * `OC_EMULATOR_CAST_TRIGGER` : `1` (défaut) active, `0` désactive ;
+  * `OC_EMULATOR_SERIAL`        : série adb (défaut `192.168.42.10:5555`) ;
+  * `ADB`                       : binaire adb (défaut `~/Android/Sdk/platform-tools/adb`) ;
+  * `OC_EMULATOR_TRIGGER_TIMEOUT` : délai max du sous-processus, secondes (défaut `5`) ;
+  * extras du trigger (alignés sur `scripts/oc-emulator-up.sh`) :
+    `OC_LAN_HOST_IP` (`192.168.42.1`), `OC_CAST_MAC` (`AABBCCDDEEFF`),
+    `OC_CAST_DEV_ID` (`9F0928687F48`), `OC_CAST_DEV_TYPE` (`6`),
+    `OC_CAST_DEV_NAME` (`DeepPurple`).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import threading
+from typing import Callable, Optional
+
+LOG = logging.getLogger("cast.emulator")
+
+DEFAULT_SERIAL = "192.168.42.10:5555"
+DEFAULT_ADB = "~/Android/Sdk/platform-tools/adb"
+DEFAULT_TIMEOUT = 5.0
+DEFAULT_CAST_IP = "192.168.42.1"
+DEFAULT_CAST_MAC = "AABBCCDDEEFF"
+DEFAULT_CAST_DEV_ID = "9F0928687F48"
+DEFAULT_CAST_DEV_TYPE = "6"
+DEFAULT_CAST_DEV_NAME = "DeepPurple"
+
+SERVICE = "com.oplus.linker/.synergy.castengine.engine.pc.PcCastEngineService"
+ACTION = "dev.trigger.near"
+
+
+def enabled() -> bool:
+    return os.environ.get("OC_EMULATOR_CAST_TRIGGER", "1").strip() != "0"
+
+
+def serial() -> str:
+    return os.environ.get("OC_EMULATOR_SERIAL") or DEFAULT_SERIAL
+
+
+def adb_path() -> str:
+    return os.path.expanduser(os.environ.get("ADB") or DEFAULT_ADB)
+
+
+def timeout_seconds() -> float:
+    try:
+        value = float(os.environ.get("OC_EMULATOR_TRIGGER_TIMEOUT", DEFAULT_TIMEOUT))
+    except ValueError:
+        return DEFAULT_TIMEOUT
+    return value if value > 0 else DEFAULT_TIMEOUT
+
+
+def command() -> list[str]:
+    """Arguments adb du trigger (extras identiques à scripts/oc-emulator-up.sh)."""
+    return [
+        adb_path(), "-s", serial(), "shell",
+        "am", "startservice",
+        "-n", SERVICE,
+        "-a", ACTION,
+        "--es", "OAFBackGroundScanRemoteIP",
+        os.environ.get("OC_LAN_HOST_IP") or DEFAULT_CAST_IP,
+        "--es", "OAFBackGroundScanRemoteMAC",
+        os.environ.get("OC_CAST_MAC") or DEFAULT_CAST_MAC,
+        "--es", "OAFBackGroundScanDeviceID",
+        os.environ.get("OC_CAST_DEV_ID") or DEFAULT_CAST_DEV_ID,
+        "--ei", "OAFBackGroundScanDeviceType",
+        str(os.environ.get("OC_CAST_DEV_TYPE") or DEFAULT_CAST_DEV_TYPE),
+        "--es", "OAFBackGroundScanKSCDeviceName",
+        os.environ.get("OC_CAST_DEV_NAME") or DEFAULT_CAST_DEV_NAME,
+    ]
+
+
+def trigger(log: Optional[Callable[[str], None]] = None) -> Optional[subprocess.Popen]:
+    """Lance le trigger adb sans attendre sa fin ; ne lève jamais."""
+    log = log or LOG.info
+    if not enabled():
+        log("trigger cast émulateur désactivé (OC_EMULATOR_CAST_TRIGGER=0)")
+        return None
+    argv = command()
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError) as exc:
+        log(f"trigger cast émulateur non lancé ({argv[0]}): {exc}")
+        return None
+    timeout = timeout_seconds()
+    log(f"trigger cast émulateur lancé (serial={serial()}, pid={proc.pid}, "
+        f"timeout={timeout:g}s)")
+    threading.Thread(target=_reap, args=(proc, timeout, log), daemon=True,
+                     name="cast-emulator-trigger").start()
+    return proc
+
+
+def _reap(proc: subprocess.Popen, timeout: float,
+          log: Callable[[str], None]) -> None:
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        log(f"trigger cast émulateur : timeout {timeout:g}s, adb tué (pid={proc.pid})")
+        return
+    except OSError as exc:
+        log(f"trigger cast émulateur : attente adb échouée ({exc})")
+        return
+    if code != 0:
+        log(f"trigger cast émulateur : adb code {code}")
+    else:
+        log("trigger cast émulateur : adb OK")

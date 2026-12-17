@@ -471,6 +471,7 @@ def child_env(tmpdir: Path, port: int, timesync_port: int, sink: str) -> dict:
         "CAST_TIMESYNC_PORT": str(timesync_port),
         "CAST_MEDIA_SINK": sink,
         "CAST_LOG_LEVEL": "INFO",
+        "OC_EMULATOR_CAST_TRIGGER": "0",
     })
     return env
 

@@ -42,6 +42,16 @@ cp -a harness/harness-main.js "$APP/resources/app/harness-main.js"
 cat > "$APP/app_process/cast_service/phoneCast.exe" <<'SHIM'
 #!/usr/bin/env bash
 # HARNESS ONLY - stand-in for the Windows Qt binary app_process/cast_service/phoneCast.exe.
+# Un cast-service permanent répond déjà sur la socket IPC (docs/CAST-E2E.md §6) :
+# rester vivant pour l'UI au lieu de lancer une 2e instance qui échouerait.
+IPC="${CAST_IPC_SOCKET:-/tmp/oplus-cast-ipc}"
+if [ -S "$IPC" ] && python3 -c 'import socket,sys
+s=socket.socket(socket.AF_UNIX); s.settimeout(0.2)
+try: s.connect(sys.argv[1])
+except OSError: sys.exit(1)
+finally: s.close()' "$IPC" 2>/dev/null; then
+  exec sleep 2147483647
+fi
 cd "$(dirname "$0")/../../../../src/cast-service" || exit 1
 exec python3 -m main "$@"
 SHIM

@@ -179,6 +179,19 @@ function fmtArg(a) {
   return typeof a === 'string' ? a : a && a.length !== undefined ? Array.from(a).join(' ') : JSON.stringify(a);
 }
 
+const rawSpawnSync = cp.spawnSync;
+const CAST_IPC = process.env.CAST_IPC_SOCKET || '/tmp/oplus-cast-ipc';
+function castServiceActive() {
+  if (!fs.existsSync(CAST_IPC)) return false;
+  const probe = 'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(0.2)\ntry:\n s.connect(sys.argv[1])\nexcept OSError:\n sys.exit(1)\nfinally:\n s.close()';
+  try {
+    const r = rawSpawnSync('python3', ['-c', probe, CAST_IPC], { timeout: 1500, stdio: 'ignore' });
+    return r.status === 0;
+  } catch (_) {
+    return false;
+  }
+}
+
 for (const fn of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
   const orig = cp[fn];
   cp[fn] = function (...args) {
@@ -189,6 +202,12 @@ for (const fn of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFil
         ' cwd=' + (opts && opts.cwd) + ' shell=' + (opts && opts.shell) +
         ' windowsHide=' + (opts && opts.windowsHide) + ' detached=' + (opts && opts.detached));
     try {
+      if (fn === 'spawn' && /(?:^|[\\/])phoneCast\.exe$/.test(cmd) && castServiceActive()) {
+        log('SPAWN phoneCast.exe court-circuité : cast-service permanent actif sur ' + CAST_IPC + ' -> keepalive (pas de 2e instance)');
+        const keep = orig.call(this, '/bin/sleep', ['2147483647'], opts);
+        trackChild(keep, cmd);
+        return keep;
+      }
       const out = orig.apply(this, args);
       if (fn !== 'spawnSync' && fn !== 'execSync' && fn !== 'execFileSync') trackChild(out, cmd);
       return out;
