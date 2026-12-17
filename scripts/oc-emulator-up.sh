@@ -40,14 +40,15 @@ LOG_DIR="${OC_LAN_LOG_DIR:-/tmp/oc-lan}"
 CAST_IP="$HOST_IP"; CAST_MAC="${OC_CAST_MAC:-AABBCCDDEEFF}"
 CAST_DEV_ID="${OC_CAST_DEV_ID:-9F0928687F48}"; CAST_DEV_NAME="${OC_CAST_DEV_NAME:-DeepPurple}"
 
-MODE=full; RESTART_CAST=0
+MODE=full; RESTART_CAST=0; STOP_CAST=0
 case "${1:-}" in
   --check) MODE=check ;;
   --no-pc) MODE=no-pc ;;
   --restart-cast) RESTART_CAST=1 ;;
+  --stop-cast) STOP_CAST=1 ;;
   '' ) ;;
   -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) echo "option inconnue : $1 (--check | --no-pc | --restart-cast)" >&2; exit 2 ;;
+  *) echo "option inconnue : $1 (--check | --no-pc | --restart-cast | --stop-cast)" >&2; exit 2 ;;
 esac
 
 A=("$ADB" -s "$SERIAL")
@@ -72,6 +73,16 @@ TRIG_APK="$ROOT/tools/emulator/ptctrigger.apk"
 
 "${A[@]}" get-state >/dev/null 2>&1 || die "émulateur $SERIAL injoignable ($ADB)"
 "${A[@]}" root >/dev/null 2>&1 || true
+
+# --stop-cast : ferme le miroir embarqué (le conteneur « O+ Connect mirror » recouvre la
+# fenêtre de l'app, la libère) sans toucher à la pile PC ni à la session PTC.
+if [ "$STOP_CAST" = 1 ]; then
+  N=$(pgrep -f 'src/cast-service/heycast/wfd_sink[.]py' | wc -l)
+  pkill -f 'src/cast-service/heycast/wfd_sink[.]py' 2>/dev/null || true
+  sleep 1
+  say "miroir arrêté ($N récepteur(s) WFD tué(s)) — l'UI O+ Connect est de nouveau visible"
+  exit 0
+fi
 
 # ---------------------------------------------------------------- diagnostic
 af_ok() { sh_phone pm path com.heytap.accessory | grep -q '^package:'; }
