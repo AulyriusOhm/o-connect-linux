@@ -105,6 +105,18 @@ def free_udp_tcp_port() -> int:
     return port
 
 
+def _has_ipv4(address: str) -> bool:
+    """Vrai si cette IPv4 est portée par une interface de l'hôte."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.bind((address, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
 # --------------------------------------------------------- côté téléphone
 class Runner(threading.Thread):
     """Contexte GLib du webrtcbin du faux téléphone (comme `media.session`)."""
@@ -270,6 +282,7 @@ class FakePhone:
         self.timesync: dict | None = None
         self.candidates_pc = 0
         self.candidates_phone = 0
+        self.pc_candidates: list[str] = []
         self.pending_candidates: list[tuple[int, str]] = []
         self.offer_seen = asyncio.Event()
         self.set_parameter_seen = asyncio.Event()
@@ -360,6 +373,7 @@ class FakePhone:
                 self.candidates_pc += 1
                 index = int(inner.get("label", 0) or 0)
                 candidate = str(inner.get("candidate") or "")
+                self.pc_candidates.append(candidate)
                 if self.offer_sdp:
                     self.media.add_candidate(index, candidate)
                 else:
@@ -643,6 +657,14 @@ async def run(args) -> int:
         check(phone.candidates_pc > 0 and phone.candidates_phone > 0,
               "candidats ICE échangés dans les deux sens",
               f"pc={phone.candidates_pc} phone={phone.candidates_phone}")
+        lan_hosts = [c for c in phone.pc_candidates
+                     if " typ host" in c and " UDP " in c.upper()
+                     and " 127." not in c and " fe80:" not in c]
+        check(bool(lan_hosts), "candidats ICE du PC : au moins un host IPv4 non loopback",
+              str(lan_hosts[:2]))
+        if _has_ipv4("192.168.42.1"):
+            check(any(" 192.168.42.1 " in c for c in phone.pc_candidates),
+                  "candidat ICE sur l'IP LAN 192.168.42.1 annoncé au téléphone")
         check(phone.timesync is not None
               and phone.timesync.get("time_sync_server_ip") in ("127.0.0.1", "0.0.0.0")
               and phone.timesync.get("time_sync_server_port") == timesync_port,

@@ -56,7 +56,7 @@ source scripts/oc_gst_env.sh
 python3 src/cast-service/odmf/selftest.py     # 66/66
 python3 src/cast-service/ipc/selftest.py      # 42/42
 python3 src/cast-service/media/selftest.py    # VERDICT: OK (glimagesink + autoaudiosink)
-python3 src/cast-service/selftest_e2e.py      # 29/29, faux téléphone complet
+python3 src/cast-service/selftest_e2e.py      # 31/31, faux téléphone complet
 cd src/dsp-service && python3 -m engine.selftest && python3 selftest.py
 ```
 
@@ -66,7 +66,8 @@ avec des sockets dans un dossier temporaire et joue le téléphone : `cast_servi
 deux sockets ODMF loopback (bus vidéo 8 chiffres, bus audio 13 chiffres), auth ECDH,
 `PairRequest`/`PairSuccess`, contrôle de l'offre (`a=group:BUNDLE`, `m=video` seul,
 `recvonly`, `H265`, `b=AS:10000` + `x-google-min/max-bitrate`, pas de `rtcp-mux-only`),
-`SET_PARAMETER 1272x2772@60`, `TimeSyncServer`, réponse WebRTC du faux téléphone
+`SET_PARAMETER 1272x2772@60`, `TimeSyncServer`, candidats ICE (dont un host IPv4
+LAN, et `192.168.42.1` s'il est porté par l'hôte), réponse WebRTC du faux téléphone
 (webrtcbin `sendonly`, VRAI flux H.265 de capture), décodage PC
 (`première trame décodée (1272x2772)`), branche vidéo montée sur `glimagesink`
 (sink `auto` ; `--sink fake` pour un runner sans écran), événement `onCastSuccess`
@@ -74,7 +75,9 @@ sur la socket d'événements, `REMOTE_DISCONNECT` -> `onCastEnd`, `/stop_all_cas
 -> 0 session, arrêt SIGTERM code 0.
 
 Port de signalisation : 7236 sur `127.0.0.1` s'il est libre, sinon port éphémère
-(la pile réelle n'est jamais perturbée ; forçable par `E2E_FAKE_PHONE_PORT`).
+(la pile réelle n'est jamais perturbée ; forçable par `E2E_FAKE_PHONE_PORT`, ex.
+`E2E_FAKE_PHONE_PORT=17236` si la pile de @pc-run tourne et peut lancer un cast
+pendant le test).
 
 ## 4. Reste à faire en réel (hors périmètre T9)
 
