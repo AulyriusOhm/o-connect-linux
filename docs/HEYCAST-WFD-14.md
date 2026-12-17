@@ -199,3 +199,45 @@ donne la cause exacte à l'instant du 403.
    l'UI officielle 16.0.33 (le rendu passe par `glimagesink` du sink, pas par le
    `cast-service` ODMF 17.x qui garde son 7236 local) ; cadence réelle ~0,3 fps en TCG
    (encodeur logiciel de l'émulateur).
+
+## 5. Relance tout-en-un (`scripts/oc-emulator-up.sh`)
+
+Émulateur ColorOS 16 (`192.168.42.10:5555`) + pile PC, de zéro jusqu'au miroir affiché :
+
+```console
+$ ./scripts/oc-emulator-up.sh              # répare l'émulateur si besoin, démarre la pile PC
+                                           # si absente, trigger PTC + cast, attend la 1re trame
+$ ./scripts/oc-emulator-up.sh --check      # diagnostic seul (états AF / versions / patchs / helper)
+$ ./scripts/oc-emulator-up.sh --restart-cast   # tue le récepteur WFD et refait une session
+$ ./scripts/run-lan.sh --stop              # arrêt de la pile PC
+```
+
+Idempotent : si un miroir est déjà actif (`wfd_sink` + fenêtre « OpenGL renderer » > 1x1),
+le script sort 0 sans rien toucher. La preuve attendue est `[wfd] PREMIÈRE TRAME DÉCODÉE
+1080x2400 (H264)` dans `/tmp/oc-lan/dsp-service.log` et la fenêtre 1920x1134.
+
+État 14.x que le script vérifie/restaure (validé 2026-12-17 20:07) :
+
+| Élément | Valeur attendue | Panne / réparation |
+|---|---|---|
+| `com.heytap.accessory` | AF **stock GSI** 16.12.30 signé, md5 `5435393718850a7b982bb2fa4fa56dfc`, scanné par PMS | un bind d'AF patché (signature v2/v3 strippée, label `unlabeled`) sur `/my_stock/priv-app/AccessoryFramework/AccessoryFramework.apk` disparaît du scan au reboot de `system_server` (`System package com.heytap.accessory no longer exists`) → `umount -l`, AF stock, `kill -9 system_server`, attendre `pm path`. Une install en `/data/app` (signée debug) crashe `PantaConnectApplication` (`SecurityException` de permission système) : ne pas le faire. |
+| `com.oplus.linker` | 14.10.90 (OPSynergy) | un bind 17.x sur `/system/system_ext/priv-app/OPSynergy/OPSynergy.apk` → `--check` échoue avec le message explicite |
+| `com.oplus.cast` | 14.0.004 | idem |
+| `Screencast.apk` | patché SPS/PPS, md5 `31860f3c9e87dcbda9e2cde6af8d6e25`, monté en bind sur `/system/system_ext/priv-app/Screencast/Screencast.apk` | mount bind **perdu au reboot de l'émulateur** → le script le repose (`/data/local/tmp/castfix/Screencast_patched.apk`) |
+| plugin pcc | patché tour 18 (`dev.trigger.near`), md5 `b08805ed4c59c390b222a756dcfcb016`, dans `ShadowPluginManager/.../plugin-pcconnection...apk` (`/data/local/tmp/pcc_plugin_patched4.apk`) | persiste en `/data` ; remplacement + purge `oat/` si diff |
+| helper `dev.swarm.ptc.trig` | installé (`tools/emulator/ptctrigger.apk`) | `pm install -r` si absent ; `settings put secure authentication_state 1` |
+| `PROJECT_MEDIA` | `appops set com.oplus.cast|com.oplus.linker|com.android.shell PROJECT_MEDIA allow` | consentement MediaProjection auto-accepté |
+| pile PC | `dsp-service` (10150/10152/8080), `cast-service` (7236), Electron 16.0.33 | `./scripts/run-lan.sh --daemon` si le pidfile `/tmp/oc-lan/dsp-service.pid` est mort |
+
+Trigger utilisé par le script (extras identiques à `tools/phone-trigger/run.sh`) : broadcast
+`dev.swarm.ptc.trig.TRIGGER` (`--ei duration 15000 --ei holdMs 3600000 --es connect global
+--es connectType WLAN`), puis ~8 s après `am startservice -n
+com.oplus.linker/.synergy.castengine.engine.pc.PcCastEngineService -a dev.trigger.near
+--es OAFBackGroundScanRemoteIP 192.168.42.1 --es OAFBackGroundScanRemoteMAC
+AABBCCDDEEFF --es OAFBackGroundScanDeviceID 9F0928687F48 --ei OAFBackGroundScanDeviceType 6
+--es OAFBackGroundScanKSCDeviceName DeepPurple`.
+
+Note : la session miroir survit à la fin du hold du helper (la connexion RTSP est tenue par
+`com.oplus.cast`/`com.oplus.linker`) ; si un `start_mirror` arrive alors que le récepteur est
+encore engagé, dsp-service journalise `[wfd] récepteur déjà en cours, pas de relance` —
+c'est normal (utiliser `--restart-cast` pour repartir d'une session neuve).
