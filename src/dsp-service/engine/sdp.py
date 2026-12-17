@@ -180,14 +180,37 @@ class SdpResponder:
                 return
             self._handle_datagram(data, addr)
 
+    @staticmethod
+    def _header_port(data: bytes, key: str) -> Optional[int]:
+        marker = f"\r\n{key}:".encode()
+        pos = data.find(marker)
+        if pos < 0:
+            if data.startswith(f"{key}:".encode()):
+                pos = -1
+            else:
+                return None
+        line_start = pos + 2 if pos >= 0 else 0
+        line_end = data.find(b"\r\n", line_start)
+        line = data[line_start:line_end if line_end >= 0 else len(data)]
+        _, _, raw = line.partition(b":")
+        try:
+            port = int(raw.strip())
+        except ValueError:
+            return None
+        return port if 0 < port < 65536 else None
+
     def _handle_datagram(self, data: bytes, addr) -> None:
         if data.startswith(b"QUERY"):
-            self._udp_reply(addr)
+            self._udp_reply(addr, self._header_port(data, "DSP"))
             self.log(f"SDP QUERY UDP de {addr[0]} -> ANNOUNCE ({self.device_name})")
             self._notify_query(addr[0])
         elif data.startswith(b"ANNOUNCE"):
             # ANNOUNCE d'un autre appareil (ou écho du nôtre) : la découverte se fait
             # par notre réponse aux QUERY, pas de traitement.
+            return
+        elif data.startswith(b"SERVICE-PUBLISH"):
+            # advertisement de service PTC du téléphone (second étage libcpkit) : push
+            # sans réponse, rien à faire.
             return
         elif data.startswith(b"SENSELESS"):
             self.log(f"SDP SENSELESS UDP de {addr[0]}")
@@ -195,16 +218,17 @@ class SdpResponder:
             self.log(f"SDP méthode SDP UDP non traitée de {addr[0]} ({len(data)} o.) "
                      f"head={data[:48]!r} hex={data[:200].hex()}")
 
-    def _udp_reply(self, addr) -> None:
+    def _udp_reply(self, addr, dsp_port: Optional[int] = None) -> None:
         sock = self._udp_sock
         if sock is None:
             return
         mode = os.environ.get("DSP_SDP_UDP_REPLY", "unicast").strip().lower()
         targets: list[tuple[str, int]] = []
         if mode in ("unicast", "both"):
-            targets.append((addr[0], self._udp_port))
-            if addr[1] and addr[1] != self._udp_port:
-                targets.append((addr[0], addr[1]))
+            ports = [p for p in (dsp_port, addr[1], self._udp_port) if p]
+            for port in ports:
+                if (addr[0], port) not in targets:
+                    targets.append((addr[0], port))
         if mode in ("multicast", "both"):
             targets.append((self._udp_group, self._udp_port))
         payload = self.announce()
