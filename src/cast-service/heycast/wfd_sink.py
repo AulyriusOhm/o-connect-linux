@@ -182,6 +182,7 @@ class WfdSink:
         self.audio_codec = ""
         self.errors: list[str] = []
         self.warnings: list[str] = []
+        self._eos = False
         self._closed = False
 
     # --- capacités du sink --------------------------------------------------
@@ -600,6 +601,7 @@ class WfdSink:
                 self.log(f"[wfd] bus ERROR: {detail}")
             elif message.type == Gst.MessageType.EOS:
                 self.log("[wfd] bus EOS")
+                self._eos = True
 
     # --- cycle de vie -------------------------------------------------------
     async def run(self, *, until_frames: int = 1, timeout: float = 25.0) -> dict:
@@ -609,6 +611,11 @@ class WfdSink:
         while time.monotonic() < deadline:
             self._drain_bus()
             if self.frames >= max(1, until_frames) or self.errors:
+                break
+            if self._eos or self._closed:
+                self.log(f"[wfd] session terminée (eos={self._eos}, "
+                         f"rtsp_ferme={self._closed}, {self.frames} trames vidéo, "
+                         f"{self.audio_frames} trames audio)")
                 break
             await asyncio.sleep(0.1)
         return self.stats()

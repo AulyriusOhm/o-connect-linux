@@ -127,6 +127,12 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
   Sinks ajoutés dynamiquement (`pad-added`) sur pipeline déjà PLAYING : `async=false`
   obligatoire (dans `media.pipeline.build_elementary_branch` et `build_audio_branch`),
   sinon le préroll d'un second pad bloque le muxage (`tsdemux` stall).
+* **Fin de session** : `run()` rend la main dès que la connexion RTSP du source se
+  ferme (`_closed`) ou que le bus émet EOS (`_eos`) — le sink auto-lancé par
+  dsp-service sort donc aussitôt (log `[wfd] session terminée (eos=…, rtsp_ferme=…,
+  N trames vidéo, M trames audio)`), ce qui permet au `start_mirror` suivant de
+  relancer un récepteur neuf (sinon `_launch_wfd_sink` verrait « déjà en cours »
+  jusqu'à l'expiration du `--timeout` 3600 s).
 * `src/cast-service/heycast/ts_inspect.py` : inspecte une capture MPEG-TS
   (`python3 src/cast-service/heycast/ts_inspect.py /tmp/wfd_stream.ts --decode`) :
   PMT/flux (H264/H265/AAC), comptage NAL (IDR/slice/SPS/PPS), présence SPS/PPS,
