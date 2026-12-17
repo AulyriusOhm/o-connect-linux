@@ -163,12 +163,23 @@ port local aléatoire 1024..65536, client-ip, client_port)`, 100 tentatives puis
 `RTPSender`, `MediaSender`, `NetworkSession`, `PlaybackSession`, `WifiDisplaySource`)
 donne la cause exacte à l'instant du 403.
 
-## 4. Reste à valider en réel
+## 4. Intégration et reste à valider
 
-1. Obtenir un `:1C44` en écoute sur le tél (cast 14.x sans double `startMirror` ni
-   mort de `com.oplus.cast`) puis lancer `wfd_sink.py` ; le log M3 donne les valeurs
-   exactes (`wfd_video_formats`, modes fork) à réémettre en M4 si le fork diffère.
-2. Intégration : lancer le sink depuis `dsp-service` (ou un sidecar) sur `start_mirror`
-   du wss ; il n'y a pas de lien avec le `cast-service` ODMF 17.x (7236 local).
-3. Audio non traité (piste vidéo seule pour l'instant) ; transport TCP interleaved non
-   implémenté (UDP attendu par défaut).
+1. **Réel validé (16:27 et 16:39)** : le téléphone patché SPS/PPS (deux NOPs : `cbz`
+   0x94174 et garde `tbz bit1` 0x95e5c) envoie `SET_PARAMETER` puis répond `200` au
+   `SETUP` UDP (`session=1804289383;timeout=30`, `rotation=0`) et au `PLAY` ; flux
+   RTP/MPEG-TS pt=33, **H.264 1080x2400 (SPS/PPS + IDR) + AAC-ADTS**. Captures :
+   `/tmp/wfd_stream.ts` (625 852 o, 1003 paquets RTP) → `ts_inspect.py --decode` :
+   `nal: {SPS:1, PPS:1, IDR:1, slice:15}` `sps_pps: True`
+   `decode: {frames: 16, width: 1080, height: 2400, decoder: vah264dec, errors: []}`.
+2. **Lancement automatique** : `dsp-service` (`engine/wfd.py` + `DspEngine`
+   `_on_wss_start_mirror`) lance `heycast/wfd_sink.py` dès le `start_mirror` du wss
+   Synergy : `WFD_SINK_HOST` (défaut 1re entrée de `DSP_ANNOUNCE_TARGETS`), `WFD_SINK_PORT`
+   (7236), `WFD_SINK_RENDER` (auto|gl|wayland|fake), `WFD_SINK_TRANSPORT` (auto),
+   `WFD_SINK_CONNECT_TIMEOUT` (60 s, pré-armé), `WFD_SINK_TIMEOUT` (3600 s),
+   `WFD_SINK_ENABLE=0` pour désactiver ; un seul récepteur à la fois (`stop()` le
+   termine). `engine.selftest` : **87/87**.
+3. Reste : audio (AAC ADTS du PID 0x1100 non traité, vidéo seule) ; affichage dans
+   l'UI officielle 16.0.33 (le rendu passe par `glimagesink` du sink, pas par le
+   `cast-service` ODMF 17.x qui garde son 7236 local) ; cadence réelle ~0,3 fps en TCG
+   (encodeur logiciel de l'émulateur).

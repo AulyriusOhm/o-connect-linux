@@ -78,10 +78,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 from typing import Callable, Optional
 
 from . import cast as cast_mod
-from . import epi, scp, sdp, synergy
+from . import epi, scp, sdp, synergy, wfd
 from .cast import CastConfigError
 
 __all__ = ["DspEngine", "CastConfigError"]
@@ -153,6 +154,7 @@ class DspEngine:
             log=lambda text: self.log(f"[wss] {text}"), host=self.host,
             on_start_mirror=self._on_wss_start_mirror)
         self.wss_start_mirror = False
+        self._wfd_sink_proc: Optional[subprocess.Popen] = None
 
     # ------------------------------------------------------------ cycle de vie
     async def start(self) -> None:
@@ -179,6 +181,13 @@ class DspEngine:
         if self._announce_task is not None:
             self._announce_task.cancel()
             self._announce_task = None
+        if self._wfd_sink_proc is not None and self._wfd_sink_proc.poll() is None:
+            self._wfd_sink_proc.terminate()
+            try:
+                self._wfd_sink_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._wfd_sink_proc.kill()
+        self._wfd_sink_proc = None
         await self._sdp.stop()
         await self._scp.stop()
         await self._epi.stop()
@@ -189,6 +198,25 @@ class DspEngine:
     def _on_wss_start_mirror(self) -> None:
         self.wss_start_mirror = True
         self.log("[wss] start_mirror reçu du téléphone (miroir HeyCast 14.x)")
+        self._launch_wfd_sink()
+
+    def _launch_wfd_sink(self) -> None:
+        """Lance le récepteur WFD (sink RTSP + décodage) sur `start_mirror`."""
+        if self._wfd_sink_proc is not None and self._wfd_sink_proc.poll() is None:
+            self.log("[wfd] récepteur déjà en cours, pas de relance")
+            return
+        argv = wfd.wfd_sink_argv(os.environ)
+        if argv is None:
+            self.log("[wfd] récepteur non lancé (WFD_SINK_ENABLE=0 ou "
+                     "WFD_SINK_HOST/DSP_ANNOUNCE_TARGETS absent)")
+            return
+        try:
+            self._wfd_sink_proc = subprocess.Popen(argv)
+        except OSError as exc:
+            self.log(f"[wfd] lancement impossible : {exc!r}")
+            return
+        self.log(f"[wfd] récepteur lancé pid={self._wfd_sink_proc.pid} : "
+                 f"{' '.join(argv[1:])}")
 
     async def _announce_loop(self, targets: list[str]) -> None:
         port = int(os.environ.get("DSP_ANNOUNCE_PORT", "10150"))

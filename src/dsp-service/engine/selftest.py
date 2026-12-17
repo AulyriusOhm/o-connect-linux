@@ -652,6 +652,29 @@ async def check_synergy_wss(tmpdir: str) -> None:
     check(len(synergy.summarize(big)) < 200, "summarize tronque les gros corps (wallpaper)")
     writer.close()
     await srv.stop()
+    from engine import wfd
+    argv = wfd.wfd_sink_argv({"DSP_ANNOUNCE_TARGETS": "192.168.42.10"})
+    check(argv is not None and argv[1].endswith("heycast/wfd_sink.py")
+          and "--host" in argv and argv[argv.index("--host") + 1] == "192.168.42.10"
+          and argv[argv.index("--port") + 1] == "7236"
+          and argv[argv.index("--transport") + 1] == "auto"
+          and argv[argv.index("--connect-timeout") + 1] == "60",
+          "wfd_sink_argv : start_mirror lance le sink WFD vers le tél (défauts)",
+          str(argv))
+    argv = wfd.wfd_sink_argv({"WFD_SINK_HOST": "10.0.0.5", "WFD_SINK_PORT": "7240",
+                              "WFD_SINK_RENDER": "gl", "WFD_SINK_TRANSPORT": "udp",
+                              "WFD_SINK_CONNECT_TIMEOUT": "5",
+                              "DSP_ANNOUNCE_TARGETS": "192.168.42.10"})
+    check(argv is not None and argv[argv.index("--host") + 1] == "10.0.0.5"
+          and argv[argv.index("--port") + 1] == "7240"
+          and argv[argv.index("--sink") + 1] == "gl"
+          and argv[argv.index("--transport") + 1] == "udp"
+          and argv[argv.index("--connect-timeout") + 1] == "5",
+          "wfd_sink_argv : env WFD_SINK_* prioritaire", str(argv))
+    check(wfd.wfd_sink_argv({}) is None
+          and wfd.wfd_sink_argv({"WFD_SINK_ENABLE": "0",
+                                 "DSP_ANNOUNCE_TARGETS": "192.168.42.10"}) is None,
+          "wfd_sink_argv : rien si pas d'hôte ou WFD_SINK_ENABLE=0")
 
 
 async def run() -> int:
