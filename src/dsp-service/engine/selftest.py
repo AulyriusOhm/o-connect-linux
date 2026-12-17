@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import json
 import os
+import socket
 import struct
 import sys
 import tempfile
@@ -479,6 +480,8 @@ def setup_env(tmpdir: str) -> None:
     os.environ.update({
         "DSP_HOST": "127.0.0.1",
         "DSP_SDP_PORT": "0",
+        "DSP_SDP_UDP": "1",
+        "DSP_SDP_UDP_PORT": "0",
         "DSP_SCP_PORT": "0",
         "DSP_EPI_PORTS": "0",
         "OCONNECT_SCP_IDENTITY_KEY": os.path.join(tmpdir, "scp-identity.pem"),
@@ -591,6 +594,30 @@ async def run() -> int:
     check(f"CSP: {engine.ports['scp']}" in announce
           and f"DSP: {engine.ports['sdp']}" in announce,
           "ANNOUNCE : CSP = port SCP réel, DSP = port SDP réel")
+
+    # SDP sur UDP (docs/REVERSE-LAN-16.md §1.2/§1.6) : le téléphone émet ses QUERY en
+    # multicast 239.255.255.250:10150 -> même réponse ANNOUNCE.
+    udp_port = engine._sdp.udp_port
+    check(bool(udp_port), "SDP UDP lié (multicast 239.255.255.250)")
+    if udp_port:
+        def _udp_query() -> bytes:
+            usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            usock.settimeout(3)
+            usock.sendto(
+                b'QUERY * HTTP/1.1\r\nMAN: "sdp/1"\r\nNS: scp.device\r\n\r\n',
+                ("127.0.0.1", udp_port))
+            try:
+                return usock.recvfrom(4096)[0]
+            except socket.timeout:
+                return b""
+            finally:
+                usock.close()
+        # client bloquant hors boucle asyncio (sinon le serveur UDP ne peut pas répondre)
+        udp_data = await asyncio.to_thread(_udp_query)
+        udp_text = udp_data.decode("utf-8", "replace")
+        check(udp_text.startswith("ANNOUNCE * HTTP/1.1")
+              and f"PDID: {ENGINE_ID}" in udp_text and "DT: 6" in udp_text,
+              "SDP UDP : QUERY -> ANNOUNCE (PDID/DT)")
 
     # ------------------------------------------------------------------- SCP
     section("SCP : handshake, signature, canal chiffré, SYNC_SECURE")

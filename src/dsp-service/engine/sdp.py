@@ -4,16 +4,58 @@ Porté de `oconnect/protocol/sdp_responder.py` legacy. Seule adaptation : l'ent�
 `CSP` annonce le port SCP réellement écouté (le legacy annonçait 10151, port mort,
 cf. docs/ETAT-CAST.md §« Restes »), et SDP n'a plus de boucle ANNOUNCE vers une IP
 de téléphone en dur (cible éventuelle par `DSP_ANNOUNCE_TARGETS`).
+
+Depuis `docs/REVERSE-LAN-16.md` §1.2/§1.6 : le téléphone découvre aussi le PC par
+**UDP multicast `239.255.255.250:10150`** (`LanDiscover.asyncPeriodicQuery` →
+`AndroidMultiLanClient`), sans cible en cache ; le serveur TCP seul ne suffit pas
+sur une LAN neuve. La même classe écoute donc les QUERY en UDP (groupe multicast
+rejoint sur chaque interface IPv4) et répond ANNOUNCE à l'émetteur. Réglages :
+`DSP_SDP_UDP` (`auto` défaut : actif hors loopback ; `1` force, `0` coupe),
+`DSP_SDP_MCAST_GROUP` (239.255.255.250), `DSP_SDP_UDP_PORT` (= port SDP),
+`DSP_SDP_UDP_REPLY` (`unicast` défaut | `multicast` | `both`),
+`DSP_SDP_PUBLISH_INTERVAL` (>0 : ANNOUNCE multicast périodique, secondes).
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
+import struct
 from typing import Callable, Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover — non-Linux
+    fcntl = None  # type: ignore[assignment]
 
 SDP_PORT = 10150
 ACCOUNT_DIGEST = "2fe175"
+MCAST_GROUP = "239.255.255.250"
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def local_ipv4_interfaces() -> list[tuple[str, str]]:
+    """`(nom, ipv4)` de chaque interface Linux (`SIOCGIFADDR`)."""
+    if fcntl is None:
+        return []
+    try:
+        names = [name for _idx, name in socket.if_nameindex()]
+    except OSError:
+        return []
+    out: list[tuple[str, str]] = []
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for name in names:
+            try:
+                packed = fcntl.ioctl(probe.fileno(), 0x8915,
+                                     struct.pack("256s", name[:15].encode()))
+            except OSError:
+                continue
+            out.append((name, socket.inet_ntoa(packed[20:24])))
+    finally:
+        probe.close()
+    return out
 
 
 class SdpResponder:
@@ -30,6 +72,11 @@ class SdpResponder:
         self.log = log
         self.on_query = on_query
         self._server: Optional[asyncio.AbstractServer] = None
+        self._udp_sock: Optional[socket.socket] = None
+        self._udp_group = MCAST_GROUP
+        self._udp_port = SDP_PORT
+        self.udp_port: Optional[int] = None
+        self._publish_task: Optional[asyncio.Task] = None
 
     def announce(self) -> bytes:
         return (
@@ -50,13 +97,156 @@ class SdpResponder:
     async def start(self, host: str, port: int) -> int:
         self._server = await asyncio.start_server(self._handle, host, port)
         self.dsp_port = self._server.sockets[0].getsockname()[1]
+        udp_mode = os.environ.get("DSP_SDP_UDP", "auto").strip().lower()
+        if udp_mode != "0" and (udp_mode == "1" or host not in LOOPBACK_HOSTS):
+            self._start_udp(host)
         return self.dsp_port
 
     async def stop(self) -> None:
+        if self._publish_task is not None:
+            self._publish_task.cancel()
+            self._publish_task = None
+        if self._udp_sock is not None:
+            try:
+                asyncio.get_running_loop().remove_reader(self._udp_sock.fileno())
+            except (RuntimeError, ValueError, OSError):
+                pass
+            try:
+                self._udp_sock.close()
+            except OSError:
+                pass
+            self._udp_sock = None
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+
+    # --- découverte UDP multicast (docs/REVERSE-LAN-16.md §1.2/§1.6) --------
+    def _start_udp(self, host: str) -> None:
+        group = os.environ.get("DSP_SDP_MCAST_GROUP", MCAST_GROUP)
+        port = int(os.environ.get("DSP_SDP_UDP_PORT", str(self.dsp_port)))
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        try:
+            sock.bind(("0.0.0.0", port))
+        except OSError as exc:
+            self.log(f"[sdp] UDP {port} indisponible ({exc!r}) : découverte multicast inactive")
+            sock.close()
+            return
+        joined: list[str] = []
+        for name, ip in local_ipv4_interfaces():
+            if ip.startswith("127."):
+                continue
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                socket.inet_aton(group) + socket.inet_aton(ip))
+                joined.append(f"{name}={ip}")
+            except OSError:
+                continue
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        except OSError:
+            pass
+        sock.setblocking(False)
+        self._udp_sock = sock
+        self._udp_group = group
+        self._udp_port = sock.getsockname()[1]
+        self.udp_port = self._udp_port
+        asyncio.get_running_loop().add_reader(sock.fileno(), self._udp_ready)
+        self.log(f"[sdp] UDP {port} à l'écoute, groupe {group} rejoint sur "
+                 f"{', '.join(joined) or 'aucune interface'}")
+        try:
+            interval = float(os.environ.get("DSP_SDP_PUBLISH_INTERVAL", "0"))
+        except ValueError:
+            interval = 0.0
+        if interval > 0:
+            self._publish_task = asyncio.ensure_future(self._publish_loop(interval))
+
+    def _udp_ready(self) -> None:
+        sock = self._udp_sock
+        if sock is None:
+            return
+        while True:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            self._handle_datagram(data, addr)
+
+    def _handle_datagram(self, data: bytes, addr) -> None:
+        if data.startswith(b"QUERY"):
+            self._udp_reply(addr)
+            self.log(f"SDP QUERY UDP de {addr[0]} -> ANNOUNCE ({self.device_name})")
+            self._notify_query(addr[0])
+        elif data.startswith(b"ANNOUNCE"):
+            # ANNOUNCE d'un autre appareil (ou écho du nôtre) : la découverte se fait
+            # par notre réponse aux QUERY, pas de traitement.
+            return
+        elif data.startswith(b"SENSELESS"):
+            self.log(f"SDP SENSELESS UDP de {addr[0]}")
+        elif data:
+            self.log(f"SDP méthode SDP UDP non traitée de {addr[0]} ({len(data)} o.)")
+
+    def _udp_reply(self, addr) -> None:
+        sock = self._udp_sock
+        if sock is None:
+            return
+        mode = os.environ.get("DSP_SDP_UDP_REPLY", "unicast").strip().lower()
+        targets: list[tuple[str, int]] = []
+        if mode in ("unicast", "both"):
+            targets.append((addr[0], self._udp_port))
+            if addr[1] and addr[1] != self._udp_port:
+                targets.append((addr[0], addr[1]))
+        if mode in ("multicast", "both"):
+            targets.append((self._udp_group, self._udp_port))
+        payload = self.announce()
+        for host, port in targets:
+            try:
+                if host == self._udp_group:
+                    self._select_multicast_iface(sock)
+                else:
+                    sock.sendto(payload, (host, port))
+            except OSError as exc:
+                self.log(f"SDP ANNOUNCE UDP vers {host}:{port} échec : {exc!r}")
+
+    def _select_multicast_iface(self, sock: socket.socket) -> None:
+        """`IP_MULTICAST_IF` : route le multicast par l'IP LAN annoncée (VIRTUAL_IP)."""
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                            socket.inet_aton(self.local_ip))
+        except OSError:
+            pass
+
+    async def _publish_loop(self, interval: float) -> None:
+        payload = self.announce()
+        while True:
+            try:
+                sock = self._udp_sock
+                if sock is not None:
+                    self._select_multicast_iface(sock)
+                    sock.sendto(payload, (self._udp_group, self._udp_port))
+                    self.log(f"SDP ANNOUNCE multicast envoyé à {self._udp_group}:{self._udp_port}")
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                return
+            except OSError as exc:
+                self.log(f"SDP ANNOUNCE multicast échoué : {exc!r}")
+                await asyncio.sleep(interval)
+
+    def _notify_query(self, ip: str) -> None:
+        if self.on_query is None:
+            return
+        try:
+            self.on_query(ip)
+        except Exception as exc:  # noqa: BLE001 — un abonné ne casse pas SDP
+            self.log(f"SDP on_query en échec : {exc!r}")
 
     async def _handle(self, reader: asyncio.StreamReader,
                       writer: asyncio.StreamWriter) -> None:
@@ -70,11 +260,7 @@ class SdpResponder:
                 writer.write(self.announce())
                 await writer.drain()
                 self.log(f"SDP QUERY de {peer[0]} -> ANNOUNCE ({self.device_name})")
-                if self.on_query is not None:
-                    try:
-                        self.on_query(peer[0])
-                    except Exception as exc:  # noqa: BLE001 — un abonné ne casse pas SDP
-                        self.log(f"SDP on_query en échec : {exc!r}")
+                self._notify_query(peer[0])
             elif data.startswith(b"SENSELESS"):
                 self.log(f"SDP SENSELESS de {peer[0]}")
             elif data:
