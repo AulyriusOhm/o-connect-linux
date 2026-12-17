@@ -204,7 +204,7 @@ status() {
   done
   say "  udp 10150 : $(ss -uln 2>/dev/null | grep -E '[:.]10150[[:space:]]' | awk '{print $4}' | paste -sd, - || true)$([ -n "$(ss -uln 2>/dev/null | grep -E '[:.]10150[[:space:]]')" ] || echo FERMÉ)"
   local p
-  for p in 10150 10152 46888 47888 48888 7236; do
+  for p in 10150 10152 46888 47888 48888 7236 8080; do
     if ss -tln 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; then
       say "  port $p : $(ss -tln | grep -E "[:.]$p[[:space:]]" | awk '{print $4}' | paste -sd, -)"
     else
