@@ -172,6 +172,31 @@ def build_audio_branch(sink: str = "auto") -> Branch:
     return Branch(element=_pack("audio-opus", elements), decoder=decoder, codec="OPUS")
 
 
+def sink_chain(kind: str = "auto") -> tuple[tuple[str, dict], ...]:
+    """Chaîne de rendu vidéo (`auto` : GL si affichage joignable, sinon fakesink)."""
+    return _sink_elements(kind)
+
+
+def build_elementary_branch(codec: str, sink: str = "auto") -> Branch:
+    """Branche de décodage d'un flux élémentaire (sortie de `tsdemux` WFD/HeyCast).
+
+    Même choix de décodeur et de rendu que la branche WebRTC
+    (`build_video_branch`), sans dépayloadeur RTP : `parse -> décodeur -> sink`.
+    """
+    spec = VIDEO_CHAINS.get(codec)
+    if spec is None:
+        raise ValueError(f"codec vidéo non géré: {codec}")
+    elements = [_element(spec["parse"])] if spec["parse"] else []
+    decoder = _element(pick_decoder(spec["decoders"]))
+    decoder.set_name("dec")
+    elements.append(decoder)
+    elements.extend(_element(factory, props) for factory, props in _sink_elements(sink))
+    log.info(
+        "branche élémentaire %s: %s", codec, " ! ".join(e.get_name() for e in elements)
+    )
+    return Branch(element=_pack(f"es-{codec.lower()}", elements), decoder=decoder, codec=codec)
+
+
 def attach(pipeline: Gst.Pipeline, pad: Gst.Pad, branch: Branch) -> None:
     """Monte la branche sur le pad entrant et la met à l'état du pipeline."""
     pipeline.add(branch.element)
