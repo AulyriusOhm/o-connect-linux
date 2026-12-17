@@ -192,3 +192,8 @@ cd "$(dirname "$0")/../../../../src/cast-service" && exec python3 -m main "$@"
    et `DSP_DEVICE_TYPE=6` déjà posés par `scripts/run-lan.sh`.
 2. Vérifier côté téléphone : consentement MediaProjection accordé, `virtualDisplay`
    non nul, puis réception du flux (cf. `docs/ETAT-CAST.md`).
+3. Chemin 14.x (téléphone serveur RTSP WFD après wss `start_mirror`) :
+   `docs/HEYCAST-WFD-14.md` + `src/cast-service/heycast/wfd_sink.py` (sink RTSP +
+   décodage, selftest 10/10). Au 15:5x le téléphone n'a aucun `:1C44`/7236 en
+   écoute : le processus `com.oplus.cast` s'arrête après `startMirror` (à corriger
+   côté tél) ; lancer `wfd_sink.py --host 192.168.42.10 --port 7236` dès qu'il écoute.
