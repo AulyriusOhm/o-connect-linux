@@ -420,9 +420,11 @@ class ScpResponder:
         key_type = fields.get(2, 1)
         if not isinstance(key_type, int):
             key_type = 1
-        custom = fields.get(3, b"")
-        if not isinstance(custom, bytes):
-            custom = b""
+        phone_custom = fields.get(3, b"")
+        if not isinstance(phone_custom, bytes):
+            phone_custom = b""
+        lan_port = int(os.environ.get("SYNERGY_WSS_PORT", "8080"))
+        custom = pb_int(1, lan_port) if lan_port > 0 else phone_custom
         active = fields.get(5, 0)
         if not isinstance(active, int):
             active = 0
@@ -434,7 +436,9 @@ class ScpResponder:
                + pb_bytes(6, self.model_id.encode()) + pb_int(7, link))
         session.state["key_type"] = key_type
         self.log(f"SCP SYNC keyType={key_type} -> réponse (écho keyType, "
-                 f"deviceType=6, {self.device_name})")
+                 f"deviceType=6, {self.device_name}, "
+                 f"customData(phone)={phone_custom.hex() or '-'} "
+                 f"-> lan_port={lan_port if lan_port > 0 else '-'})")
         return _frame_out(frame, pb_int(1, MSG_SYNC) + pb_bytes(2, sub))
 
     def _on_ukey2_init(self, session: ScpSession, frame: bytes) -> Optional[bytes]:
