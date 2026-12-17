@@ -147,6 +147,7 @@ class DspEngine:
             on_databus=self._on_phone_databus,
             on_cast_trigger=self._trigger_cast,
             on_session_closed=self._on_session_closed,
+            on_session_ready=self._on_session_ready,
             on_peer=self._on_peer)
 
     # ------------------------------------------------------------ cycle de vie
@@ -361,6 +362,31 @@ class DspEngine:
         if trigger == "cast":
             self._trigger_cast(session, "phone_start_mirror")
 
+    def _on_session_ready(self, session: epi.EpiSession) -> None:
+        """Session TL/databus prête : `connect_callback` `onConnected` pour l'UI 16.0.33.
+
+        L'UI officielle ne connaît l'état connecté que par cet événement
+        (`BRIDGE_EVENT.CONNECT_CALLBACK` → `Ne(e)` « callbackRes ») : il remplit
+        `ae.connectCallbackInfo` (device_type, device_address, is_same_account,
+        connect_type, device_id, device_name) lu par le handler `phone_start_mirror`.
+        """
+        did = (session.device_id or session.peer_id or "").upper()
+        device = self._touch_device(session.peer_ip, device_id=did or None,
+                                    name=session.device_name or None,
+                                    connected=True) or {}
+        data = {
+            "device_id": did,
+            "device_name": session.device_name or device.get("deviceName") or "",
+            "device_type": int(device.get("deviceType")
+                               or os.environ.get("DSP_PHONE_DEVICE_TYPE", "1")),
+            "device_address": session.peer_ip,
+            "is_same_account": os.environ.get("DSP_SAME_ACCOUNT", "0") != "0",
+            "connect_type": int(os.environ.get("DSP_CONNECT_TYPE", "8")),
+            "lan_ip": session.peer_ip,
+        }
+        session.connect_data = data
+        self._emit("connect", {"event": "onConnected", "data": data})
+
     def _trigger_cast(self, session: epi.EpiSession, why: str) -> None:
         state = session.cast
         if state.cast_task is not None and not state.cast_task.done():
@@ -378,6 +404,10 @@ class DspEngine:
 
     def _on_session_closed(self, session: epi.EpiSession) -> None:
         did = (session.device_id or session.peer_id or "").upper()
+        data = session.connect_data
+        if data is not None:
+            session.connect_data = None
+            self._emit("connect", {"event": "onDisconnected", "data": dict(data)})
         if not did:
             return
         alive = any((not other.closed) and other is not session

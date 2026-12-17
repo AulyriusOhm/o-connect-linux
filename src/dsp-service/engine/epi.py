@@ -141,6 +141,8 @@ class EpiSession:
         self.cast = cast_mod.CastState()
         self.autostart_done = False
         self.cast_sub_retriggered = False
+        self.connect_notified = False
+        self.connect_data: Optional[dict] = None
         self.hb_task: Optional[asyncio.Task] = None
         self.closed = False
 
@@ -238,6 +240,7 @@ class EpiServer:
                  on_databus: Optional[Callable] = None,
                  on_cast_trigger: Optional[Callable] = None,
                  on_session_closed: Optional[Callable] = None,
+                 on_session_ready: Optional[Callable] = None,
                  on_peer: Optional[Callable] = None,
                  product_id: Optional[str] = None,
                  mac_hex: Optional[str] = None) -> None:
@@ -251,6 +254,7 @@ class EpiServer:
         self.on_databus = on_databus
         self.on_cast_trigger = on_cast_trigger
         self.on_session_closed = on_session_closed
+        self.on_session_ready = on_session_ready
         self.on_peer = on_peer
         self.product_id = product_id or os.environ.get("DSP_PRODUCT_ID", "B5339A")
         self.mac_hex = mac_hex or os.environ.get("DSP_MAC", "9c6b002fc7d7")
@@ -529,6 +533,21 @@ class EpiServer:
             session.autostart_done = True
             if self.on_cast_trigger is not None:
                 self.on_cast_trigger(session, "session")
+        if (not session.connect_notified and session.peer_id
+                and session.qcqs and session.dbs_synced):
+            session.connect_notified = True
+            self._notify_session_ready(session)
+
+    def _notify_session_ready(self, session: EpiSession) -> None:
+        """Session TL/databus prête (`qcqs`, `peer_id`, topic sync émis)."""
+        session.log(f"SESSION-CONNECTEE device={session.device_id} "
+                    f"name={session.device_name!r} ip={session.peer_ip}")
+        if self.on_session_ready is None:
+            return
+        try:
+            self.on_session_ready(session)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"on_session_ready en échec : {exc!r}")
 
     def _note_hello_name(self, session: EpiSession, msg: dict) -> None:
         try:

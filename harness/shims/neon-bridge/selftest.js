@@ -356,6 +356,20 @@ async function main() {
     const p3 = JSON.parse(await gotDatabus3.promise);
     check(p3.event === 'on_topic_received' && p3.topic_name === 'T', 'databus: événement interne routé et normalisé');
 
+    const gotConnect = once(5000, 'connect_callback');
+    bridge.subscribe('connect_callback', (v) => gotConnect.push(v));
+    const connectData = { device_id: 'AA0000000003', device_name: 'OnePlus',
+      device_type: 1, device_address: '192.168.42.10', is_same_account: false,
+      connect_type: 8, lan_ip: '192.168.42.10' };
+    dsp.broadcast({ event: 'connect_callback', msg: JSON.stringify({ event: 'onConnected', data: connectData }) });
+    const connectRaw = await gotConnect.promise;
+    const connectObj = JSON.parse(connectRaw);
+    check(typeof connectRaw === 'string' && connectObj.event === 'onConnected'
+      && connectObj.data && connectObj.data.device_id === 'AA0000000003'
+      && connectObj.data.device_address === '192.168.42.10'
+      && connectObj.data.connect_type === 8,
+      'connect_callback: chaîne JSON {event:onConnected, data} livrée au main');
+
     const gotAgent = once(5000, 'onAgentFound');
     bridge.subscribe('onAgentFound', (v) => gotAgent.push(v));
     dsp.broadcast({ event: 'onAgentFound', msg: JSON.stringify({ deviceId: 'ABC123', deviceName: 'Phone', deviceType: 10, ip: '10.0.0.5', isSameAccount: true }) });

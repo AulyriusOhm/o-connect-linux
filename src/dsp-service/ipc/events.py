@@ -7,6 +7,10 @@ Format (NATIFS-CONTRATS §2.3, CONTRATS-DSP §1) : une ligne JSON par événemen
 Vocabulaire officiel (CONTRATS-DSP §2.2) : `databus_callback`,
 `child_process_callback`, `onAgentFound`, `onAgentLost`, `onPeerDeviceInfoChanged`,
 `onNetworkChange`, `account_status`, `bind_service`, `ptc_exit`, `onLogBroadcast`.
+S'y ajoute `connect_callback` (`BRIDGE_EVENT.CONNECT_CALLBACK` de l'officiel
+16.0.33, déjà exposé par le shim `neon-bridge`) : `msg` = chaîne JSON
+`{"event":"onConnected"|"onConnectRequested"|"onDisconnected"|"onError","data":{…}}`
+(`Ne(e)` « callbackRes » remplit `ae.connectCallbackInfo`).
 
 `child_process_callback` porte le corps officiel spécial
 `{"event":"OnChildProcessExit","data":{"status":…,"pid":…}}` (NATIFS-CONTRATS §2.3).
@@ -36,7 +40,10 @@ EVENTS = (
     "bind_service",
     "ptc_exit",
     "onLogBroadcast",
+    "connect_callback",
 )
+
+CONNECT_EVENTS = ("onConnectRequested", "onConnected", "onDisconnected", "onError")
 
 
 class EventBus:
@@ -172,3 +179,9 @@ class EventBus:
 
     def log_broadcast(self, body: dict) -> None:
         self.emit("onLogBroadcast", body)
+
+    def connect_callback(self, event: str, data: dict) -> None:
+        """`{"event": onConnected|…, "data": {…}}` pour `subscribe('connect_callback')`."""
+        if event not in CONNECT_EVENTS:
+            raise ValueError(f"connect_callback : événement inconnu {event!r}")
+        self.emit("connect_callback", {"event": event, "data": dict(data or {})})

@@ -204,6 +204,12 @@ class DspService:
             elif name == "peer_info":
                 device = self.devices.update_peer(body)
                 self.events.peer_device_info(peer_event_body(device))
+            elif name == "connect":
+                event_name = str(body.get("event") or "")
+                data = body.get("data") if isinstance(body.get("data"), dict) else {}
+                self.events.connect_callback(event_name, data)
+                self.log(f"connect_callback {event_name} "
+                         f"device={data.get('device_id')} addr={data.get('device_address')}")
             else:
                 self.log(f"on_event moteur inconnu: {name!r} {body!r}")
         except Exception as exc:                              # noqa: BLE001

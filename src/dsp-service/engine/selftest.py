@@ -907,6 +907,21 @@ async def run() -> int:
         for name, body in events), 2)
     check(ok, "databus entrant -> on_event('databus', {topic, msg, device_id})")
 
+    # ------------------------------------------ connect_callback (UI 16.0.33)
+    section("connect_callback : onConnected à la session TL, onDisconnected à la fermeture")
+    connected = [(b.get("data") or {}) for n, b in events
+                 if n == "connect" and b.get("event") == "onConnected"]
+    ok_connect = bool(connected) and connected[0].get("device_id") == PHONE_ID \
+        and connected[0].get("device_address") == "127.0.0.1" \
+        and bool(connected[0].get("device_name")) \
+        and connected[0].get("device_type") == 1 \
+        and connected[0].get("connect_type") == 8 \
+        and "is_same_account" in connected[0] \
+        and connected[0].get("lan_ip") == "127.0.0.1"
+    check(ok_connect, "on_event('connect', {event:onConnected, data:{device_id, "
+          "device_name, device_type, device_address, is_same_account, connect_type}})",
+          json.dumps(connected[:1]))
+
     # ---------------------------------------------------- recast phone_start_mirror
     section("recast : phone_start_mirror reçu du téléphone")
     rsp_before = sum(1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key")
@@ -942,6 +957,10 @@ async def run() -> int:
         name == "agent_lost" and body.get("deviceId") == PHONE_ID
         for name, body in events), 2)
     check(ok_lost, "fermeture session -> on_event('agent_lost', {deviceId})")
+    ok_disc = any(n == "connect" and b.get("event") == "onDisconnected"
+                  and (b.get("data") or {}).get("device_id") == PHONE_ID
+                  for n, b in events)
+    check(ok_disc, "fermeture session -> on_event('connect', {event:onDisconnected})")
     check(engine.remote_devices() == [], "remote_devices vidé après perte")
 
     await engine.stop()

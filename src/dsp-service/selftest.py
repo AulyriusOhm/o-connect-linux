@@ -416,6 +416,27 @@ async def check_http_and_events() -> None:
     check(lost["deviceId"] == "phone-1" and lost["online"] is False
           and lost["connected"] is False,
           "onAgentLost : device online=False connected=False", repr(msg))
+
+    connect_data = {"device_id": "phone-1", "device_name": "Find X9",
+                    "device_type": 1, "device_address": "192.168.42.10",
+                    "is_same_account": False, "connect_type": 8,
+                    "lan_ip": "192.168.42.10"}
+    fake.emit("connect", {"event": "onConnected", "data": connect_data})
+    msg, _ = await subscriber.expect("connect_callback")
+    connect_obj = json.loads(msg)
+    check(connect_obj.get("event") == "onConnected"
+          and connect_obj.get("data") == connect_data,
+          "connect_callback onConnected : {event, data{device_id, device_name, "
+          "device_type, device_address, is_same_account, connect_type}}", repr(msg))
+    fake.emit("connect", {"event": "onDisconnected", "data": connect_data})
+    msg, _ = await subscriber.expect("connect_callback")
+    check(json.loads(msg).get("event") == "onDisconnected",
+          "connect_callback onDisconnected")
+    try:
+        events.connect_callback("onInvention", {})
+        check(False, "connect_callback : événement hors liste refusé")
+    except ValueError:
+        check(True, "connect_callback : événement hors liste refusé")
     status, reply = await client.request("/get_remote_device?scope=1&params=")
     check(json.loads(reply["data"]) == {},
           "/get_remote_device après agent_lost -> {}")
@@ -551,7 +572,8 @@ async def check_http_and_events() -> None:
     check(json.loads(msg) == {"status": "service_disconnected"},
           "bind_service service_disconnected émis à l'arrêt", repr(msg))
 
-    check(len(EVENTS) == 10, "vocabulaire dsp-event de 10 événements (§2.2)",
+    check(len(EVENTS) == 11 and "connect_callback" in EVENTS,
+          "vocabulaire dsp-event : 10 événements §2.2 + connect_callback (officiel)",
           str(len(EVENTS)))
     try:
         events.emit("onInvention", {})
