@@ -26,7 +26,8 @@ if str(ROOT) not in sys.path:
 import gi
 
 gi.require_version("Gst", "1.0")
-from gi.repository import Gst  # noqa: E402
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Gst, GstVideo  # noqa: E402
 
 from heycast.wfd_sink import WfdSink  # noqa: E402
 from heycast.wfd_source import WfdSource  # noqa: E402
@@ -53,7 +54,45 @@ def report() -> int:
 async def run(args) -> int:
     for transport in args.transports:
         await run_one(args, transport)
+    check_embedding()
     return report()
+
+
+def check_embedding() -> None:
+    from heycast import wfd_sink
+    from media import pipeline as gst_pipeline
+
+    check(wfd_sink.parse_geometry("640x480+10+20") == (640, 480, 10, 20)
+          and wfd_sink.parse_geometry("800x600") == (800, 600, 0, 0)
+          and wfd_sink.parse_geometry("") is None,
+          "--geometry WxH+X+Y / WxH analysé",
+          str(wfd_sink.parse_geometry("640x480+10+20")))
+    bad = None
+    try:
+        wfd_sink.parse_geometry("invalide")
+    except ValueError as exc:
+        bad = str(exc)
+    check(bad is not None and wfd_sink.parse_xid("0x2a00003") == 0x2a00003
+          and wfd_sink.parse_xid("1234") == 1234,
+          "--geometry invalide rejetée, --window-xid hex|dec analysé", str(bad))
+    branch = gst_pipeline.build_elementary_branch("H264", "fake")
+    check(branch.sink is not None and branch.sink.get_name() == "videosink"
+          and branch.element.get_by_name("videosink") is branch.sink,
+          "sink vidéo nommé videosink et exposé par Branch",
+          branch.sink.get_name() if branch.sink is not None else "none")
+    gl_branch = gst_pipeline.build_elementary_branch("H264", "gl")
+    check(gl_branch.sink is not None
+          and gl_branch.sink.get_name() == "videosink"
+          and isinstance(gl_branch.sink, GstVideo.VideoOverlay),
+          "sink GL nommé videosink implémente GstVideo.VideoOverlay",
+          type(gl_branch.sink).__name__ if gl_branch.sink is not None else "none")
+    check(wfd_sink.find_window_by_title("titre inexistant selftest wfd") is None,
+          "découverte fenêtre app : titre absent -> None (repli autonome)")
+    fake_sink = wfd_sink.WfdSink("127.0.0.1", 7236, sink="fake", embed_app=True,
+                                 log=lambda line: None)
+    fake_sink._prepare_embed()
+    check(fake_sink._embed is None and fake_sink._embed_xid is None,
+          "embed ignoré pour un sink non GL (fake), sans fenêtre X11")
 
 
 async def run_one(args, transport: str) -> None:

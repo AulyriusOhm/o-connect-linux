@@ -33,8 +33,11 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import socket
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -46,6 +49,12 @@ import gi
 
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst  # noqa: E402
+
+try:
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import GstVideo  # noqa: E402
+except (ImportError, ValueError):  # pragma: no cover - GStreamer sans GstVideo
+    GstVideo = None
 
 from media import pipeline as gst_pipeline  # noqa: E402
 
@@ -59,6 +68,8 @@ SINK_UIBC = ("input_category_list=GENERIC;generic_cap_list=Keyboard, Mouse, "
              "SingleTouch;hidc_cap_list=none;port=none")
 DEFAULT_OSC_MODE = "mode=0;display=1080:2400;dpi=560;fps=30"
 CODEC_BY_CAPS = {"video/x-h265": "H265", "video/x-h264": "H264"}
+EMBED_TITLE = "O+ Connect"
+GEOMETRY_RE = re.compile(r"^(\d+)x(\d+)(?:([+-]\d+)([+-]\d+))?$")
 
 
 def free_udp_port() -> int:
@@ -67,6 +78,243 @@ def free_udp_port() -> int:
     port = probe.getsockname()[1]
     probe.close()
     return port
+
+
+def parse_geometry(text: str | None) -> tuple[int, int, int, int] | None:
+    """`WxH+X+Y` ou `WxH` -> `(largeur, hauteur, x, y)` ; None si vide."""
+    if text is None or not str(text).strip():
+        return None
+    match = GEOMETRY_RE.match(str(text).strip())
+    if match is None:
+        raise ValueError(f"géométrie invalide: {text!r} (attendu WxH+X+Y)")
+    width, height, x, y = match.groups()
+    return int(width), int(height), int(x or 0), int(y or 0)
+
+
+def parse_xid(text: str | None) -> int | None:
+    if text is None or not str(text).strip():
+        return None
+    try:
+        return int(str(text).strip(), 0)
+    except ValueError:
+        raise ValueError(f"XID invalide: {text!r}") from None
+
+
+def _is_wm_frame(xid: int) -> bool:
+    """Vrai si `xid` est le cadre décoratif d'un WM (mutter-x11-frames)."""
+    try:
+        props = subprocess.run(
+            ["xprop", "-id", hex(xid), "-notype", "WM_CLASS"],
+            capture_output=True, text=True, timeout=2.0).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "mutter-x11-frames" in props
+
+
+def find_window_by_title(title: str) -> int | None:
+    """XID de la fenêtre cliente visible dont le titre exact vaut `title`."""
+    pattern = "^" + re.escape(title) + "$"
+    try:
+        result = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", pattern],
+            capture_output=True, text=True, timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    candidates = []
+    for token in result.stdout.split():
+        try:
+            xid = int(token, 0)
+        except ValueError:
+            continue
+        if xid:
+            candidates.append(xid)
+    for xid in candidates:
+        if not _is_wm_frame(xid):
+            return xid
+    return candidates[0] if candidates else None
+
+
+class _X11:
+    """Géométrie racine d'une fenêtre X11 (Xlib via ctypes, XGetGeometry)."""
+
+    def __init__(self) -> None:
+        import ctypes
+        self.ctypes = ctypes
+        self.lib = ctypes.CDLL("libX11.so.6")
+        self.lib.XOpenDisplay.restype = ctypes.c_void_p
+        self.lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.lib.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+        self.lib.XGetGeometry.restype = ctypes.c_int
+        self.lib.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
+        self.lib.XTranslateCoordinates.restype = ctypes.c_int
+        handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        self._handler = handler(lambda _display, _error: 0)
+        self.lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        self.lib.XSetErrorHandler.restype = ctypes.c_void_p
+        self._previous = self.lib.XSetErrorHandler(
+            ctypes.cast(self._handler, ctypes.c_void_p))
+        self.dpy = self.lib.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("XOpenDisplay échoué")
+        self.root = self.lib.XDefaultRootWindow(self.dpy)
+
+    def geometry(self, xid: int) -> tuple[int, int, int, int] | None:
+        c = self.ctypes
+        root = c.c_ulong()
+        x = c.c_int()
+        y = c.c_int()
+        width = c.c_uint()
+        height = c.c_uint()
+        border = c.c_uint()
+        depth = c.c_uint()
+        if not self.lib.XGetGeometry(
+                self.dpy, xid, c.byref(root), c.byref(x), c.byref(y),
+                c.byref(width), c.byref(height), c.byref(border), c.byref(depth)):
+            return None
+        dest_x = c.c_int()
+        dest_y = c.c_int()
+        child = c.c_ulong()
+        if not self.lib.XTranslateCoordinates(
+                self.dpy, xid, self.root, 0, 0,
+                c.byref(dest_x), c.byref(dest_y), c.byref(child)):
+            return None
+        if width.value <= 0 or height.value <= 0:
+            return None
+        return (int(width.value), int(height.value),
+                int(dest_x.value), int(dest_y.value))
+
+    def close(self) -> None:
+        if self.dpy:
+            self.lib.XCloseDisplay(self.dpy)
+            self.dpy = None
+        if self._previous is not None:
+            self.lib.XSetErrorHandler(self._previous)
+            self._previous = None
+
+
+class EmbedWindow:
+    """Conteneur X11 sans décoration calé sur la fenêtre de l'app (ou géométrie).
+
+    Gtk3/GdkX11 dans un thread dédié (boucle Gtk) : fenêtre transiente de la
+    cible, qui suit ses déplacements et redimensionnements.
+    """
+
+    def __init__(self, *, target_xid: int | None = None,
+                 geometry: tuple[int, int, int, int] | None = None,
+                 log=print) -> None:
+        self.target_xid = target_xid
+        self.geometry = geometry
+        self.log = log
+        self.xid: int | None = None
+        self.error: Exception | None = None
+        self._window = None
+        self._stop = False
+        self._quit = None
+        self._glib = None
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="wfd-embed",
+                                        daemon=True)
+
+    def start(self) -> int | None:
+        self._thread.start()
+        if not self._ready.wait(5.0):
+            self.error = RuntimeError("délai dépassé (Gtk)")
+            return None
+        return None if self.error is not None else self.xid
+
+    def close(self) -> None:
+        self._stop = True
+        if self._quit is not None and self._glib is not None:
+            def quit_idle():
+                self._quit()
+                return False
+            self._glib.idle_add(quit_idle)
+        if self._thread.is_alive():
+            self._thread.join(2.0)
+
+    def _run(self) -> None:
+        x11 = None
+        try:
+            os.environ["GDK_BACKEND"] = "x11"
+            gi.require_version("Gtk", "3.0")
+            gi.require_version("Gdk", "3.0")
+            gi.require_version("GdkX11", "3.0")
+            from gi.repository import Gdk, GdkX11, GLib, Gtk
+            display = Gdk.Display.get_default()
+            if display is None:
+                raise RuntimeError("aucun affichage X11 (GDK_BACKEND=x11)")
+            foreign = None
+            width, height, x, y = self.geometry or (1, 1, 0, 0)
+            x11 = _X11()
+            if self.target_xid is not None:
+                rect = x11.geometry(self.target_xid)
+                if rect is None:
+                    raise RuntimeError(
+                        f"fenêtre X11 0x{self.target_xid:x} introuvable")
+                width, height, x, y = rect
+                try:
+                    foreign = GdkX11.X11Window.foreign_new_for_display(
+                        display, self.target_xid)
+                except Exception:                      # noqa: BLE001
+                    foreign = None
+            window = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+            window.set_title("O+ Connect mirror")
+            window.set_decorated(False)
+            window.set_skip_taskbar_hint(True)
+            window.set_skip_pager_hint(True)
+            window.set_accept_focus(False)
+            window.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+            window.show_all()
+            window.resize(width, height)
+            window.move(x, y)
+            gdk_window = window.get_window()
+            if foreign is not None:
+                gdk_window.set_transient_for(foreign)
+            self._window = window
+            self.xid = gdk_window.get_xid()
+            self._glib = GLib
+
+            def stop() -> None:
+                self._stop = True
+                window.destroy()
+                Gtk.main_quit()
+            self._quit = stop
+            display.sync()
+            self._ready.set()
+
+            if self.target_xid is not None:
+                last = [width, height, x, y]
+
+                def follow() -> bool:
+                    if self._stop:
+                        return False
+                    rect = x11.geometry(self.target_xid)
+                    if rect is None:
+                        return False
+                    if list(rect) != last:
+                        last[:] = list(rect)
+                        window.resize(rect[0], rect[1])
+                        window.move(rect[2], rect[3])
+                    return True
+
+                GLib.timeout_add(150, follow)
+            Gtk.main()
+        except Exception as exc:                       # noqa: BLE001
+            self.error = exc
+            self._ready.set()
+        finally:
+            if x11 is not None:
+                x11.close()
 
 
 def parse_params(body: bytes) -> dict:
@@ -138,7 +386,10 @@ class WfdSink:
                  sink: str = "auto", video_format: str = "", audio_codecs: str = "",
                  transport: str = "udp", connect_timeout: float = 0.0,
                  handshake_timeout: float = 3.0, idr_interval: float = 0.0,
-                 audio: str = "auto", log=print) -> None:
+                 audio: str = "auto", embed_app: bool = False,
+                 window_xid: int | None = None, embed_title: str = EMBED_TITLE,
+                 geometry: tuple[int, int, int, int] | None = None,
+                 log=print) -> None:
         self.host = host
         self.port = int(port)
         self.video_port = int(video_port) or free_udp_port()
@@ -150,7 +401,14 @@ class WfdSink:
         self.handshake_timeout = float(handshake_timeout)
         self.idr_interval = float(idr_interval)
         self.audio = audio
+        self.embed_app = embed_app
+        self.window_xid = window_xid
+        self.embed_title = embed_title or EMBED_TITLE
+        self.geometry = geometry
         self.log = log
+        self._embed: EmbedWindow | None = None
+        self._embed_xid: int | None = None
+        self._embed_done = False
 
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
@@ -369,6 +627,8 @@ class WfdSink:
 
     async def handshake(self) -> dict:
         self.reader, self.writer = await self._connect()
+        # Conteneur prêt avant le PLAY : le flux démarre sans latence côté sink.
+        self._prepare_embed()
         self._source_options = asyncio.Event()
         self._source_asked = asyncio.Event()
         self._source_params_ready = asyncio.Event()
@@ -460,6 +720,65 @@ class WfdSink:
                 return
 
     # --- média --------------------------------------------------------------
+    def _prepare_embed(self) -> None:
+        if self._embed_done:
+            return
+        self._embed_done = True
+        if not Gst.is_initialized():
+            Gst.init(None)
+        if not (self.embed_app or self.window_xid is not None
+                or self.geometry is not None):
+            return
+        chain = gst_pipeline.sink_chain(self.sink)
+        if chain[-1][0] != "glimagesink":
+            self.log(f"[wfd] embed ignoré : rendu {chain[-1][0]} (pas de VideoOverlay GL)")
+            return
+        if GstVideo is None:
+            self.warnings.append("embed: GstVideo indisponible")
+            self.log("[wfd] embed ignoré : GstVideo indisponible")
+            return
+        target = self.window_xid
+        if target is None and self.embed_app:
+            target = find_window_by_title(self.embed_title)
+            if target is None:
+                self.log(f"[wfd] fenêtre app « {self.embed_title} » introuvable")
+        if target is None and self.geometry is None:
+            self.log("[wfd] repli fenêtre autonome (glimagesink)")
+            return
+        embed = EmbedWindow(target_xid=target, geometry=self.geometry, log=self.log)
+        xid = embed.start()
+        if xid is None:
+            self.warnings.append(f"embed: {embed.error!r}")
+            self.log(f"[wfd] conteneur X11 indisponible ({embed.error}) : "
+                     "repli fenêtre autonome")
+            return
+        self._embed = embed
+        self._embed_xid = xid
+        self.log(f"[wfd] miroir embarqué : conteneur 0x{xid:x}"
+                 + (f" calé sur fenêtre 0x{target:x}" if target else
+                    f" géométrie {self.geometry}"))
+
+    def _attach_embed(self, sink) -> None:
+        if self._embed_xid is None or sink is None or GstVideo is None:
+            return
+        try:
+            GstVideo.VideoOverlay.set_window_handle(sink, self._embed_xid)
+            GstVideo.VideoOverlay.handle_events(sink, True)
+        except Exception as exc:                       # noqa: BLE001
+            self.warnings.append(f"embed sink: {exc!r}")
+            self.log(f"[wfd] attache VideoOverlay échouée : {exc!r}")
+            return
+        self.log(f"[wfd] sink vidéo attaché au conteneur 0x{self._embed_xid:x}")
+
+    def _close_embed(self) -> None:
+        if self._embed is not None:
+            try:
+                self._embed.close()
+            except Exception:                          # noqa: BLE001
+                pass
+        self._embed = None
+        self._embed_xid = None
+
     def _attach_demux_pad(self, demux, pad: Gst.Pad) -> None:
         if pad.get_direction() != Gst.PadDirection.SRC:
             return
@@ -476,6 +795,7 @@ class WfdSink:
             return
         try:
             branch = gst_pipeline.build_elementary_branch(codec, self.sink)
+            self._attach_embed(branch.sink)
             self._pipeline.add(branch.element)
             branch.element.sync_state_with_parent()
             result = pad.link(branch.element.get_static_pad("sink"))
@@ -548,6 +868,7 @@ class WfdSink:
     def _start_media(self) -> None:
         if not Gst.is_initialized():
             Gst.init(None)
+        self._prepare_embed()
         caps = ("application/x-rtp,media=(string)video,"
                 "clock-rate=(int)90000,encoding-name=(string)MP2T")
         if self.transport_mode == "tcp":
@@ -586,6 +907,7 @@ class WfdSink:
                 pass
             self._pipeline = None
             self._bus = None
+        self._close_embed()
 
     def _drain_bus(self) -> None:
         if self._bus is None:
@@ -656,6 +978,8 @@ async def _amain(args) -> int:
                    audio_codecs=args.audio_codecs, transport=args.transport,
                    connect_timeout=args.connect_timeout,
                    idr_interval=args.request_idr, audio=args.audio,
+                   embed_app=args.embed_app, window_xid=args.window_xid,
+                   embed_title=args.embed_title, geometry=args.geometry,
                    log=lambda line: print(line, flush=True))
     try:
         stats = await sink.run(until_frames=args.until_frames,
@@ -696,10 +1020,37 @@ def main() -> int:
                         help="piste AAC (auto=pulsesink/pipewiresink/autoaudiosink, "
                              "fake=fakesink, none=ignorée ; défaut: WFD_SINK_AUDIO=0 "
                              "-> none, sinon auto)")
+    parser.add_argument("--embed-app", action="store_true",
+                        help="affiche le miroir dans une fenêtre conteneur X11 sans "
+                             "décoration calée sur la fenêtre de l'app (repli fenêtre "
+                             "autonome si absente ; env WFD_SINK_EMBED=1)")
+    parser.add_argument("--embed-title", default=None,
+                        help="titre exact de la fenêtre app à suivre (défaut: "
+                             f"WFD_SINK_EMBED_TITLE ou {EMBED_TITLE!r})")
+    parser.add_argument("--window-xid", default=None,
+                        help="XID X11 (hex|dec) de la fenêtre à suivre "
+                             "(défaut: WFD_SINK_WINDOW_XID)")
+    parser.add_argument("--geometry", default=None, metavar="WxH+X+Y",
+                        help="géométrie fixe du conteneur "
+                             "(défaut: WFD_SINK_GEOMETRY)")
     args = parser.parse_args()
     if args.audio is None:
         args.audio = ("none" if os.environ.get("WFD_SINK_AUDIO", "1").strip() == "0"
                       else "auto")
+    env = os.environ
+    if not args.embed_app:
+        args.embed_app = env.get("WFD_SINK_EMBED", "0").strip().lower() not in (
+            "", "0", "false", "no", "off")
+    args.embed_title = (args.embed_title
+                        or env.get("WFD_SINK_EMBED_TITLE", "").strip()
+                        or EMBED_TITLE)
+    xid_raw = args.window_xid or env.get("WFD_SINK_WINDOW_XID", "").strip() or None
+    geometry_raw = args.geometry or env.get("WFD_SINK_GEOMETRY", "").strip() or None
+    try:
+        args.window_xid = parse_xid(xid_raw)
+        args.geometry = parse_geometry(geometry_raw)
+    except ValueError as exc:
+        parser.error(str(exc))
     return asyncio.run(_amain(args))
 
 

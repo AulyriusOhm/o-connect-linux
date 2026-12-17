@@ -677,6 +677,9 @@ async def check_synergy_wss(tmpdir: str) -> None:
           and argv[argv.index("--connect-timeout") + 1] == "60",
           "wfd_sink_argv : start_mirror lance le sink WFD vers le tél (défauts)",
           str(argv))
+    check("--embed-app" in argv and "--embed-title" not in argv,
+          "wfd_sink_argv : miroir embarqué par défaut (--embed-app, titre par défaut "
+          "côté sink)", str(argv))
     argv = wfd.wfd_sink_argv({"WFD_SINK_HOST": "10.0.0.5", "WFD_SINK_PORT": "7240",
                               "WFD_SINK_RENDER": "gl", "WFD_SINK_TRANSPORT": "udp",
                               "WFD_SINK_CONNECT_TIMEOUT": "5",
@@ -691,6 +694,21 @@ async def check_synergy_wss(tmpdir: str) -> None:
           and wfd.wfd_sink_argv({"WFD_SINK_ENABLE": "0",
                                  "DSP_ANNOUNCE_TARGETS": "192.168.42.10"}) is None,
           "wfd_sink_argv : rien si pas d'hôte ou WFD_SINK_ENABLE=0")
+    argv = wfd.wfd_sink_argv({"DSP_ANNOUNCE_TARGETS": "192.168.42.10",
+                              "WFD_SINK_EMBED": "0"})
+    check(argv is not None and "--embed-app" not in argv
+          and "--window-xid" not in argv and "--geometry" not in argv,
+          "wfd_sink_argv : WFD_SINK_EMBED=0 -> fenêtre autonome", str(argv))
+    argv = wfd.wfd_sink_argv({"DSP_ANNOUNCE_TARGETS": "192.168.42.10",
+                              "WFD_SINK_EMBED_TITLE": "O+ Connect (dev)",
+                              "WFD_SINK_WINDOW_XID": "0x2a00003",
+                              "WFD_SINK_GEOMETRY": "800x600+10+20"})
+    check(argv is not None
+          and argv[argv.index("--embed-title") + 1] == "O+ Connect (dev)"
+          and argv[argv.index("--window-xid") + 1] == "0x2a00003"
+          and argv[argv.index("--geometry") + 1] == "800x600+10+20",
+          "wfd_sink_argv : WFD_SINK_EMBED_TITLE / WINDOW_XID / GEOMETRY propagés",
+          str(argv))
 
 
 async def run() -> int:

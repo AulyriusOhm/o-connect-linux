@@ -79,6 +79,7 @@ class Branch:
     element: Gst.Element
     decoder: Gst.Element | None
     codec: str
+    sink: Gst.Element | None = None
 
 
 def has_element(name: str) -> bool:
@@ -152,10 +153,13 @@ def build_video_branch(codec: str, sink: str = "auto") -> Branch:
     decoder.set_name("dec")
     elements.append(decoder)
     elements.extend(_element(factory, props) for factory, props in _sink_elements(sink))
+    sink_element = elements[-1]
+    sink_element.set_name("videosink")
     log.info(
         "branche vidéo %s: %s", codec, " ! ".join(element.get_name() for element in elements)
     )
-    return Branch(element=_pack(f"video-{codec.lower()}", elements), decoder=decoder, codec=codec)
+    return Branch(element=_pack(f"video-{codec.lower()}", elements), decoder=decoder,
+                  codec=codec, sink=sink_element)
 
 
 def build_audio_branch(sink: str = "auto") -> Branch:
@@ -191,14 +195,17 @@ def build_elementary_branch(codec: str, sink: str = "auto") -> Branch:
     decoder.set_name("dec")
     elements.append(decoder)
     elements.extend(_element(factory, props) for factory, props in _sink_elements(sink))
+    sink_element = elements[-1]
+    sink_element.set_name("videosink")
     # Branche ajoutée dynamiquement (pad-added) dans un pipeline déjà PLAYING :
     # un sink async=true attendrait un preroll que le flux de muxage bloque.
-    if elements[-1].find_property("async") is not None:
-        elements[-1].set_property("async", False)
+    if sink_element.find_property("async") is not None:
+        sink_element.set_property("async", False)
     log.info(
         "branche élémentaire %s: %s", codec, " ! ".join(e.get_name() for e in elements)
     )
-    return Branch(element=_pack(f"es-{codec.lower()}", elements), decoder=decoder, codec=codec)
+    return Branch(element=_pack(f"es-{codec.lower()}", elements), decoder=decoder,
+                  codec=codec, sink=sink_element)
 
 
 def attach(pipeline: Gst.Pipeline, pad: Gst.Pad, branch: Branch) -> None:

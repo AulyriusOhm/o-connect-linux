@@ -17,6 +17,8 @@
 #   OC_LAN_DURATION=0               durée totale en secondes (0 = jusqu'à SIGINT/--stop)
 #   HARNESS_EXIT_MS=180000          durée d'un run Electron (la boucle de relance reprend après)
 #   OC_LAN_LOOP=1                   relance l'UI officielle quand elle sort (1) ; sinon un seul run
+#   WFD_SINK_EMBED=1                miroir 14.x dans un conteneur X11 calé sur l'app (0=fenêtre autonome)
+#   WFD_SINK_EMBED_TITLE='O+ Connect' titre exact de la fenêtre app suivie
 #
 # Ordre de démarrage (imposé) :
 #   1. cast-service : publie l'identité ODMF /tmp/oplus-cast-identity.json (lue par le moteur
@@ -69,6 +71,9 @@ export CAST_SIGNALING_PORT="${CAST_SIGNALING_PORT:-7236}"
 export DISPLAY="${DISPLAY:-:0}"
 # GStreamer GL : fenêtre X11 réelle pour glimagesink (sinon backend Wayland/EGL invisible pour xwininfo)
 export GST_GL_WINDOW="${GST_GL_WINDOW:-x11}"
+# Miroir 14.x embarqué dans un conteneur X11 sans décoration calé sur l'app « O+ Connect »
+export WFD_SINK_EMBED="${WFD_SINK_EMBED:-1}"
+export WFD_SINK_EMBED_TITLE="${WFD_SINK_EMBED_TITLE:-O+ Connect}"
 
 mkdir -p "$LOG_DIR"
 ELECTRON="$ROOT/node_modules/.bin/electron"
