@@ -257,8 +257,8 @@ if [ "$MODE" = daemon ]; then
 fi
 
 # ---------------------------------------------------------------- démarrage
-echo $$ > "$LOG_DIR/run-lan.pid"
 stop_all
+echo $$ > "$LOG_DIR/run-lan.pid"
 trap 'say "signal reçu, arrêt groupé"; stop_all; exit 0' INT TERM
 trap 'stop_all' EXIT
 
