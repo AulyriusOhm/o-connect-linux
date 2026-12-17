@@ -202,6 +202,7 @@ status() {
   for pid in $(pgrep -f "python3 -m main" 2>/dev/null); do
     say "  python3 -m main : pid $pid cwd=$(readlink /proc/$pid/cwd 2>/dev/null)"
   done
+  say "  udp 10150 : $(ss -uln 2>/dev/null | grep -E '[:.]10150[[:space:]]' | awk '{print $4}' | paste -sd, - || true)$([ -n "$(ss -uln 2>/dev/null | grep -E '[:.]10150[[:space:]]')" ] || echo FERMÉ)"
   local p
   for p in 10150 10152 46888 47888 48888 7236; do
     if ss -tln 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; then
