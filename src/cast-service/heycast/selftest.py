@@ -51,12 +51,20 @@ def report() -> int:
 
 
 async def run(args) -> int:
+    for transport in args.transports:
+        await run_one(args, transport)
+    return report()
+
+
+async def run_one(args, transport: str) -> None:
+    print(f"\n=== transport {transport} ===", flush=True)
     source = WfdSource(args.source, codec="h265", log=lambda line: print(line, flush=True))
     port = await source.start()
     print(f"faux source WFD : 127.0.0.1:{port}, capture {args.source}")
-    sink = WfdSink("127.0.0.1", port, sink=args.sink,
+    sink = WfdSink("127.0.0.1", port, sink=args.sink, transport=transport,
                    log=lambda line: print(line, flush=True))
     stats = {"frames": 0, "width": 0, "height": 0, "codec": "", "exchanges": [],
+             "transport": "", "transport_mode": "", "source_params": {},
              "errors": ["exception"]}
     try:
         stats = await sink.run(until_frames=args.frames, timeout=args.timeout)
@@ -70,8 +78,8 @@ async def run(args) -> int:
           [("OPTIONS", "*"), ("GET_PARAMETER", "wfd1.0"),
            ("SET_PARAMETER", "wfd1.0"), ("SET_PARAMETER", "wfd1.0")]
           and all(code == 200 for code in source.request_statuses),
-          "le source pilote : OPTIONS + GET_PARAMETER(noms) + SET_PARAMETER négocié + "
-          "trigger SETUP, tous acquittés 200 par le sink",
+          f"[{transport}] le source pilote : OPTIONS + GET_PARAMETER(noms) + "
+          "SET_PARAMETER négocié + trigger SETUP, tous acquittés 200 par le sink",
           f"{source.requests} {source.request_statuses}")
     check(all(k in source.sink_caps and source.sink_caps[k]
               for k in ("wfd_video_formats", "wfd_audio_codecs",
@@ -79,50 +87,64 @@ async def run(args) -> int:
                         "wfd_content_protection", "osc_rotates_with_content",
                         "osc_display_mode", "wfd_videosize_capability",
                         "wfd_standby_resume_capability")),
-          "réponse M2 du sink = toutes les capacités (dont content_protection: none, "
-          "osc_rotates_with_content: true)",
+          f"[{transport}] réponse M2 du sink = toutes les capacités (dont "
+          "content_protection: none, osc_rotates_with_content: true)",
           str(list(source.sink_caps)))
     check("session" not in source.m1_headers
           and "session" not in source.sink_caps_headers,
-          "pas de Session dans les réponses M1/M2 (session pas encore créée)",
+          f"[{transport}] pas de Session dans les réponses M1/M2 (session pas "
+          "encore créée)",
           f"{source.m1_headers} / {source.sink_caps_headers}")
     check(source.sink_caps_headers.get("content-type") == "text/parameters",
-          "M2 porte Content-Type: text/parameters",
+          f"[{transport}] M2 porte Content-Type: text/parameters",
           source.sink_caps_headers.get("content-type", ""))
     check(source.sink_cseqs and min(source.sink_cseqs) >= 1000,
-          "CSeq du sink >= 1000 (pas de collision avec les CSeq 1/2/3 du téléphone)",
+          f"[{transport}] CSeq du sink >= 1000 (pas de collision avec les CSeq "
+          "1/2/3/4 du téléphone)",
           str(source.sink_cseqs))
     check(source.sink_methods[:3] == ["OPTIONS", "SETUP", "PLAY"]
           and "GET_PARAMETER" not in source.sink_methods
           and "SET_PARAMETER" not in source.sink_methods
           and "TEARDOWN" not in source.sink_methods,
-          "le sink envoie uniquement OPTIONS * puis SETUP et PLAY (jamais "
-          "GET_PARAMETER/SET_PARAMETER/TEARDOWN)",
+          f"[{transport}] le sink envoie uniquement OPTIONS * puis SETUP et PLAY "
+          "(jamais GET_PARAMETER/SET_PARAMETER/TEARDOWN)",
           str(source.sink_methods))
     check(methods[:3] == ["OPTIONS", "SETUP", "PLAY"],
-          "handshake sink : OPTIONS * -> SETUP -> PLAY sur la wfd_presentation_URL",
-          str(methods))
+          f"[{transport}] handshake sink : OPTIONS * -> SETUP -> PLAY sur la "
+          "wfd_presentation_URL", str(methods))
     check(all(code == 200 for _, _, code in stats["exchanges"]),
-          "toutes les requêtes RTSP du sink -> 200", str(stats["exchanges"]))
+          f"[{transport}] toutes les requêtes RTSP du sink -> 200",
+          str(stats["exchanges"]))
     check(stats["source_params"].get("wfd_presentation_url", "").startswith(
               "rtsp://") and "wfd_video_formats" in stats["source_params"]
           and "wfd_client_rtp_ports" in stats["source_params"],
-          "le sink exploite le SET_PARAMETER du source (URL + formats + ports)",
+          f"[{transport}] le sink exploite le SET_PARAMETER du source "
+          "(URL + formats + ports)",
           str(list(stats["source_params"])))
-    check(source.client_port == sink.video_port,
-          "SETUP client_port = port UDP du sink",
-          f"{source.client_port} / {sink.video_port}")
-    check("client_port" in stats["transport"], "réponse SETUP avec Transport",
-          stats["transport"])
-    check(not source.errors, "aucune erreur côté source", str(source.errors))
-    check(not stats["errors"], "aucune erreur côté sink", str(stats["errors"]))
+    check(stats["transport_mode"] == transport,
+          f"[{transport}] mode de transport négocié = {transport}",
+          f"{stats['transport_mode']} / {stats['transport']}")
+    check(not source.errors,
+          f"[{transport}] aucune erreur côté source", str(source.errors))
+    check(not stats["errors"],
+          f"[{transport}] aucune erreur côté sink", str(stats["errors"]))
+    if transport == "udp":
+        check(source.client_port == sink.video_port,
+              "[udp] SETUP client_port = port UDP du sink",
+              f"{source.client_port} / {sink.video_port}")
+        check("client_port" in stats["transport"],
+              "[udp] réponse SETUP avec Transport", stats["transport"])
+    else:
+        check("interleaved" in stats["transport"],
+              "[tcp] réponse SETUP avec Transport interleaved",
+              stats["transport"])
     check(stats["frames"] >= args.frames,
-          f"trames décodées >= {args.frames}", str(stats["frames"]))
+          f"[{transport}] trames décodées >= {args.frames}",
+          str(stats["frames"]))
     check(stats["codec"] == "H265" and stats["width"] == 1272
           and stats["height"] == 2772,
-          "codec H265 1272x2772 décodé",
+          f"[{transport}] codec H265 1272x2772 décodé",
           f"{stats['codec']} {stats['width']}x{stats['height']}")
-    return report()
 
 
 def main() -> int:
@@ -131,7 +153,10 @@ def main() -> int:
     parser.add_argument("--sink", default="fake", choices=("auto", "gl", "wayland", "fake"))
     parser.add_argument("--frames", type=int, default=15)
     parser.add_argument("--timeout", type=float, default=25.0)
+    parser.add_argument("--transports", default="udp,tcp",
+                        help="modes à tester (udp,tcp)")
     args = parser.parse_args()
+    args.transports = [m.strip() for m in args.transports.split(",") if m.strip()]
     if args.source is None:
         args.source = default_source("h265")
     Gst.init(None)

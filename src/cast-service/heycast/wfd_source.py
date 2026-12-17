@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -64,9 +65,11 @@ class WfdSource:
         self.sink_methods: list[str] = []
         self.sink_rejected: list[str] = []
         self.client_port = 0
+        self.transport_mode = "udp"
         self.played = False
         self._server: asyncio.AbstractServer | None = None
         self._sender: subprocess.Popen | None = None
+        self._relay = None
         self._writer: asyncio.StreamWriter | None = None
         self._buf = b""
         self._cseq = 0
@@ -104,6 +107,12 @@ class WfdSource:
             except subprocess.TimeoutExpired:
                 self._sender.kill()
         self._sender = None
+        if self._relay is not None:
+            try:
+                self._relay.close()
+            except Exception:                              # noqa: BLE001
+                pass
+            self._relay = None
 
     # --- RTSP ---------------------------------------------------------------
     async def _on_client(self, reader: asyncio.StreamReader,
@@ -283,13 +292,26 @@ class WfdSource:
             self.sink_rejected.append(method)
             await self._reply(cseq, 454, session)
         elif method == "SETUP":
-            match = re.search(r"client_port=(\d+)-(\d+)",
-                              headers.get("transport", ""))
+            transport = headers.get("transport", "")
+            interleaved = re.search(r"interleaved=(\d+)-(\d+)", transport)
+            if interleaved and transport.upper().startswith("RTP/AVP/TCP"):
+                if not url.endswith("streamid=0"):
+                    self.errors.append(f"SETUP invalide : {url} {transport}")
+                    await self._reply(cseq, 461)
+                    return
+                self.transport_mode = "tcp"
+                self.client_port = 0
+                await self._reply(cseq, 200, {
+                    "Transport": f"RTP/AVP/TCP;interleaved="
+                                 f"{interleaved.group(1)}-{interleaved.group(2)};",
+                    **session})
+                return
+            match = re.search(r"client_port=(\d+)-(\d+)", transport)
             if not match or not url.endswith("streamid=0"):
-                self.errors.append(f"SETUP invalide : {url} "
-                                   f"{headers.get('transport')}")
+                self.errors.append(f"SETUP invalide : {url} {transport}")
                 await self._reply(cseq, 461)
                 return
+            self.transport_mode = "udp"
             self.client_port = int(match.group(1))
             await self._reply(cseq, 200, {
                 "Transport": f"RTP/AVP/UDP;unicast;client_port={match.group(1)}-"
@@ -306,13 +328,48 @@ class WfdSource:
             await self._reply(cseq, 200, session)
 
     # --- flux RTP/MPEG-TS ---------------------------------------------------
-    def _start_stream(self) -> None:
-        if self.client_port <= 0 or self._sender is not None:
+    async def _relay_interleaved(self, data: bytes) -> None:
+        if self._writer is None or self._writer.is_closing():
             return
+        self._writer.write(b"$" + bytes([0]) + len(data).to_bytes(2, "big") + data)
+
+    async def _start_interleaved_relay(self) -> int:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+
+        class Relay(asyncio.DatagramProtocol):
+            def __init__(self, sink):
+                self.sink = sink
+
+            def datagram_received(self, data, addr):
+                asyncio.ensure_future(self.sink._relay_interleaved(data))
+
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: Relay(self), sock=sock)
+        self._relay = transport
+        return sock.getsockname()[1]
+
+    def _start_stream(self) -> None:
+        if self._sender is not None:
+            return
+        if self.transport_mode == "tcp":
+            asyncio.ensure_future(self._stream_tcp())
+            return
+        if self.client_port <= 0:
+            return
+        self._spawn(self.client_port)
+
+    async def _stream_tcp(self) -> None:
+        relay_port = await self._start_interleaved_relay()
+        self._spawn(relay_port)
+
+    def _spawn(self, dest_port: int) -> None:
         parser = PAYLOADER.get(self.codec, "h265parse")
         desc = (f"filesrc location={self.source_file} ! qtdemux ! {parser} "
-                f"! mpegtsmux ! rtpmp2tpay ! udpsink host={self.host} "
-                f"port={self.client_port}")
+                f"! mpegtsmux ! rtpmp2tpay ! udpsink host=127.0.0.1 "
+                f"port={dest_port}")
         self.log(f"[fake-wfd] PLAY -> gst-launch {desc}")
         self._sender = subprocess.Popen(
             ["gst-launch-1.0", "-q"] + desc.split(),

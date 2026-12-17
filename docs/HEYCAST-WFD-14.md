@@ -92,6 +92,19 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
   `SET_PARAMETER` négocié du source (`wfd_presentation_URL`), attend le trigger
   `SET_PARAMETER wfd_trigger_method: SETUP`, puis `SETUP → PLAY` sur la même
   connexion (jamais de `TEARDOWN`/fermeture sur erreur), puis
+  `--transport udp|tcp|auto` : UDP (`RTP/AVP/UDP;unicast;client_port=P-P+1`) ou
+  **TCP interleaved** (`RTP/AVP/TCP;interleaved=0-1`, trames `$ <ch> <len16> <RTP>`
+  poussées dans `appsrc ! rtpmp2tdepay` ; le mode TCP évite `createUDPSession` de
+  `RTPSender`), `auto` = UDP puis interleaved si SETUP non 200 ; `--request-idr SEC`
+  envoie `SET_PARAMETER wfd_idr_request: 1` après PLAY (source :
+  `onSetParameterRequest` → `PlaybackSession::requestIDRFrame`).
+* **Flux réel capturé** (16:27, `SETUP` UDP 200 : `session=1804289383;timeout=30`,
+  `server_port=26466-26467`, `rotation=0` ; `PLAY` 200) : RTP/MPEG-TS pt=33,
+  **H.264 (+ AAC ADTS)**, PAT/PMT PID 0x1000, vidéo 0x1011, audio 0x1100.
+  Le segment de 2,5 s capturé ne porte **ni SPS ni PPS** (IDR `65` sans config) :
+  l'encodeur logiciel de l'émulateur n'applique pas `prepend-sps-pps-to-idr-frames`
+  → demander un IDR (`wfd_idr_request`) ou attendre l'IDR suivant avant de décoder.
+  GStreamer :
   `udpsrc caps=application/x-rtp,media=video,clock-rate=90000,encoding-name=MP2T`
   `! rtpmp2tdepay ! tsdemux` → branche élémentaire (`h265parse`/`h264parse` →
   `libde265dec`/`openh264dec` → `glupload ! glcolorconvert ! glimagesink`, ou

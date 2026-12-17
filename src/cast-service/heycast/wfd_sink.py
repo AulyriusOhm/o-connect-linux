@@ -106,7 +106,8 @@ class WfdSink:
 
     def __init__(self, host: str, port: int = 7236, *, video_port: int = 0,
                  sink: str = "auto", video_format: str = "", audio_codecs: str = "",
-                 connect_timeout: float = 0.0, handshake_timeout: float = 3.0,
+                 transport: str = "udp", connect_timeout: float = 0.0,
+                 handshake_timeout: float = 3.0, idr_interval: float = 0.0,
                  log=print) -> None:
         self.host = host
         self.port = int(port)
@@ -114,8 +115,10 @@ class WfdSink:
         self.sink = sink
         self.video_format = video_format
         self.audio_codecs = audio_codecs
+        self.transport_mode = transport
         self.connect_timeout = float(connect_timeout)
         self.handshake_timeout = float(handshake_timeout)
+        self.idr_interval = float(idr_interval)
         self.log = log
 
         self.reader: asyncio.StreamReader | None = None
@@ -129,6 +132,7 @@ class WfdSink:
         self._source_asked: asyncio.Event | None = None
         self._source_params_ready: asyncio.Event | None = None
         self._trigger_setup: asyncio.Event | None = None
+        self._idr_task: asyncio.Task | None = None
 
         self.source_params: dict = {}
         self.transport = ""
@@ -136,6 +140,8 @@ class WfdSink:
 
         self._pipeline = None
         self._bus = None
+        self._appsrc = None
+        self._pending_rtp: list[bytes] = []
         self._branch = None
         self._codec = ""
         self._width = 0
@@ -173,6 +179,18 @@ class WfdSink:
                 break
             self._buf += chunk
             while True:
+                if self._buf[:1] == b"$":
+                    if len(self._buf) < 4:
+                        break
+                    length = int.from_bytes(self._buf[2:4], "big")
+                    if len(self._buf) < 4 + length:
+                        break
+                    channel = self._buf[1]
+                    payload = self._buf[4:4 + length]
+                    self._buf = self._buf[4 + length:]
+                    if channel == 0:
+                        self._on_interleaved_rtp(payload)
+                    continue
                 message = self._pop_message()
                 if message is None:
                     break
@@ -362,19 +380,49 @@ class WfdSink:
         except asyncio.TimeoutError:
             self.log("[wfd] pas de trigger SETUP du source : SETUP direct")
 
-        transport_in = (f"RTP/AVP/UDP;unicast;client_port="
+        transport_in = ("RTP/AVP/TCP;interleaved=0-1"
+                        if self.transport_mode == "tcp" else
+                        f"RTP/AVP/UDP;unicast;client_port="
                         f"{self.video_port}-{self.video_port + 1}")
         status, headers, body = await self._request(
             "SETUP", url, {"Transport": transport_in})
+        if status != 200 and self.transport_mode == "auto" and not self._closed:
+            self.log(f"[wfd] SETUP {transport_in} -> {status} : essai TCP "
+                     f"interleaved")
+            self.transport_mode = "tcp"
+            status, headers, body = await self._request(
+                "SETUP", url, {"Transport": "RTP/AVP/TCP;interleaved=0-1"})
         if status != 200:
             raise RuntimeError(f"SETUP -> {status} {body[:120]!r}")
         self.transport = headers.get("transport", "")
-        self.log(f"[wfd] SETUP ok : {self.transport}")
+        if "TCP" in self.transport.upper():
+            self.transport_mode = "tcp"
+        elif self.transport or self.transport_mode != "auto":
+            self.transport_mode = "udp"
+        self.log(f"[wfd] SETUP ok ({self.transport_mode}) : {self.transport}")
         status, _h, body = await self._request("PLAY", url,
                                                {"Range": "npt=now-"})
         if status != 200:
             raise RuntimeError(f"PLAY -> {status} {body[:120]!r}")
+        if self.idr_interval > 0:
+            self._idr_task = asyncio.create_task(self._idr_loop(url))
         return self.source_params
+
+    async def _idr_loop(self, url: str) -> None:
+        """Demande un IDR (source : onSetParameterRequest -> requestIDRFrame)."""
+        while not self._closed:
+            await asyncio.sleep(self.idr_interval)
+            if self._closed:
+                return
+            try:
+                status, _h, _b = await self._request(
+                    "SET_PARAMETER", url,
+                    {"Content-Type": "text/parameters"},
+                    b"wfd_idr_request: 1\r\n", timeout=2.0)
+                self.log(f"[wfd] wfd_idr_request -> {status}")
+            except Exception as exc:                       # noqa: BLE001
+                self.log(f"[wfd] wfd_idr_request échoué : {exc!r}")
+                return
 
     # --- média --------------------------------------------------------------
     def _attach_demux_pad(self, demux, pad: Gst.Pad) -> None:
@@ -424,17 +472,35 @@ class WfdSink:
     def _start_media(self) -> None:
         if not Gst.is_initialized():
             Gst.init(None)
-        desc = (f"udpsrc name=src port={self.video_port} "
-                "caps=\"application/x-rtp,media=(string)video,"
-                "clock-rate=(int)90000,encoding-name=(string)MP2T\" "
-                "! rtpmp2tdepay name=depay ! tsdemux name=demux")
+        caps = ("application/x-rtp,media=(string)video,"
+                "clock-rate=(int)90000,encoding-name=(string)MP2T")
+        if self.transport_mode == "tcp":
+            desc = (f"appsrc name=src format=time do-timestamp=true "
+                    f"caps=\"{caps}\" ! rtpmp2tdepay name=depay "
+                    "! tsdemux name=demux")
+        else:
+            desc = (f"udpsrc name=src port={self.video_port} "
+                    f"caps=\"{caps}\" ! rtpmp2tdepay name=depay "
+                    "! tsdemux name=demux")
         self._pipeline = Gst.parse_launch(desc)
+        if self.transport_mode == "tcp":
+            self._appsrc = self._pipeline.get_by_name("src")
         demux = self._pipeline.get_by_name("demux")
         demux.connect("pad-added", self._attach_demux_pad)
         self._bus = self._pipeline.get_bus()
         self._pipeline.set_state(Gst.State.PLAYING)
-        self.log(f"[wfd] pipeline RTP/MP2T :{self.video_port} PLAYING "
-                 f"(sink={self.sink})")
+        origin = ("TCP interleaved" if self.transport_mode == "tcp"
+                  else f"RTP/MP2T :{self.video_port}")
+        self.log(f"[wfd] pipeline {origin} PLAYING (sink={self.sink})")
+
+    def _on_interleaved_rtp(self, payload: bytes) -> None:
+        if self._appsrc is None:
+            self._pending_rtp.append(payload)
+            return
+        for data in self._pending_rtp:
+            self._appsrc.emit("push-buffer", Gst.Buffer.new_wrapped(bytes(data)))
+        self._pending_rtp.clear()
+        self._appsrc.emit("push-buffer", Gst.Buffer.new_wrapped(bytes(payload)))
 
     def _stop_media(self) -> None:
         if self._pipeline is not None:
@@ -479,6 +545,7 @@ class WfdSink:
             "height": self._height,
             "codec": self._codec,
             "transport": self.transport,
+            "transport_mode": self.transport_mode,
             "exchanges": list(self.exchanges),
             "source_params": dict(self.source_params),
             "errors": list(self.errors),
@@ -488,6 +555,8 @@ class WfdSink:
         """Ferme sans TEARDOWN : un TEARDOWN/exception ferme le cast côté tél."""
         self._closed = True
         self._stop_media()
+        if self._idr_task is not None:
+            self._idr_task.cancel()
         if self._reader_task is not None:
             self._reader_task.cancel()
         if self.writer is not None:
@@ -500,8 +569,9 @@ class WfdSink:
 async def _amain(args) -> int:
     sink = WfdSink(args.host, args.port, video_port=args.video_port,
                    sink=args.sink, video_format=args.video_format,
-                   audio_codecs=args.audio_codecs,
+                   audio_codecs=args.audio_codecs, transport=args.transport,
                    connect_timeout=args.connect_timeout,
+                   idr_interval=args.request_idr,
                    log=lambda line: print(line, flush=True))
     try:
         stats = await sink.run(until_frames=args.until_frames,
@@ -524,12 +594,19 @@ def main() -> int:
                         help="port UDP local (0 = port libre)")
     parser.add_argument("--sink", default="auto",
                         choices=("auto", "gl", "wayland", "fake"))
+    parser.add_argument("--transport", default="udp",
+                        choices=("udp", "tcp", "auto"),
+                        help="udp=RTP/AVP/UDP (défaut), tcp=RTP/AVP/TCP;interleaved=0-1, "
+                             "auto=UDP puis interleaved si échec")
     parser.add_argument("--video-format", default="")
     parser.add_argument("--audio-codecs", default="")
     parser.add_argument("--until-frames", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=25.0)
     parser.add_argument("--connect-timeout", type=float, default=0.0,
                         help="réessaie la connexion TCP jusqu'à N s (pré-armé)")
+    parser.add_argument("--request-idr", type=float, default=0.0, metavar="SEC",
+                        help="envoie SET_PARAMETER wfd_idr_request toutes les N s "
+                             "(0 = jamais)")
     args = parser.parse_args()
     return asyncio.run(_amain(args))
 
