@@ -201,8 +201,9 @@ class SdpResponder:
 
     def _handle_datagram(self, data: bytes, addr) -> None:
         if data.startswith(b"QUERY"):
-            self._udp_reply(addr, self._header_port(data, "DSP"))
-            self.log(f"SDP QUERY UDP de {addr[0]} -> ANNOUNCE ({self.device_name})")
+            dsp_port = self._header_port(data, "DSP")
+            targets = self._udp_reply(addr, dsp_port) or []
+            self._log_query(addr, data, targets)
             self._notify_query(addr[0])
         elif data.startswith(b"ANNOUNCE"):
             # ANNOUNCE d'un autre appareil (ou écho du nôtre) : la découverte se fait
@@ -218,10 +219,35 @@ class SdpResponder:
             self.log(f"SDP méthode SDP UDP non traitée de {addr[0]} ({len(data)} o.) "
                      f"head={data[:48]!r} hex={data[:200].hex()}")
 
-    def _udp_reply(self, addr, dsp_port: Optional[int] = None) -> None:
+    @staticmethod
+    def _header_text(data: bytes, key: str) -> str:
+        marker = f"\r\n{key}:".encode()
+        pos = data.find(marker)
+        if pos < 0:
+            return ""
+        start = pos + len(marker)
+        end = data.find(b"\r\n", start)
+        return data[start:end if end >= 0 else len(data)].decode("utf-8", "replace").strip()
+
+    def _log_query(self, addr, data: bytes, targets) -> None:
+        summary = " ".join(
+            f"{key}={self._header_text(data, key)}"
+            for key in ("NS", "DSP", "CSP", "PDID", "AD", "DT", "DN", "VIRTUAL_IP")
+            if self._header_text(data, key))
+        cache = getattr(self, "_udp_seen", None)
+        if cache is None:
+            cache = self._udp_seen = {}
+        dest = ",".join(f"{host}:{port}" for host, port in targets) or "aucune"
+        self.log(f"SDP QUERY UDP de {addr[0]}:{addr[1]} ({summary or 'sans champs'}, "
+                 f"{len(data)} o.) -> ANNOUNCE vers {dest} ({self.device_name})")
+        if addr[0] not in cache:
+            cache[addr[0]] = True
+            self.log(f"SDP QUERY UDP {addr[0]} brut hex={data[:250].hex()}")
+
+    def _udp_reply(self, addr, dsp_port: Optional[int] = None) -> Optional[list]:
         sock = self._udp_sock
         if sock is None:
-            return
+            return None
         mode = os.environ.get("DSP_SDP_UDP_REPLY", "unicast").strip().lower()
         targets: list[tuple[str, int]] = []
         if mode in ("unicast", "both"):
@@ -240,6 +266,7 @@ class SdpResponder:
                     sock.sendto(payload, (host, port))
             except OSError as exc:
                 self.log(f"SDP ANNOUNCE UDP vers {host}:{port} échec : {exc!r}")
+        return targets
 
     def _select_multicast_iface(self, sock: socket.socket) -> None:
         """`IP_MULTICAST_IF` : route le multicast par l'IP LAN annoncée (VIRTUAL_IP)."""
