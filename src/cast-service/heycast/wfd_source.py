@@ -368,7 +368,10 @@ class WfdSource:
     def _spawn(self, dest_port: int) -> None:
         parser = PAYLOADER.get(self.codec, "h265parse")
         desc = (f"filesrc location={self.source_file} ! qtdemux ! {parser} "
-                f"! mpegtsmux ! rtpmp2tpay ! udpsink host=127.0.0.1 "
+                f"! mpegtsmux name=mux "
+                f"audiotestsrc num-buffers=150 wave=sine "
+                f"! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! mux. "
+                f"mux. ! rtpmp2tpay ! udpsink host=127.0.0.1 "
                 f"port={dest_port}")
         self.log(f"[fake-wfd] PLAY -> gst-launch {desc}")
         self._sender = subprocess.Popen(

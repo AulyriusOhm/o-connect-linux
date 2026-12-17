@@ -134,11 +134,13 @@ def decode(path: str, timeout: float = 10.0) -> dict:
     from gi.repository import Gst
 
     Gst.init(None)
+    from heycast.wfd_sink import build_audio_branch
     from media import pipeline as gst_pipeline
 
     pipeline = Gst.parse_launch(f"filesrc location={path} ! tsdemux name=demux")
     demux = pipeline.get_by_name("demux")
-    stats = {"frames": 0, "width": 0, "height": 0, "decoder": "", "errors": []}
+    stats = {"frames": 0, "width": 0, "height": 0, "decoder": "",
+             "audio_frames": 0, "audio_codec": "", "errors": []}
 
     def probe(pad, info, _data):
         stats["frames"] += 1
@@ -147,6 +149,10 @@ def decode(path: str, timeout: float = 10.0) -> dict:
             s = caps.get_structure(0)
             stats["width"] = s.get_int("width")[1] if s.has_field("width") else 0
             stats["height"] = s.get_int("height")[1] if s.has_field("height") else 0
+        return Gst.PadProbeReturn.OK
+
+    def audio_probe(pad, info, _data):
+        stats["audio_frames"] += 1
         return Gst.PadProbeReturn.OK
 
     def on_pad(_demux, pad):
@@ -159,6 +165,14 @@ def decode(path: str, timeout: float = 10.0) -> dict:
         name = structure.get_name()
         codec = {"video/x-h264": "H264", "video/x-h265": "H265"}.get(name)
         if codec is None:
+            if name in ("audio/mpeg", "audio/x-aac"):
+                bin_, decoder = build_audio_branch("fakesink sync=false")
+                pipeline.add(bin_)
+                bin_.sync_state_with_parent()
+                pad.link(bin_.get_static_pad("sink"))
+                decoder.get_static_pad("src").add_probe(
+                    Gst.PadProbeType.BUFFER, audio_probe, None)
+                stats["audio_codec"] = "AAC"
             return
         branch = gst_pipeline.build_elementary_branch(codec, "fake")
         pipeline.add(branch.element)

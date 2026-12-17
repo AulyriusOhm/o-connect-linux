@@ -191,6 +191,10 @@ def build_elementary_branch(codec: str, sink: str = "auto") -> Branch:
     decoder.set_name("dec")
     elements.append(decoder)
     elements.extend(_element(factory, props) for factory, props in _sink_elements(sink))
+    # Branche ajoutée dynamiquement (pad-added) dans un pipeline déjà PLAYING :
+    # un sink async=true attendrait un preroll que le flux de muxage bloque.
+    if elements[-1].find_property("async") is not None:
+        elements[-1].set_property("async", False)
     log.info(
         "branche élémentaire %s: %s", codec, " ! ".join(e.get_name() for e in elements)
     )

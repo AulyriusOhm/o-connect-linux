@@ -120,20 +120,29 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
   Côté tél `Converter::initEncoder` (0x94150–0x94194) : `AMediaCodec_configure` OK →
   `cbz w21, 0x941d4` saute le flag `[Converter+0x88]` « prepend SPS/PPS manuel » ;
   NOP sur ce `cbz` (APK castfix, offset 10727796) force le préfixe CSD aux IDR.
+* **Audio AAC** : le sink monte aussi la piste AAC-ADTS (PID 0x1100) :
+  `aacparse ! avdec_aac ! audioconvert ! audioresample ! <sink>` (`--audio auto|fake|none`,
+  gain par défaut `pulsesink`/`pipewiresink`/`autoaudiosink`, `fakesink` en `--sink fake`).
+  Sinks ajoutés dynamiquement (`pad-added`) sur pipeline déjà PLAYING : `async=false`
+  obligatoire (dans `media.pipeline.build_elementary_branch` et `build_audio_branch`),
+  sinon le préroll d'un second pad bloque le muxage (`tsdemux` stall).
 * `src/cast-service/heycast/ts_inspect.py` : inspecte une capture MPEG-TS
   (`python3 src/cast-service/heycast/ts_inspect.py /tmp/wfd_stream.ts --decode`) :
   PMT/flux (H264/H265/AAC), comptage NAL (IDR/slice/SPS/PPS), présence SPS/PPS,
-  décodage par la branche du sink (frames + résolution + décodeur).
+  décodage par les branches du sink (vidéo : frames + résolution + décodeur ;
+  audio : `audio_frames`, `audio_codec`). Sur la capture réelle 16:42 :
+  `decode: {frames: 14, 1080x2400, audio_frames: 56, audio_codec: AAC}`.
 * `src/cast-service/heycast/wfd_source.py` — faux source WFD local pour les tests
   (pilote tout : `OPTIONS`, `GET_PARAMETER` noms, `SET_PARAMETER` négocié + URL +
   `Rotation: 0`, trigger `wfd_trigger_method: SETUP`, répond `454` à tout
   `GET_PARAMETER`/`SET_PARAMETER` du sink, RTP/MP2T d'une capture H.265, modes UDP
   et TCP interleaved).
-* `src/cast-service/heycast/selftest.py` — **31/31** (transports UDP et TCP
-  interleaved) : ordre exact du source réel, capacités sink complètes en M2 (dont
+* `src/cast-service/heycast/selftest.py` — **33/33** (transports UDP et TCP
+  interleaved, vidéo H.265 + audio AAC) : ordre exact du source réel, capacités sink complètes en M2 (dont
   `wfd_content_protection: none`, `osc_rotates_with_content: true`), pas de Session
   en M1/M2, CSeq ≥ 1000, aucun GET_PARAMETER/SET_PARAMETER/TEARDOWN du sink,
-  `SETUP client_port` / `interleaved`, H.265 1272x2772 décodé.
+  `SETUP client_port` / `interleaved`, H.265 1272x2772 et AAC décodés ; faux source
+  H.265 + AAC (`audiotestsrc ! avenc_aac`).
 
 Usage contre le vrai téléphone (dès que 7236 écoute sur le tél) :
 
