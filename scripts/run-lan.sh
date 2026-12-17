@@ -306,15 +306,10 @@ if ev=$(cast_enable_replayed); then
 else
   say "AVERTISSEMENT cast-service : cast_service_enable non rejoué sur /tmp/oplus-cast-event"
 fi
-if [ "$MODE" = full ]; then
-  # l'UI officielle spawne elle-même phoneCast.exe (même identité pem/id) : on libère
-  # les sockets pour qu'il n'y ait pas deux cast-service.
-  stop_pidfile "$LOG_DIR/cast-service.pid"
-  rm -f /tmp/oplus-cast-ipc /tmp/oplus-cast-event
-  say "cast-service d'amorçage arrêté (l'UI officielle le relancera via phoneCast.exe)"
-else
-  say "cast-service laissé actif (mode stack seule)"
-fi
+# cast-service reste actif dans tous les modes : le téléphone 17.x se connecte
+# directement à 7236 après rsp_odmf_key (il n'envoie jamais phone_start_mirror,
+# contrairement à la génération 16.0.33 dont l'UI spawne phoneCast.exe).
+say "cast-service laissé actif : 7236 en écoute (signalisation ODMF)"
 
 # --- 4. dsp-service : SDP/SCP/EPI + ANNOUNCE vers le téléphone --------------
 printf '===== %s dsp-service (PC=%s téléphone=%s) =====\n' "$(date -Is)" "$HOST_IP" "$PHONE_IP" >> "$LOG_DIR/dsp-service.log"
