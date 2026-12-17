@@ -207,7 +207,7 @@ donne la cause exacte à l'instant du 403.
 ```console
 $ ./scripts/oc-emulator-up.sh              # répare l'émulateur si besoin, démarre la pile PC
                                            # si absente, trigger PTC + cast, attend la 1re trame
-$ ./scripts/oc-emulator-up.sh --check      # diagnostic seul (états AF / versions / patchs / helper)
+$ ./scripts/oc-emulator-up.sh --check      # diagnostic seul (AF patché-eth0/STOCK/ABSENT, versions, patchs, helper)
 $ ./scripts/oc-emulator-up.sh --restart-cast   # tue le récepteur WFD et refait une session
 $ ./scripts/run-lan.sh --stop              # arrêt de la pile PC
 ```
@@ -216,11 +216,14 @@ Idempotent : si un miroir est déjà actif (`wfd_sink` + fenêtre « OpenGL rend
 le script sort 0 sans rien toucher. La preuve attendue est `[wfd] PREMIÈRE TRAME DÉCODÉE
 1080x2400 (H264)` dans `/tmp/oc-lan/dsp-service.log` et la fenêtre 1920x1134.
 
-État 14.x que le script vérifie/restaure (validé 2026-12-17 20:07) :
+État 14.x que le script vérifie/restaure (validé 2026-12-17 20:07 ; **AF patché eth0 signé +
+retry PTC validés en réel à 23:57** : SCP → EPI AUTH_CONFIRM → CAPEX → TL →
+`SESSION-CONNECTEE` → `connect_callback onConnected` → l'UI O+ Connect affiche 一加 15T
+connecté) :
 
 | Élément | Valeur attendue | Panne / réparation |
 |---|---|---|
-| `com.heytap.accessory` | AF **stock GSI** 16.12.30 signé, md5 `5435393718850a7b982bb2fa4fa56dfc`, scanné par PMS | un bind d'AF patché (signature v2/v3 strippée, label `unlabeled`) sur `/my_stock/priv-app/AccessoryFramework/AccessoryFramework.apk` disparaît du scan au reboot de `system_server` (`System package com.heytap.accessory no longer exists`) → `umount -l`, AF stock, `kill -9 system_server`, attendre `pm path`. Une install en `/data/app` (signée debug) crashe `PantaConnectApplication` (`SecurityException` de permission système) : ne pas le faire. |
+| `com.heytap.accessory` | AF **patché eth0 signé v3** (AndroidMultiLanServer/LanDiscover sur eth0), md5 `99158fb877cbf9667879841f4cb78240`, 65 680 211 o, `tools/emulator/AccessoryFramework-eth0-signed.apk` monté en bind `/data/local/tmp/AF-eth0.apk` → `/my_stock/priv-app/AccessoryFramework/AccessoryFramework.apk` (`chmod 644`, `chcon u:object_r:system_file:s0`), scanné par PMS | le script compare le md5 du fichier **visible** à `99158fb8…` ; si absent/stock/corrompu : `umount -l`, push (si md5 tél ≠), `mount --bind`, `chmod 644`, `chcon u:object_r:system_file:s0`, `rm -f /data/system/package_cache/*/AccessoryFramework-*`, `kill -9 $(pidof system_server)`, attendre `pm path com.heytap.accessory` puis re-vérifier le md5. **Ne plus jamais restaurer l'AF stock GSI** (16.12.30, md5 `5435393718850a7b982bb2fa4fa56dfc`) : sans le patch eth0, `LanDiscover` émet le `QUERY` sur `wlan0` `10.99.0.2` et le PC ne reçoit rien (LAN PTC cassé). Le bind ne survit pas au reboot de l'émulateur → le script le repose. Une install en `/data/app` (signée debug) crashe `PantaConnectApplication` (`SecurityException`) : ne pas le faire. |
 | `com.oplus.linker` | 14.10.90 (OPSynergy) | un bind 17.x sur `/system/system_ext/priv-app/OPSynergy/OPSynergy.apk` → `--check` échoue avec le message explicite |
 | `com.oplus.cast` | 14.0.004 | idem |
 | `Screencast.apk` | patché SPS/PPS, md5 `31860f3c9e87dcbda9e2cde6af8d6e25`, monté en bind sur `/system/system_ext/priv-app/Screencast/Screencast.apk` | mount bind **perdu au reboot de l'émulateur** → le script le repose (`/data/local/tmp/castfix/Screencast_patched.apk`) |
@@ -231,11 +234,16 @@ le script sort 0 sans rien toucher. La preuve attendue est `[wfd] PREMIÈRE TRAM
 
 Trigger utilisé par le script (extras identiques à `tools/phone-trigger/run.sh`) : broadcast
 `dev.swarm.ptc.trig.TRIGGER` (`--ei duration 15000 --ei holdMs 3600000 --es connect global
---es connectType WLAN`), puis ~8 s après `am startservice -n
+--es connectType WLAN`), **relancé avec retry** tant qu'aucune ligne `SESSION-CONNECTEE` /
+`connect_callback onConnected` n'apparaît dans `/tmp/oc-lan/dsp-service.log` depuis le début
+du script (max `OC_PTC_TRIES=4` essais, `OC_PTC_WAIT=18` s d'attente chacun) — la 1re
+tentative échoue en auth EPI (`-2110` côté téléphone), la 2e réussit. Une fois PTC connecté,
+~8 s après (`OC_CAST_DELAY`) : `am startservice -n
 com.oplus.linker/.synergy.castengine.engine.pc.PcCastEngineService -a dev.trigger.near
 --es OAFBackGroundScanRemoteIP 192.168.42.1 --es OAFBackGroundScanRemoteMAC
 AABBCCDDEEFF --es OAFBackGroundScanDeviceID 9F0928687F48 --ei OAFBackGroundScanDeviceType 6
---es OAFBackGroundScanKSCDeviceName DeepPurple`.
+--es OAFBackGroundScanKSCDeviceName DeepPurple`, puis attente de la `PREMIÈRE TRAME
+DÉCODÉE` (60 s max, `OC_WAIT`).
 
 Note : la session miroir survit à la fin du hold du helper (la connexion RTSP est tenue par
 `com.oplus.cast`/`com.oplus.linker`) ; si un `start_mirror` arrive alors que le récepteur est
