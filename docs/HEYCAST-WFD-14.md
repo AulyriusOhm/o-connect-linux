@@ -26,15 +26,30 @@ téléphone ouvre son serveur RTSP après `start_mirror` (wss Synergy 8080).
 Méthodes annoncées (`Public`) : `org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE,
 GET_PARAMETER, SET_PARAMETER, RECONFIG, SET_INPUT_FPS` ; `Require: org.wfa.wfd1.0`.
 
-Séquence sink (PC) attendue par le source :
+Séquence observée en live (relevé @apk-reverse #120 : **le source parle en premier**,
+le sink doit répondre par des **valeurs**, pas par une liste de noms) :
 
-1. `OPTIONS * RTSP/1.0` (M1)
-2. `GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0` (M3) → paramètres du source
-3. `SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0` (M4, `Content-Type:
-   text/parameters`) → choix du sink
-4. `SETUP <wfd_presentation_URL>` avec `Transport: RTP/AVP/UDP;unicast;client_port=P-P+1`
-5. `PLAY <wfd_presentation_URL>` → RTP/MPEG-TS (`video/mp2ts`) vers `P`
-6. `GET_PARAMETER` périodiques (keepalive) ; `TEARDOWN` à la fin
+1. `source -> sink` `OPTIONS * RTSP/1.0` (`Require: org.wfa.wfd1.0`) — le sink répond
+   `200` avec `Public`
+2. `source -> sink` `GET_PARAMETER rtsp://localhost/wfd1.0` dont le corps liste les
+   **noms** `wfd_video_formats`, `wfd_audio_codecs`, `wfd_client_rtp_ports`,
+   `wfd_uibc_capability` — le sink répond `200 Content-Type: text/parameters` avec
+   ses **valeurs** (capacités). Toute fermeture/erreur ici = `onDisplayError 2` /
+   tear-down côté téléphone (`com.oplus.cast` meurt).
+3. `sink -> source` `GET_PARAMETER rtsp://localhost/wfd1.0` (mêmes noms) → 200
+   `wfd_video_formats`, `wfd_audio_codecs`, `wfd_presentation_URL`, modes fork…
+4. `sink -> source` `SET_PARAMETER rtsp://localhost/wfd1.0` (M4, `Content-Type:
+   text/parameters`) → choix du sink + `wfd_presentation_URL` +
+   `wfd_trigger_method: SETUP`
+5. `source -> sink` `SET_PARAMETER` `wfd_trigger_method: SETUP` (trigger, acquitté)
+6. `sink -> source` `SETUP <wfd_presentation_URL>` avec
+   `Transport: RTP/AVP/UDP;unicast;client_port=P-P+1`
+7. `sink -> source` `PLAY <wfd_presentation_URL>` → RTP/MPEG-TS (`video/mp2ts`)
+   vers `P`
+8. `GET_PARAMETER` périodiques (keepalive) ; `TEARDOWN` à la fin
+
+Le sink ne renvoie pas `OPTIONS` si le source a déjà parlé (fallback M1 sortant si le
+source reste silencieux > 1 s).
 
 Paramètres vus dans le binaire :
 
@@ -55,7 +70,8 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
 ## 3. Implémentation PC (sink)
 
 * `src/cast-service/heycast/wfd_sink.py` — client RTSP (asyncio) + décodage :
-  `OPTIONS → GET_PARAMETER(M3) → SET_PARAMETER(M4) → SETUP → PLAY`, puis
+  répond d'abord à `OPTIONS` + `GET_PARAMETER` du source (capacités en valeurs),
+  puis `GET_PARAMETER(M3) → SET_PARAMETER(M4) → SETUP → PLAY`, puis
   `udpsrc caps=application/x-rtp,media=video,clock-rate=90000,encoding-name=MP2T`
   `! rtpmp2tdepay ! tsdemux` → branche élémentaire (`h265parse`/`h264parse` →
   `libde265dec`/`openh264dec` → `glupload ! glcolorconvert ! glimagesink`, ou
@@ -63,19 +79,24 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
   échange RTSP et les paramètres M3 du source ; `--video-format`, `--audio-codecs`,
   `--extra CLE:VALEUR` permettent d'ajuster le M4 sans redéployer.
 * `src/cast-service/heycast/wfd_source.py` — faux source WFD local pour les tests
-  (M1/M3/M4/SETUP/PLAY, exigence des modes fork en M4, RTP/MP2T d'une capture H.265).
-* `src/cast-service/heycast/selftest.py` — **10/10** : handshake complet, M4 avec les
-  choix exigés, port UDP annoncé, `SETUP client_port`, H.265 1272x2772 décodé.
+  (parle en premier : `OPTIONS` + `GET_PARAMETER` noms, trigger SETUP, exigence des
+  modes fork en M4, RTP/MP2T d'une capture H.265).
+* `src/cast-service/heycast/selftest.py` — **14/14** : ordre exact du source réel,
+  capacités sink en valeurs, M4 avec les choix exigés, port UDP annoncé,
+  `SETUP client_port`, H.265 1272x2772 décodé.
 
 Usage contre le vrai téléphone (dès que 7236 écoute sur le tél) :
 
 ```console
 $ source scripts/oc_gst_env.sh
 $ python3 src/cast-service/heycast/wfd_sink.py --host 192.168.42.10 --port 7236
-[wfd] >> OPTIONS * -> 200
+[wfd] connecté 192.168.42.10:7236, port RTP local 44004
+[wfd] << OPTIONS cseq=1
+[wfd] << GET_PARAMETER cseq=2 noms=[…] -> capacités sink (4)
 [wfd] >> GET_PARAMETER rtsp://localhost/wfd1.0 -> 200
-[wfd] paramètres source : {...}
+[wfd] SET_PARAMETER (M4) : …
 [wfd] >> SET_PARAMETER rtsp://localhost/wfd1.0 -> 200
+[wfd] trigger SETUP reçu du source
 [wfd] >> SETUP rtsp://192.168.42.10:7236/wfd1.0/streamid=0 -> 200
 [wfd] >> PLAY … -> 200
 [wfd] branche H265 montée

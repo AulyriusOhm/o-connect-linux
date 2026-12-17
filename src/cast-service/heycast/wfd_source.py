@@ -1,10 +1,12 @@
 """Faux source WFD/HeyCast 14.x (pour selftest) : serveur RTSP + RTP/MPEG-TS.
 
 Imite le serveur RTSP du téléphone 14.x (`libheycastcore.so`, fork
-`WifiDisplaySource`) : M1 OPTIONS, M3 GET_PARAMETER (paramètres source), M4
-SET_PARAMETER (exige les choix du sink, y compris les modes fork
-`wfd_pc_display_mode`/`wfd_car_display_mode`/`osc_display_mode`), SETUP
-`streamid=0` en `RTP/AVP/UDP;unicast`, PLAY puis flux RTP/MPEG-TS d'une capture.
+`WifiDisplaySource`) tel qu'observé en live : à la connexion TCP le source parle en
+premier (`OPTIONS *` puis `GET_PARAMETER` demandant les capacités du sink, auxquelles
+le sink doit répondre par des **valeurs**) ; le sink enchaîne `GET_PARAMETER`
+(capacités du source), `SET_PARAMETER` (choix + `wfd_presentation_URL` +
+`wfd_trigger_method: SETUP`), puis le source envoie le trigger SETUP ; le sink fait
+`SETUP` (`RTP/AVP/UDP;unicast;client_port=P-P+1`) puis `PLAY` → RTP/MPEG-TS.
 """
 
 from __future__ import annotations
@@ -23,8 +25,11 @@ PUBLIC = ("org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, "
           "SET_PARAMETER, RECONFIG, SET_INPUT_FPS")
 VIDEO_CAPS = "00 00 01 01 00000040 00000000 00000000 00 0000 0000 00 none none"
 AUDIO_CAPS = "LPCM 00000002 00"
-REQUIRED_M4 = ("wfd_video_formats", "wfd_audio_codecs", "wfd_client_rtp_ports",
-               "wfd_uibc_capability", "wfd_pc_display_mode",
+SINK_REQUIRED = ("wfd_video_formats", "wfd_audio_codecs", "wfd_client_rtp_ports",
+                 "wfd_uibc_capability")
+M4_REQUIRED = ("wfd_video_formats", "wfd_audio_codecs", "wfd_client_rtp_ports",
+               "wfd_uibc_capability", "wfd_presentation_url",
+               "wfd_trigger_method", "wfd_pc_display_mode",
                "wfd_car_display_mode", "osc_display_mode")
 PAYLOADER = {"h265": "h265parse", "h264": "h264parse"}
 
@@ -49,13 +54,18 @@ class WfdSource:
         self.log = log
         self.port = 0
         self.errors: list[str] = []
-        self.requests: list[tuple[str, int]] = []
+        self.requests: list[tuple[str, str]] = []
         self.m4_params: dict = {}
+        self.sink_caps: dict = {}
         self.client_port = 0
         self.played = False
         self._server: asyncio.AbstractServer | None = None
         self._sender: subprocess.Popen | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._buf = b""
+        self._cseq = 0
+        self._pending: dict[int, asyncio.Future] = {}
+        self._closed = False
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._on_client, self.host, 0)
@@ -63,6 +73,7 @@ class WfdSource:
         return self.port
 
     async def stop(self) -> None:
+        self._closed = True
         self._kill_sender()
         if self._writer is not None:
             try:
@@ -91,39 +102,61 @@ class WfdSource:
     async def _on_client(self, reader: asyncio.StreamReader,
                          writer: asyncio.StreamWriter) -> None:
         self._writer = writer
-        buf = b""
+        self._closed = False
+        driver = asyncio.ensure_future(self._source_handshake())
         try:
-            while True:
+            while not self._closed:
                 chunk = await reader.read(65536)
                 if not chunk:
-                    return
-                buf += chunk
+                    break
+                self._buf += chunk
                 while True:
-                    end = buf.find(b"\r\n\r\n")
-                    if end < 0:
+                    message = self._pop_message()
+                    if message is None:
                         break
-                    head = buf[:end].decode("iso-8859-1", "replace")
-                    lines = head.split("\r\n")
-                    headers = {}
-                    for line in lines[1:]:
-                        key, sep, value = line.partition(":")
-                        if sep:
-                            headers[key.strip().lower()] = value.strip()
-                    length = int(headers.get("content-length", "0") or 0)
-                    if len(buf) < end + 4 + length:
-                        break
-                    body = buf[end + 4:end + 4 + length]
-                    buf = buf[end + 4 + length:]
-                    parts = lines[0].split(" ")
-                    method, url = parts[0], (parts[1] if len(parts) > 1 else "")
-                    await self._on_request(writer, method, url, headers, body)
+                    if message[0] == "response":
+                        _, _status, _reason, headers, _body = message
+                        fut = self._pending.pop(
+                            int(headers.get("cseq", "0") or 0), None)
+                        if fut is not None and not fut.done():
+                            fut.set_result(message)
+                    else:
+                        await self._on_request(message)
         except (ConnectionError, OSError, asyncio.CancelledError):
-            return
+            pass
         finally:
+            driver.cancel()
             self._kill_sender()
 
-    async def _reply(self, writer: asyncio.StreamWriter, cseq: str, status: int,
-                     headers: dict | None = None, body: bytes = b"") -> None:
+    def _pop_message(self):
+        head_end = self._buf.find(b"\r\n\r\n")
+        if head_end < 0:
+            return None
+        head = self._buf[:head_end].decode("iso-8859-1", "replace")
+        lines = head.split("\r\n")
+        headers = {}
+        for line in lines[1:]:
+            key, sep, value = line.partition(":")
+            if sep:
+                headers[key.strip().lower()] = value.strip()
+        length = int(headers.get("content-length", "0") or 0)
+        total = head_end + 4 + length
+        if len(self._buf) < total:
+            return None
+        body = self._buf[head_end + 4:total]
+        self._buf = self._buf[total:]
+        first = lines[0]
+        if first.startswith("RTSP/"):
+            parts = first.split(" ", 2)
+            status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            return ("response", status, parts[2] if len(parts) > 2 else "",
+                    headers, body)
+        parts = first.split(" ")
+        return ("request", parts[0], parts[1] if len(parts) > 1 else "",
+                headers, body)
+
+    async def _reply(self, cseq: str, status: int, headers: dict | None = None,
+                     body: bytes = b"") -> None:
         reason = {200: "OK", 400: "Bad Request", 454: "Session Not Found",
                   461: "Unsupported Transport"}.get(status, "OK")
         lines = [f"RTSP/1.0 {status} {reason}", f"CSeq: {cseq}",
@@ -132,10 +165,66 @@ class WfdSource:
             lines.append(f"{key}: {value}")
         if body:
             lines.append(f"Content-Length: {len(body)}")
-        writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1") + body)
-        await writer.drain()
+        assert self._writer is not None
+        self._writer.write(
+            ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1") + body)
+        await self._writer.drain()
 
-    def _params_body(self) -> bytes:
+    async def _request(self, method: str, url: str, headers: dict | None = None,
+                       body: bytes = b"", timeout: float = 5.0):
+        self._cseq += 1
+        cseq = self._cseq
+        lines = [f"{method} {url} RTSP/1.0", f"CSeq: {cseq}",
+                 "Server: fake-wfd-source/1.0"]
+        for key, value in (headers or {}).items():
+            lines.append(f"{key}: {value}")
+        if body:
+            lines.append(f"Content-Length: {len(body)}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1") + body
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._pending[cseq] = fut
+        assert self._writer is not None
+        self._writer.write(raw)
+        await self._writer.drain()
+        try:
+            _, status, _reason, resp_headers, resp_body = await asyncio.wait_for(
+                fut, timeout)
+        except asyncio.TimeoutError:
+            self._pending.pop(cseq, None)
+            raise
+        self.requests.append((method, url.rsplit("/", 1)[-1] if url != "*" else "*"))
+        return status, resp_headers, resp_body
+
+    async def _source_handshake(self) -> None:
+        """Le source parle en premier : OPTIONS puis GET_PARAMETER (noms)."""
+        try:
+            status, _h, _b = await self._request(
+                "OPTIONS", "*", {"Require": "org.wfa.wfd1.0"})
+            if status != 200:
+                self.errors.append(f"réponse OPTIONS du sink -> {status}")
+                return
+            names = ("wfd_video_formats\r\nwfd_audio_codecs\r\n"
+                     "wfd_client_rtp_ports\r\nwfd_uibc_capability\r\n").encode()
+            status, _h, body = await self._request(
+                "GET_PARAMETER", "rtsp://localhost/wfd1.0",
+                {"Content-Type": "text/parameters"}, names)
+            if status != 200:
+                self.errors.append(f"réponse GET_PARAMETER du sink -> {status}")
+                return
+            self.sink_caps = _parse_params(body)
+            missing = [k for k in SINK_REQUIRED if k not in self.sink_caps]
+            if missing:
+                self.errors.append(f"capacités sink manquantes : {missing}")
+            match = re.search(r"unicast\s+(\d+)",
+                              self.sink_caps.get("wfd_client_rtp_ports", ""))
+            if match:
+                self.client_port = int(match.group(1))
+            self.log(f"[fake-wfd] capacités sink reçues : {self.sink_caps}")
+        except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+            self.errors.append(f"handshake source interrompu : {exc!r}")
+
+    def _source_params_body(self) -> bytes:
         lines = [
             f"wfd_video_formats: {VIDEO_CAPS}",
             f"wfd_audio_codecs: {AUDIO_CAPS}",
@@ -149,49 +238,60 @@ class WfdSource:
         ]
         return ("\r\n".join(lines) + "\r\n").encode("utf-8")
 
-    async def _on_request(self, writer, method: str, url: str, headers: dict,
-                          body: bytes) -> None:
+    async def _send_trigger(self) -> None:
+        try:
+            await self._request(
+                "SET_PARAMETER", "rtsp://localhost/wfd1.0",
+                {"Content-Type": "text/parameters"},
+                b"wfd_trigger_method: SETUP\r\n")
+        except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+            self.errors.append(f"trigger SETUP non acquitté : {exc!r}")
+
+    async def _on_request(self, message) -> None:
+        _, method, url, headers, body = message
         cseq = headers.get("cseq", "0")
-        self.requests.append((method, int(cseq)))
+        session = {"Session": "1;timeout=60"}
         if method == "OPTIONS":
-            await self._reply(writer, cseq, 200, {
-                "Public": PUBLIC, "Require": "org.wfa.wfd1.0"})
+            await self._reply(cseq, 200, {"Public": PUBLIC})
         elif method == "GET_PARAMETER":
-            await self._reply(writer, cseq, 200,
-                              {"Content-Type": "text/parameters"},
-                              self._params_body())
+            await self._reply(cseq, 200,
+                              {"Content-Type": "text/parameters"}, 
+                              self._source_params_body())
         elif method == "SET_PARAMETER":
             params = _parse_params(body)
-            missing = [key for key in REQUIRED_M4 if key not in params]
+            missing = [key for key in M4_REQUIRED if key not in params]
             if missing:
                 self.errors.append(f"M4 incomplet : {missing}")
-                await self._reply(writer, cseq, 400)
+                await self._reply(cseq, 400)
                 return
             self.m4_params = params
             match = re.search(r"unicast\s+(\d+)", params["wfd_client_rtp_ports"])
             if match:
                 self.client_port = int(match.group(1))
-            await self._reply(writer, cseq, 200)
+            await self._reply(cseq, 200, session)
+            asyncio.ensure_future(self._send_trigger())
         elif method == "SETUP":
-            match = re.search(r"client_port=(\d+)-(\d+)", headers.get("transport", ""))
+            match = re.search(r"client_port=(\d+)-(\d+)",
+                              headers.get("transport", ""))
             if not match or not url.endswith("streamid=0"):
-                self.errors.append(f"SETUP invalide : {url} {headers.get('transport')}")
-                await self._reply(writer, cseq, 461)
+                self.errors.append(f"SETUP invalide : {url} "
+                                   f"{headers.get('transport')}")
+                await self._reply(cseq, 461)
                 return
-            await self._reply(writer, cseq, 200, {
+            self.client_port = int(match.group(1))
+            await self._reply(cseq, 200, {
                 "Transport": f"RTP/AVP/UDP;unicast;client_port={match.group(1)}-"
                              f"{match.group(2)};server_port=40000-40001",
-                "Session": "1;timeout=60"})
+                **session})
         elif method == "PLAY":
-            await self._reply(writer, cseq, 200, {"Session": "1;timeout=60",
-                                                  "Range": "npt=now-"})
+            await self._reply(cseq, 200, {**session, "Range": "npt=now-"})
             self.played = True
             self._start_stream()
         elif method == "TEARDOWN":
-            await self._reply(writer, cseq, 200, {"Session": "1;timeout=60"})
+            await self._reply(cseq, 200, session)
             self._kill_sender()
         else:
-            await self._reply(writer, cseq, 200, {"Session": "1;timeout=60"})
+            await self._reply(cseq, 200, session)
 
     # --- flux RTP/MPEG-TS ---------------------------------------------------
     def _start_stream(self) -> None:
