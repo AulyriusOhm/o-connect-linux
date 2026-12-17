@@ -192,7 +192,8 @@ class SdpResponder:
         elif data.startswith(b"SENSELESS"):
             self.log(f"SDP SENSELESS UDP de {addr[0]}")
         elif data:
-            self.log(f"SDP méthode SDP UDP non traitée de {addr[0]} ({len(data)} o.)")
+            self.log(f"SDP méthode SDP UDP non traitée de {addr[0]} ({len(data)} o.) "
+                     f"head={data[:48]!r} hex={data[:200].hex()}")
 
     def _udp_reply(self, addr) -> None:
         sock = self._udp_sock
