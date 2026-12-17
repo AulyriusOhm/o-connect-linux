@@ -428,6 +428,27 @@ async def check_http_and_events() -> None:
           and connect_obj.get("data") == connect_data,
           "connect_callback onConnected : {event, data{device_id, device_name, "
           "device_type, device_address, is_same_account, connect_type}}", repr(msg))
+
+    from engine import switch_status
+    status = switch_status(device_name="Find X9")
+    sw_msg = json.dumps({"key": "switchStatus",
+                         "value": json.dumps(status, separators=(",", ":"))},
+                        separators=(",", ":"))
+    fake.emit("databus", {"topic": topic, "msg": sw_msg, "device_id": "phone-1"})
+    msg, _ = await subscriber.expect("databus_callback")
+    inner = json.loads(msg)
+    sw = json.loads(inner["topic_message"])
+    sw_val = json.loads(sw["value"])
+    check(inner["event"] == "on_topic_received" and inner["topic_name"] == topic
+          and inner["app_id"] == app_id and sw.get("key") == "switchStatus"
+          and isinstance(sw.get("value"), str)
+          and sw_val.get("CastAbility") == 1000
+          and int(sw_val.get("OPverionCode", "0")) >= 160000000
+          and sw_val.get("Resolution") == "1272*2772"
+          and sw_val.get("PhoneModel") == "Find X9",
+          "switchStatus (Oplus_MacConnect) → databus_callback on_topic_received "
+          "pour l'abonné UI (isCastButton si device_type=8 et CastAbility>=1000)",
+          repr(msg))
     fake.emit("connect", {"event": "onDisconnected", "data": connect_data})
     msg, _ = await subscriber.expect("connect_callback")
     check(json.loads(msg).get("event") == "onDisconnected",

@@ -57,6 +57,9 @@ Points tranchés pour le portage Linux (à connaître du socle `dsp-ipc`) :
      la boucle — le socle relaie sur `/tmp/oplus-dsp-event` :
        ("databus", {"topic": str, "msg": str, "device_id": str}) — `msg` est le
          JSON (chaîne) du `dbs_msg_payload` reçu, ex. `{"key":…,"value":…}` ;
+         émis aussi par le moteur juste après `onConnected` pour `Oplus_MacConnect`
+         `{"key":"switchStatus","value":"<JSON>"}` (bouton cast de l'UI 16.0.33 :
+         `getHaveShowCastButton` exige `deviceType != 10` et `CastAbility >= 1000`) ;
        ("agent_found", device) / ("peer_info", device) / ("agent_lost",
          {"deviceId": str}) — `device` inclut `deviceId`, `deviceName`,
          `deviceType`, `ip`, `deviceIp`, `isSameAccount`, `online`, `connected`,
@@ -85,7 +88,10 @@ from . import cast as cast_mod
 from . import epi, scp, sdp, synergy, wfd
 from .cast import CastConfigError
 
-__all__ = ["DspEngine", "CastConfigError"]
+__all__ = ["DspEngine", "CastConfigError", "switch_status"]
+
+SWITCH_STATUS_KEY = "switchStatus"
+SWITCH_STATUS_RESOLUTION = "1272*2772"
 
 
 def _norm_device_id(device_id: str) -> str:
@@ -97,6 +103,32 @@ def _norm_device_id(device_id: str) -> str:
     except ValueError:
         raise ValueError(f"device_id non hexadécimal : {device_id!r}") from None
     return text.upper()
+
+
+def switch_status(device_name: str = "", resolution: str = "",
+                  phone_model: str = "") -> dict:
+    """Charge du databus `switchStatus` (topic `Oplus_MacConnect`).
+
+    Lue par le main officiel (`topicMacReceived` → handler `SWITCH_STATUS`,
+    background.js@185174) qui calcule `isCastButton` via `getHaveShowCastButton`
+    (background.js@138815) : `deviceType != PAD(10)` et
+    `CastAbility >= IsSupportCastVersion(1000)`, puis émet `HAVE_CAST_ABILITY`
+    (`isCastButton` → `store.isHaveCastButton`, bouton cast de la carte et
+    entrée « Projection »). `Resolution` alimente `phone_width`/`phone_height`
+    de `/start_mirror`, `PhoneModel` son `phone_model`.
+    """
+    res = resolution or SWITCH_STATUS_RESOLUTION
+    return {
+        "OPverionCode": os.environ.get("DSP_OP_VERSION", "160000000"),
+        "Synergy_CastUnlock_Version": "2000",
+        "crossdeviceClipboardVersion": "2000",
+        "CastAbility": 1000,
+        "GameCastAbility": 1000,
+        "CrossNotifyAbility": 1,
+        "Resolution": res,
+        "BigResolution": res,
+        "PhoneModel": phone_model or device_name or "O+ Connect",
+    }
 
 
 class DspEngine:
@@ -321,7 +353,7 @@ class DspEngine:
             existing = {
                 "deviceId": did,
                 "deviceName": "",
-                "deviceType": int(os.environ.get("DSP_PHONE_DEVICE_TYPE", "1")),
+                "deviceType": int(os.environ.get("DSP_PHONE_DEVICE_TYPE", "8")),
                 "ip": ip or "",
                 "deviceIp": ip or "",
                 "isSameAccount": True,
@@ -399,6 +431,8 @@ class DspEngine:
                 session.peer_ip, device_id=did, connected=True,
                 resolution=resolution if isinstance(resolution, str) else None,
                 model=model if isinstance(model, str) else None)
+        if session.connect_notified:
+            self._emit_switch_status(session)
         if trigger == "cast":
             self._trigger_cast(session, "phone_start_mirror")
 
@@ -418,7 +452,7 @@ class DspEngine:
             "device_id": did,
             "device_name": session.device_name or device.get("deviceName") or "",
             "device_type": int(device.get("deviceType")
-                               or os.environ.get("DSP_PHONE_DEVICE_TYPE", "1")),
+                               or os.environ.get("DSP_PHONE_DEVICE_TYPE", "8")),
             "device_address": session.peer_ip,
             "is_same_account": os.environ.get("DSP_SAME_ACCOUNT", "0") != "0",
             "connect_type": int(os.environ.get("DSP_CONNECT_TYPE", "8")),
@@ -426,6 +460,31 @@ class DspEngine:
         }
         session.connect_data = data
         self._emit("connect", {"event": "onConnected", "data": data})
+        self._emit_switch_status(session)
+
+    def _emit_switch_status(self, session: epi.EpiSession) -> None:
+        """Databus `switchStatus` sur `Oplus_MacConnect` (chemin `on_event("databus")`).
+
+        Émis juste après `connect_callback onConnected` (le handler officiel lit
+        `ae.connectCallbackInfo.device_type`/`connect_type`), puis ré-émis si le
+        téléphone annonce une autre résolution/modèle (`Oplus_Cast`).
+        """
+        data = session.connect_data or {}
+        did = (session.device_id or session.peer_id or "").upper()
+        phone = session.cast.phone
+        value = json.dumps(switch_status(
+            device_name=str(data.get("device_name") or session.device_name or ""),
+            resolution=str(phone.get("phone_screen_resolution") or ""),
+            phone_model=str(phone.get("phone_model") or "")),
+            separators=(",", ":"))
+        if session.switch_status_sent == value:
+            return
+        session.switch_status_sent = value
+        msg = json.dumps({"key": SWITCH_STATUS_KEY, "value": value},
+                         separators=(",", ":"))
+        self._emit("databus", {"topic": cast_mod.TOPIC_MAC, "msg": msg,
+                               "device_id": did})
+        session.log(f"databus SEND switchStatus : {value}")
 
     def _trigger_cast(self, session: epi.EpiSession, why: str) -> None:
         state = session.cast

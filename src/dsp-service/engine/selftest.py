@@ -528,6 +528,22 @@ def cast_items(phone: FakePhone) -> list[dict]:
     return items
 
 
+def switch_status_values(events: list[tuple[str, dict]]) -> list[dict]:
+    """Charges `switchStatus` émises par le moteur sur `on_event('databus')`."""
+    out = []
+    for name, body in events:
+        if name != "databus" or body.get("topic") != "Oplus_MacConnect":
+            continue
+        try:
+            msg = json.loads(body.get("msg") or "{}")
+            if msg.get("key") == "switchStatus":
+                out.append({"body": body, "msg": msg,
+                            "value": json.loads(msg.get("value") or "{}")})
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def write_identity(path: str) -> dict:
     key = ec.generate_private_key(ec.SECP256R1())
     der = key.public_key().public_bytes(
@@ -1023,13 +1039,39 @@ async def run() -> int:
     ok_connect = bool(connected) and connected[0].get("device_id") == PHONE_ID \
         and connected[0].get("device_address") == "127.0.0.1" \
         and bool(connected[0].get("device_name")) \
-        and connected[0].get("device_type") == 1 \
+        and connected[0].get("device_type") == 8 \
         and connected[0].get("connect_type") == 8 \
         and "is_same_account" in connected[0] \
         and connected[0].get("lan_ip") == "127.0.0.1"
     check(ok_connect, "on_event('connect', {event:onConnected, data:{device_id, "
-          "device_name, device_type, device_address, is_same_account, connect_type}})",
+          "device_name, device_type:8, device_address, is_same_account, connect_type}})",
           json.dumps(connected[:1]))
+
+    section("databus switchStatus (Oplus_MacConnect) : bouton cast UI 16.0.33")
+    sw = switch_status_values(events)
+    check(len(sw) == 1, "un seul switchStatus émis à la session établie", str(len(sw)))
+    conn_idx = next((i for i, (n, b) in enumerate(events)
+                     if n == "connect" and b.get("event") == "onConnected"), -1)
+    check(bool(sw) and events.index(("databus", sw[0]["body"])) > conn_idx,
+          "switchStatus émis après connect_callback onConnected")
+    if sw:
+        body, msg, val = sw[0]["body"], sw[0]["msg"], sw[0]["value"]
+        check(body.get("device_id") == PHONE_ID
+              and set(msg) == {"key", "value"}
+              and isinstance(msg.get("value"), str),
+              "on_event('databus', {topic:Oplus_MacConnect, msg:{key:switchStatus, "
+              "value:<JSON en chaîne>}, device_id})", json.dumps(msg)[:140])
+        check(val.get("CastAbility") == 1000
+              and val.get("GameCastAbility") == 1000
+              and int(val.get("OPverionCode", "0")) >= 160000000
+              and val.get("Resolution") == "1272*2772"
+              and val.get("BigResolution") == "1272*2772"
+              and val.get("PhoneModel") == "CPH2791"
+              and val.get("CrossNotifyAbility") == 1
+              and val.get("Synergy_CastUnlock_Version") == "2000"
+              and val.get("crossdeviceClipboardVersion") == "2000",
+              "switchStatus : CastAbility 1000, OPverionCode >= 160000000 (v2), "
+              "Resolution/PhoneModel", json.dumps(val))
 
     # ---------------------------------------------------- recast phone_start_mirror
     section("recast : phone_start_mirror reçu du téléphone")
@@ -1054,12 +1096,36 @@ async def run() -> int:
     if target:
         check(target.get("connected") is True and target.get("ip") == "127.0.0.1"
               and target.get("deviceName") == "CPH2791"
+              and target.get("deviceType") == 8
               and target["abilityInfo"].get("PhoneModel") == "CPH2791"
               and target["abilityInfo"].get("Resolution") == "1272*2772",
-              "objet device : id/nom/ip/connecté/abilityInfo",
+              "objet device : id/nom/ip/connecté/deviceType=8/abilityInfo",
               json.dumps(target))
     check(any(name == "peer_info" for name, _ in events),
           "événement peer_info émis")
+
+    section("switchStatus : ré-émis si le téléphone change resolution/modèle")
+    check(len(switch_status_values(events)) == 1,
+          "pas de ré-émission quand le téléphone confirme 1272*2772/CPH2791",
+          str(len(switch_status_values(events))))
+    phone.send_phone_ability("phone_supportodmf_screenresolution", {
+        "has_conflict": False,
+        "phone_support_odmf": True,
+        "phone_screen_resolution": "1440*3200",
+        "confirm_component": "",
+        "phone_is_fold_device": False,
+        "cast_scene_quality": 2,
+        "notify_key": "",
+        "app_in_white_list": True,
+        "phone_model": "PJZ110",
+    })
+    ok_sw2 = await wait_for(lambda: len(switch_status_values(events)) >= 2, 3)
+    sw2 = switch_status_values(events)
+    check(ok_sw2 and sw2[-1]["value"].get("Resolution") == "1440*3200"
+          and sw2[-1]["value"].get("BigResolution") == "1440*3200"
+          and sw2[-1]["value"].get("PhoneModel") == "PJZ110",
+          "switchStatus ré-émis avec la resolution/le modèle du téléphone",
+          json.dumps(sw2[-1]["value"]) if sw2 else "")
 
     await phone.close()
     ok_lost = await wait_for(lambda: any(

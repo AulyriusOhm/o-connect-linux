@@ -143,6 +143,7 @@ class EpiSession:
         self.cast_sub_retriggered = False
         self.connect_notified = False
         self.connect_data: Optional[dict] = None
+        self.switch_status_sent: Optional[str] = None
         self.hb_task: Optional[asyncio.Task] = None
         self.closed = False
 
