@@ -29,6 +29,13 @@ const patches = [
     find: '}),i.logger.info(c,"network listener initialized"))',
     replace: '}),i.logger&&i.logger.info(c,"network listener initialized"))',
   },
+  {
+    id: 'P07-notification-init-getloclip-guard',
+    file: 'background.js',
+    note: 'Official 16.0.33 bug: handleNotificationInit() calls Object(c.getLoclIp)() although module 15 no longer exports getLoclIp -> unhandled TypeError as soon as dsp-service delivers on_dbs_status_result. Skip the missing call (the rest of the init already ran).',
+    find: 'a.logger.info(A,"start getloclip "),await Object(c.getLoclIp)(),a.logger.info(A,"end getloclip ")',
+    replace: 'a.logger.info(A,"start getloclip "),"function"==typeof c.getLoclIp&&await Object(c.getLoclIp)(),a.logger.info(A,"end getloclip ")',
+  },
 ];
 
 module.exports = patches;
