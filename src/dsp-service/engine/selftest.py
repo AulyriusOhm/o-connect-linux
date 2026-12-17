@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""Preuves du moteur protocole `DspEngine` : faux téléphone en loopback.
+
+    cd src/dsp-service && python3 -m engine.selftest
+    cd src/dsp-service && python3 engine/selftest.py
+
+Couvre, sans téléphone réel :
+  1. SDP : QUERY -> ANNOUNCE (PDID/DN/DT/CSP/DSP/VIRTUAL_IP) ;
+  2. SCP : hello/fiche/ver/salt/ServerKeyChange/OOBKEY_FINISHED, vérification de
+     la signature `tpks`, dérivation HKDF, canal AES-GCM, `SYNC_SECURE` (ksc+alias) ;
+  3. EPI : OFFER, AUTH_REQUEST/RESPONSE/CONFIRM (HMAC-SHA512 sur ksc), type 0
+     `10 01` écho, Capex (sonde + query/response/confirm) ;
+  4. TL : HELLO DBR, topic sync du databus, publication bidirectionnelle ;
+  5. séquence cast complète (sync -> extras allow_value=1 -> rsp_odmf_key ->
+     pc_control -> extras post), odmf_auth_info depuis l'identité publiée,
+     réponse unique `{allow_value: 1}` à `screen_record_authorize`, recast sur
+     `phone_start_mirror` ;
+  6. `publish()` (comptage, filtre device_id, charge utile str/dict), événements
+     `databus`/`agent_found`/`peer_info`/`agent_lost`, `local_device`/`remote_devices`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import struct
+import sys
+import tempfile
+import time
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from engine import CastConfigError, DspEngine                      # noqa: E402
+from engine import cast as cast_mod, scp as scp_mod, tl as tl_mod  # noqa: E402
+from engine import sdp as sdp_mod                                # noqa: E402
+
+ENGINE_ID = "9F0928687F48"
+PHONE_ID = "A1B2C3D4E5F6"
+
+RESULTS: list[tuple[bool, str, str]] = []
+
+
+def check(condition, label: str, detail: str = "") -> bool:
+    passed = bool(condition)
+    RESULTS.append((passed, label, detail))
+    print(("  OK   " if passed else "  FAIL ") + label
+          + (f"  [{detail}]" if detail else ""), flush=True)
+    return passed
+
+
+def section(title: str) -> None:
+    print(f"\n== {title}", flush=True)
+
+
+def report() -> int:
+    ok = all(passed for passed, _, _ in RESULTS)
+    print(("\nSELF-CHECK DSP-ENGINE OK   " if ok else "\nSELF-CHECK DSP-ENGINE ÉCHEC ")
+          + f"({len(RESULTS)} vérifications, "
+          + f"{sum(1 for r in RESULTS if r[0])} ok)")
+    return 0 if ok else 1
+
+
+def hmac8(key: bytes, data: bytes) -> bytes:
+    return hmac.new(key, data, hashlib.sha512).digest()[:8]
+
+
+def scp_packet(mtype: int, body: bytes) -> bytes:
+    return (bytes([0x40, mtype]) + struct.pack(">H", len(body))
+            + b"\x00" * 4 + b"\x7b\x08\xad\x12" + body)
+
+
+async def scp_read(reader: asyncio.StreamReader):
+    head = await reader.readexactly(12)
+    plen = struct.unpack(">H", head[2:4])[0]
+    body = await reader.readexactly(plen)
+    return head, body
+
+
+async def wait_for(predicate, timeout: float = 4.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.01)
+    return bool(predicate())
+
+
+async def can_connect(port: int, timeout: float = 1.5) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.close()
+            return True
+        except OSError:
+            await asyncio.sleep(0.02)
+    return False
+
+
+class FakePhone:
+    """Téléphone de test : SCP, EPI/TL, databus, réponses automatiques."""
+
+    def __init__(self, *, device_id: str = PHONE_ID, name: str = "CPH2791",
+                 has_conflict: bool = False):
+        self.device_id = device_id
+        self.name = name
+        self.has_conflict = has_conflict
+        self.auto_continue = True
+        self.server_id = ENGINE_ID.lower()
+        self.ksc: bytes = b""
+        self.alias: bytes = b""
+        self.qcqs: bytes = b""
+        self.tx = 0
+        self.reader = None
+        self.writer = None
+        self.epi_frames: list[tuple[int, bytes]] = []
+        self.dbrs: list[dict] = []
+        self.databus: list[tuple[str, dict, dict]] = []
+        self.engine_topic_sync: list[dict] = []
+        self.hello_replies: list[bytes] = []
+        self.capex_frames: list[bytes] = []
+        self.auto_sync = True
+        self._task = None
+
+    # ------------------------------------------------------------------ SCP
+    async def scp_handshake(self, port: int) -> dict:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        info: dict = {}
+        nonce = 12345
+        inner = (scp_mod.pb_int(1, nonce) + scp_mod.pb_bytes(2, b"active_connection")
+                 + scp_mod.pb_bytes(3, b"com.heytap.accessory"))
+        writer.write(scp_packet(0x30, scp_mod.pb_bytes(2, inner)))
+        await writer.drain()
+        head, body = await scp_read(reader)
+        info["hello_type"] = head[1]
+        inner2 = scp_mod.pb_fields(scp_mod.pb_fields(body)[2])
+        info["hello_nonce_inc"] = inner2.get(1) == nonce + 1
+
+        fiche_inner = (scp_mod.pb_bytes(1, self.name.encode())
+                       + scp_mod.pb_int(2, 1)
+                       + scp_mod.pb_bytes(6, self.name.encode()))
+        writer.write(scp_packet(0x30, scp_mod.pb_int(1, 1)
+                                + scp_mod.pb_bytes(2, fiche_inner)))
+        await writer.drain()
+        head, body = await scp_read(reader)
+        inner2 = scp_mod.pb_fields(scp_mod.pb_fields(body)[2])
+        info["fiche_varint_inc"] = inner2.get(2) == 2
+
+        ver_req = json.dumps({"ver": [1, 2, 3], "op": 0},
+                             separators=(",", ":")).encode()
+        writer.write(scp_packet(0x30, scp_mod.pb_int(1, 5)
+                                + scp_mod.pb_bytes(2, ver_req)))
+        await writer.drain()
+        _, body = await scp_read(reader)
+        fields = scp_mod.pb_fields(body)
+        info["ver_ok"] = (fields.get(1) == 6
+                          and json.loads(fields[2]) == {"ver": 3, "op": 1})
+
+        client_salt = scp_mod._b64(os.urandom(32))
+        client_id = scp_mod._b64(os.urandom(32))
+        salt_req = {"type": 0, "salt": client_salt, "id": client_id,
+                    "keyId": "0_000000000000", "keyListVer": 1, "op": 200}
+        writer.write(scp_packet(0x30, scp_mod.pb_int(1, 6) + scp_mod.pb_bytes(
+            2, json.dumps(salt_req, separators=(",", ":")).encode())))
+        await writer.drain()
+        _, body = await scp_read(reader)
+        fields = scp_mod.pb_fields(body)
+        salt_rsp = json.loads(fields[2])
+        server_salt = salt_rsp["salt"]
+        info["salt_ok"] = (salt_rsp.get("op") == 201
+                           and salt_rsp.get("keyId") == "0_000000000000"
+                           and len(base64.b64decode(server_salt)) == 32)
+
+        tr = ec.generate_private_key(ec.SECP256R1())
+        nums = tr.public_key().public_numbers()
+        tpk_raw = nums.x.to_bytes(32, "big") + nums.y.to_bytes(32, "big")
+        tpk_b64 = base64.b64encode(tpk_raw).decode()
+        writer.write(scp_packet(0x30, scp_mod.pb_int(1, 6) + scp_mod.pb_bytes(
+            2, json.dumps({"tpk": tpk_b64, "op": 202},
+                          separators=(",", ":")).encode())))
+        await writer.drain()
+        _, body = await scp_read(reader)
+        fields = scp_mod.pb_fields(body)
+        kc_rsp = json.loads(fields[2])
+        server_tpk = base64.b64decode(kc_rsp["tpk"])
+        pk_raw = base64.b64decode(kc_rsp["pk"])
+        info["keychange_ok"] = (kc_rsp.get("op") == 203 and kc_rsp.get("pkv") == 1
+                                and len(server_tpk) == 64 and len(pk_raw) == 64)
+        try:
+            pub = ec.EllipticCurvePublicNumbers(
+                int.from_bytes(pk_raw[:32], "big"),
+                int.from_bytes(pk_raw[32:64], "big"), ec.SECP256R1()).public_key()
+            transcript = (kc_rsp["tpk"] + server_salt + client_salt).encode()
+            pub.verify(base64.b64decode(kc_rsp["tpks"]), transcript,
+                       ec.ECDSA(hashes.SHA256()))
+            info["tpks_ok"] = True
+        except Exception as exc:  # noqa: BLE001
+            info["tpks_ok"] = False
+            info["tpks_err"] = repr(exc)
+
+        peer_pub = ec.EllipticCurvePublicNumbers(
+            int.from_bytes(server_tpk[:32], "big"),
+            int.from_bytes(server_tpk[32:], "big"), ec.SECP256R1()).public_key()
+        ikm = tr.exchange(ec.ECDH(), peer_pub)
+        a_s, b_s = client_salt.encode(), server_salt.encode()
+        session_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=a_s + b_s,
+                           info=b_s + a_s).derive(ikm)
+
+        writer.write(scp_packet(0x30, scp_mod.pb_int(1, 6) + scp_mod.pb_bytes(
+            2, json.dumps({"op": 204}, separators=(",", ":")).encode())))
+        await writer.drain()
+        head, body = await scp_read(reader)
+        fields = scp_mod.pb_fields(body)
+        channel_nonce = fields.get(2) or b""
+        info["oobkey_ok"] = (fields.get(1) == 7 and len(channel_nonce) == 12)
+
+        phone_ksc, phone_alias = os.urandom(16), os.urandom(6)
+        sub = (scp_mod.pb_bytes(1, self.device_id.encode())
+               + scp_mod.pb_bytes(2, phone_ksc) + scp_mod.pb_bytes(3, phone_alias))
+        pt = scp_mod.pb_int(1, 2) + scp_mod.pb_bytes(2, sub)
+        ct = AESGCM(session_key).encrypt(channel_nonce, pt, None)
+        writer.write(scp_packet(0x3c, ct))
+        await writer.drain()
+        head, body = await scp_read(reader)
+        info["channel_op"] = head[1]
+        try:
+            plain = AESGCM(session_key).decrypt(channel_nonce, body, None)
+            fields = scp_mod.pb_fields(plain)
+            sub = scp_mod.pb_fields(fields[2])
+            self.ksc = sub[2]
+            self.alias = sub[3]
+            info["sync_secure_ok"] = (fields.get(1) == 2
+                                      and sub.get(1) == ENGINE_ID.encode()
+                                      and len(self.ksc) == 16 and len(self.alias) == 6)
+        except Exception as exc:  # noqa: BLE001
+            info["sync_secure_ok"] = False
+            info["sync_secure_err"] = repr(exc)
+        writer.close()
+        return info
+
+    # ------------------------------------------------------------------ EPI
+    def _epi_write(self, msg_type: int, body: bytes) -> None:
+        self.writer.write(tl_mod.epi_frame(msg_type, body))
+
+    async def _epi_read(self):
+        head = await self.reader.readexactly(2)
+        plen = struct.unpack(">H", head)[0]
+        payload = await self.reader.readexactly(plen)
+        return payload[0], payload[1:]
+
+    async def epi_connect(self, port: int) -> dict:
+        info: dict = {}
+        self.reader, self.writer = await asyncio.open_connection("127.0.0.1", port)
+        mt, body = await self._epi_read()
+        info["offer_type"] = mt
+        info["offer_ok"] = (mt == 1 and body[0] == 0x01
+                            and body[3:39].startswith(b"OAFP_" + ENGINE_ID.encode())
+                            and b"DeepPurple" in body)
+        self._epi_write(2, b"\x00\x00")
+        qc = os.urandom(8)
+        tc = int(time.time() * 1000) & 0xFFFFFFFF
+        self.tc = tc
+        rc = hmac8(self.ksc, qc + struct.pack("<Q", tc))
+        auth = (bytes([1]) + qc + struct.pack(">Q", tc) + rc
+                + bytes.fromhex(self.device_id.lower()) + self.alias)
+        self._epi_write(16, auth)
+        mt, resp = await self._epi_read()
+        while mt != 17:
+            mt, resp = await self._epi_read()
+        ver, status = resp[0], resp[1]
+        qs, ts, rs = resp[2:10], struct.unpack(">Q", resp[10:18])[0], resp[18:26]
+        expected = hmac8(self.ksc, qc + qs + struct.pack("<Q", ts))
+        info["auth_ok"] = status == 0 and rs == expected
+        self.qcqs = qc + qs
+        rc2 = hmac8(self.ksc, qs + struct.pack("<Q", tc))
+        self._epi_write(18, bytes([ver, 0]) + rc2)
+        await self.writer.drain()
+        self._task = asyncio.ensure_future(self._epi_reader())
+        return info
+
+    async def _epi_reader(self) -> None:
+        try:
+            while True:
+                mt, body = await self._epi_read()
+                await self._on_epi(mt, body)
+        except (asyncio.IncompleteReadError, ConnectionError,
+                asyncio.CancelledError):
+            return
+
+    async def _on_epi(self, mt: int, body: bytes) -> None:
+        if mt == 0 and body[:1] == b"\x20":
+            _hdr, _t, plain = tl_mod.tl_decrypt(self.ksc, self.qcqs, body)
+            dbr = tl_mod.dbr_parse(plain)
+            self.dbrs.append(dbr)
+            self._on_dbr(dbr)
+            return
+        self.epi_frames.append((mt, body))
+        if mt == 0 and body[:1] == b"\x08":
+            self.capex_frames.append(body)
+            if body[:2] == b"\x08\x01":
+                self._epi_write(0, b"\x08\x02\x03\x00\x00\x00\x00\x00\x00")
+
+    def _on_dbr(self, dbr: dict) -> None:
+        payload = dbr.get("payload") or b""
+        if payload.startswith(b"{"):
+            try:
+                outer = json.loads(payload)
+            except ValueError:
+                outer = None
+            if isinstance(outer, dict) and "dbs_msg_payload" in outer:
+                body = outer["dbs_msg_payload"]
+                if isinstance(body, str):
+                    try:
+                        body = json.loads(body)
+                    except ValueError:
+                        pass
+                kind = outer.get("dbs_msg_type")
+                if kind == "msg_topic_sync" and isinstance(body, dict):
+                    self.engine_topic_sync.append(body)
+                elif isinstance(body, dict) and "key" in body:
+                    topic = ((outer.get("dbs_msg_topic") or {})
+                             .get("dbs_topic_name") or "")
+                    self.databus.append((topic, body, outer))
+                    if self.auto_sync:
+                        self._maybe_auto_reply(body)
+        if dbr["msgType"] == 3:
+            self.hello_replies.append(payload)
+
+    def _maybe_auto_reply(self, body: dict) -> None:
+        if body.get("key") != "cast_ability_sync":
+            return
+        try:
+            msg = json.loads(body.get("value"))
+        except (ValueError, TypeError):
+            return
+        if not isinstance(msg, dict):
+            return
+        if msg.get("msg_cmd") == "pc_devicetype_supportodmf":
+            self.send_phone_ability("phone_supportodmf_screenresolution", {
+                "has_conflict": self.has_conflict,
+                "phone_support_odmf": True,
+                "phone_screen_resolution": "1272*2772",
+                "confirm_component": "",
+                "phone_is_fold_device": False,
+                "cast_scene_quality": 2,
+                "notify_key": "",
+                "app_in_white_list": True,
+                "phone_model": self.name,
+            })
+            return
+        if msg.get("msg_cmd") == "process_cast_conflict" and self.has_conflict:
+            body = msg.get("msg_body")
+            if isinstance(body, str):
+                try:
+                    body = json.loads(body)
+                except ValueError:
+                    body = {}
+            component = (body or {}).get("castComponent", "") \
+                if isinstance(body, dict) else ""
+            if self.auto_continue:
+                self.send_phone_ability("continue_conflict_cast",
+                                        {"component": component})
+
+    # -------------------------------------------------------------- émission
+    def send_tl(self, msg_type: int, payload: bytes, ids=None) -> None:
+        self.tx += 1
+        dbr = tl_mod.dbr_build(msg_type, self.device_id.lower(), self.server_id,
+                               payload, ids=[] if ids is None else ids)
+        frame = tl_mod.tl_encrypt(self.ksc, self.qcqs, tl_mod.TL_HDR, self.tx, dbr)
+        self._epi_write(0, frame)
+
+    def send_dbs(self, topic: str | None, payload, kind: str = "msg_normal_topic_data") -> None:
+        env = {
+            "dbs_msg_encrypt": False,
+            "dbs_msg_from_device": self.device_id.upper(),
+            "dbs_msg_id": "",
+            "dbs_msg_payload": payload,
+            "dbs_msg_priority": 0,
+            "dbs_msg_to_device": "",
+            "time": int(time.time() * 1000),
+            "dbs_msg_type": kind,
+        }
+        if topic:
+            env["dbs_msg_topic"] = {"dbs_topic_name": topic, "dbs_topic_tag": 0}
+        self.send_tl(42, json.dumps(env, separators=(",", ":")).encode())
+
+    def send_phone_ability(self, msg_cmd: str, msg_body) -> None:
+        value = {
+            "client_id": 1,
+            "msg_body": (msg_body if isinstance(msg_body, str)
+                         else json.dumps(msg_body, separators=(",", ":"))),
+            "msg_cmd": msg_cmd,
+            "msg_type": 0,
+            "msg_value": 0,
+        }
+        payload = {"key": "cast_ability_sync",
+                   "value": json.dumps(value, separators=(",", ":"))}
+        self.send_dbs("Oplus_Cast", payload)
+
+    def send_hello(self) -> None:
+        self.send_tl(3, tl_mod.hello_payload(self.device_id, self.name),
+                     ids=[self.server_id])
+
+    def send_epi(self, msg_type: int, body: bytes) -> None:
+        self._epi_write(msg_type, body)
+
+    def send_capex_query(self) -> None:
+        self._epi_write(0, bytes.fromhex("08010300000000"))
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+        if self.writer is not None:
+            try:
+                self.writer.close()
+                await self.writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def cast_items(phone: FakePhone) -> list[dict]:
+    """Décode les messages cast reçus du PC (topic Oplus_Cast)."""
+    items = []
+    for topic, payload, _outer in phone.databus:
+        if topic != "Oplus_Cast":
+            continue
+        key = payload.get("key")
+        value = payload.get("value")
+        try:
+            msg = json.loads(value) if isinstance(value, str) else value
+        except ValueError:
+            msg = value
+        if key == "cast_ability_sync" and isinstance(msg, dict):
+            cmd = msg.get("msg_cmd") or ""
+            body = msg.get("msg_body")
+            if isinstance(body, str) and body.strip()[:1] in ("{", "["):
+                try:
+                    body = json.loads(body)
+                except ValueError:
+                    pass
+            items.append({"key": key, "cmd": cmd, "msg": msg, "body": body})
+        else:
+            items.append({"key": key, "cmd": key, "msg": msg, "body": None})
+    return items
+
+
+def write_identity(path: str) -> dict:
+    key = ec.generate_private_key(ec.SECP256R1())
+    der = key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo)
+    obj = {"id": base64.b64encode(os.urandom(8)).decode(),
+           "public_key": base64.b64encode(der).decode(),
+           "timestamp": int(time.time() * 1000), "auth_version": 1}
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(obj, handle, separators=(",", ":"))
+    return obj
+
+
+def setup_env(tmpdir: str) -> None:
+    for name in ("ODMF_AUTH", "CAST_EXTRA", "CAST_EXTRA_KEY", "CAST_MIRAGE_COMPONENT",
+                 "OCONNECT_AUDIO_OUTPUT", "CAST_AUDIO_PATH", "CAST_PC_CONTROL",
+                 "CAST_SYNC", "CAST_MT", "CAST_PORT", "CAST_SERVER_IP",
+                 "CAST_CONFLICT_PROBE", "CAST_CONFLICT_WAIT", "CAST_SEQ_DELAY",
+                 "CAST_STEP_DELAY", "CAST_EXTRA_POST_DELAY", "CAST_EXTRA_REPEAT",
+                 "CAST_MIRAGE_KEYS", "SCP_IDENTITY_JSON"):
+        os.environ.pop(name, None)
+    os.environ.update({
+        "DSP_HOST": "127.0.0.1",
+        "DSP_SDP_PORT": "0",
+        "DSP_SCP_PORT": "0",
+        "DSP_EPI_PORTS": "0",
+        "OCONNECT_SCP_IDENTITY_KEY": os.path.join(tmpdir, "scp-identity.pem"),
+        "CAPEX_PROBE_DELAY": "0.05",
+        "SYNERGY_HB_SECS": "0",
+        "CAST_SEQ_DELAY": "0.05",
+        "CAST_STEP_DELAY": "0.02",
+        "CAST_CONFLICT_PROBE": "1.0",
+        "CAST_CONFLICT_WAIT": "1.0",
+        "CAST_EXTRA_POST_DELAY": "0.08",
+        "CAST_EXTRA_REPEAT": "1",
+        "DSP_CAST_AUTOSTART": "1",
+    })
+
+
+async def run() -> int:
+    tmpdir = tempfile.mkdtemp(prefix="dsp-engine-selftest-")
+    setup_env(tmpdir)
+    identity_path = os.path.join(tmpdir, "oplus-cast-identity.json")
+    identity = write_identity(identity_path)
+
+    logs: list[str] = []
+    events: list[tuple[str, dict]] = []
+    engine = DspEngine(device_id=ENGINE_ID, device_name="DeepPurple",
+                       device_type=6, local_ip="127.0.0.1",
+                       identity_path=identity_path,
+                       log=logs.append, on_event=lambda e, b: events.append((e, b)))
+
+    section("config sans réseau (CAST_EXTRA, odmf_auth_info, audio)")
+    extras = cast_mod.dbs_extra_msgs()
+    check(extras == [("resolution", {"resolution_value": 12722772}),
+                     ("screen_record_authorize", {"allow_value": 1})],
+          "CAST_EXTRA par défaut : screen_record_authorize=1", str(extras))
+    try:
+        cast_mod.cast_params("127.0.0.1", os.path.join(tmpdir, "absent.json"))
+        check(False, "identité ODMF absente refusée")
+    except CastConfigError as exc:
+        check("identité ODMF introuvable" in str(exc),
+              "identité ODMF absente refusée", str(exc)[:70])
+    os.environ["ODMF_AUTH"] = "  "
+    try:
+        cast_mod.odmf_auth_info_text(identity_path)
+        check(False, "ODMF_AUTH vide refusé")
+    except CastConfigError:
+        check(True, "ODMF_AUTH vide refusé")
+    os.environ.pop("ODMF_AUTH")
+    os.environ["OCONNECT_AUDIO_OUTPUT"] = "7"
+    try:
+        cast_mod.audio_output_path()
+        check(False, "audio_output_path hors [0,2] refusé")
+    except CastConfigError:
+        check(True, "audio_output_path hors [0,2] refusé")
+    os.environ.pop("OCONNECT_AUDIO_OUTPUT")
+
+    section("garde de conflit : refus sans continue_conflict_cast")
+    class _StubSession:
+        def __init__(self):
+            self.cast = cast_mod.CastState()
+            self.sent: list = []
+
+        def send_dbs(self, topic, payload, **kw):
+            self.sent.append((topic, payload, kw))
+            return 1
+
+    stub = _StubSession()
+    stub.cast.phone["has_conflict"] = True
+    os.environ["CAST_CONFLICT_WAIT"] = "0.1"
+    gate_ok = await cast_mod.conflict_gate(stub, log=lambda _t: None)
+    check(gate_ok is False
+          and stub.cast.last_error == "has_conflict sans continue_conflict_cast"
+          and len(stub.sent) == 1,
+          "has_conflict sans continue_conflict_cast : rsp_odmf_key non publié")
+    os.environ["CAST_CONFLICT_WAIT"] = "1.0"
+
+    stub2 = _StubSession()
+    stub2.peer_id = PHONE_ID.lower()
+    ok_bad = await cast_mod.cast_sequence(
+        stub2, local_ip="127.0.0.1",
+        identity_path=os.path.join(tmpdir, "absent.json"),
+        log=lambda _t: None, why="test")
+    check(ok_bad is False and "introuvable" in (stub2.cast.last_error or "")
+          and not stub2.sent,
+          "identité ODMF absente : cast_sequence abandonne sans rien publier")
+
+    await engine.start()
+    section("démarrage et appareil local")
+    check(engine.ports["sdp"] and engine.ports["scp"]
+          and len(engine.ports["epi"]) == 1 and engine.ports["epi"][0],
+          "serveurs SDP/SCP/EPI liés", str(engine.ports))
+    local = engine.local_device()
+    check(local["deviceId"] == ENGINE_ID and local["deviceName"] == "DeepPurple"
+          and local["deviceType"] == 6 and local["ip"] == "127.0.0.1"
+          and isinstance(local.get("abilityInfo"), dict),
+          "local_device : deviceId/deviceName/deviceType/ip/abilityInfo")
+
+    phone = FakePhone()
+
+    # ------------------------------------------------------------------- SDP
+    section("SDP : QUERY -> ANNOUNCE")
+    reader, writer = await asyncio.open_connection("127.0.0.1", engine.ports["sdp"])
+    writer.write(b'QUERY * HTTP/1.1\r\nMAN: "sdp/1"\r\n\r\n')
+    await writer.drain()
+    data = await asyncio.wait_for(reader.read(8192), 3)
+    writer.close()
+    announce = data.decode("utf-8", "replace")
+    check(announce.startswith("ANNOUNCE * HTTP/1.1"), "ANNOUNCE en tête")
+    check(f"PDID: {ENGINE_ID}" in announce and "DT: 6" in announce
+          and "DN: DeepPurple" in announce and "VIRTUAL_IP: 127.0.0.1" in announce,
+          "ANNOUNCE : PDID/DT/DN/VIRTUAL_IP")
+    check(f"CSP: {engine.ports['scp']}" in announce
+          and f"DSP: {engine.ports['sdp']}" in announce,
+          "ANNOUNCE : CSP = port SCP réel, DSP = port SDP réel")
+
+    # ------------------------------------------------------------------- SCP
+    section("SCP : handshake, signature, canal chiffré, SYNC_SECURE")
+    scp_info = await phone.scp_handshake(engine.ports["scp"])
+    check(scp_info.get("hello_type") == 0x34 and scp_info.get("hello_nonce_inc"),
+          "hello miroir (type 0x34, nonce+1)")
+    check(scp_info.get("fiche_varint_inc"), "fiche miroir (varint témoin +1)")
+    check(scp_info.get("ver_ok"), "ver : version max choisie (3) + op 1")
+    check(scp_info.get("salt_ok"), "salt : sel/id 32 o., keyId, op+1")
+    check(scp_info.get("keychange_ok"), "ServerKeyChange : tpk/pk/pks/pkv/op")
+    check(scp_info.get("tpks_ok"), "tpks : signature ECDSA du transcript vérifiée",
+          str(scp_info.get("tpks_err", "")))
+    check(scp_info.get("oobkey_ok"), "oobkey finished : nonce canal 12 o. (type 7)")
+    check(scp_info.get("sync_secure_ok"),
+          "canal AES-GCM : SYNC_SECURE (notre id/ksc 16 o./alias 6 o.)",
+          str(scp_info.get("sync_secure_err", "")))
+    check(phone.ksc and phone.alias, "ksc/alias du PC reçus pour l'auth EPI",
+          f"ksc={phone.ksc.hex()} alias={phone.alias.hex()}")
+
+    # ------------------------------------------------------------------- EPI
+    section("EPI : OFFER, auth ksc, type 0 / Capex")
+    epi_info = await phone.epi_connect(engine.ports["epi"][0])
+    check(epi_info.get("offer_type") == 1 and epi_info.get("offer_ok"),
+          "EPI OFFER (PeerId OAFP_…, FriendlyName DeepPurple)")
+    check(epi_info.get("auth_ok"), "AUTH_REQUEST -> AUTH_RESPONSE (rc/Rs sur ksc)")
+    t0101 = b"\x10\x01\x02\x02streaming;\x00filetransfer;"
+    phone.send_epi(0, t0101)
+    ok_echo = await wait_for(lambda: (0, t0101) in phone.epi_frames, 2)
+    check(ok_echo, "10 01 : écho du corps")
+    ok_probe = await wait_for(
+        lambda: bytes.fromhex("08010300000000") in phone.capex_frames, 2)
+    check(ok_probe, "CAPEX-PROBE `08 01 03 00 00 00 00` émis par le PC")
+    ok_confirm = await wait_for(
+        lambda: (0, b"\x08\x04\x00\x01\x00") in phone.epi_frames, 2)
+    check(ok_confirm, "Capex : response du téléphone -> CONFIRM `08 04 00 01 00`")
+    before = len(phone.epi_frames)
+    chan_port = sdp_mod.free_port()
+    req_ports = b"\x10\x02\x02\x02\x00" + str(chan_port).encode() + b";"
+    phone.send_epi(0, req_ports)
+    ok_echo2 = await wait_for(lambda: (0, req_ports) in phone.epi_frames[before:], 2)
+    check(ok_echo2, "10 02 : écho du corps")
+    check(await can_connect(chan_port), "PORT-REQUEST : canal ouvert sur le port demandé")
+
+    before = len(phone.epi_frames)
+    phone.send_capex_query()
+    ok_reply = await wait_for(
+        lambda: (0, bytes.fromhex("080203000000000000")) in phone.epi_frames[before:], 2)
+    check(ok_reply, "Capex query du téléphone -> RESPONSE (0 service)")
+    ok_late = await wait_for(
+        lambda: sum(1 for mt, b in phone.epi_frames
+                    if mt == 0 and b == b"\x08\x04\x00\x01\x00") >= 2, 2)
+    check(ok_late, "CONFIRM différé (0,4 s) après la query")
+
+    # ------------------------------------------------------------------- TL
+    section("TL : HELLO, topic sync, databus")
+    phone.send_hello()
+    ok_hello = await wait_for(lambda: len(phone.hello_replies) >= 1, 2)
+    check(ok_hello, "HELLO DBR du téléphone -> HELLO du PC")
+    if phone.hello_replies:
+        obj = json.loads(phone.hello_replies[0])
+        check((obj.get("mPayLoad") or {}).get("mDeviceName") == "DeepPurple"
+              and (obj.get("mPayLoad") or {}).get("mOnetId") == ENGINE_ID,
+              "HELLO PC : mDeviceName/mOnetId")
+    ok_sync = await wait_for(lambda: len(phone.engine_topic_sync) >= 1, 2)
+    sync = phone.engine_topic_sync[0] if phone.engine_topic_sync else {}
+    sub_topics = [t.get("dbs_topic_name") for t in sync.get("sub", [])]
+    pub_topics = [t.get("dbs_topic_name") for t in sync.get("pub", [])]
+    check(ok_sync and "Oplus_Cast" in sub_topics and "Oplus_Cast" in pub_topics
+          and "Oplus_MacConnect" in sub_topics,
+          "topic sync du PC (sub/pub incluent Oplus_Cast, Oplus_MacConnect)")
+    check(len(events) >= 1 and any(e == "agent_found" for e, _ in events),
+          "événement agent_found émis (SCP SYNC_SECURE)",
+          str([e for e, _ in events]))
+
+    phone.send_dbs(None, {
+        "sub": [{"dbs_topic_name": "Oplus_PcConnect", "dbs_topic_tag": 0}],
+        "pub": [{"dbs_topic_name": "Oplus_PcConnect", "dbs_topic_tag": 0}],
+    }, kind="msg_topic_sync")
+
+    # ---------------------------------------------------------- séquence cast
+    section("séquence cast (déclenchée par la 1re trame DBR de données)")
+    ok_seq = await wait_for(lambda: (
+        sum(1 for i in cast_items(phone) if i["cmd"] == "resolution") >= 2
+        and sum(1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key") >= 1
+        and sum(1 for i in cast_items(phone) if i["cmd"] == "screen_record_authorize") >= 2
+        and sum(1 for i in cast_items(phone) if i["cmd"] == "pc_control") >= 1
+    ), 6)
+    items = cast_items(phone)
+    cmds = [i["cmd"] for i in items]
+    check(ok_seq, "séquence cast complète reçue", str(cmds))
+    expected_order = ["pc_devicetype_supportodmf", "resolution",
+                      "screen_record_authorize", "rsp_odmf_key", "pc_control",
+                      "resolution", "screen_record_authorize"]
+    check(cmds[:len(expected_order)] == expected_order,
+          "ordre officiel : sync -> extras -> rsp_odmf_key -> pc_control -> extras",
+          str(cmds[:len(expected_order)]))
+    check("mirage_start" not in cmds, "mirage_start absent (component_name vide)")
+    by_cmd = {}
+    for item in items:
+        by_cmd.setdefault(item["cmd"], []).append(item)
+    res_bodies = [i["body"] for i in by_cmd.get("resolution", [])]
+    check(all(b == {"resolution_value": 12722772} for b in res_bodies),
+          "resolution : {resolution_value: 12722772}", str(res_bodies))
+    authz_bodies = [i["body"] for i in by_cmd.get("screen_record_authorize", [])]
+    check(all(b == {"allow_value": 1} for b in authz_bodies),
+          "CAST_EXTRA screen_record_authorize : {allow_value: 1}", str(authz_bodies))
+    rsp = by_cmd["rsp_odmf_key"][0]
+    check(rsp["msg"].get("msg_body") != "" and isinstance(rsp["msg"]["msg_body"], str),
+          "rsp_odmf_key : msg_body est une chaîne JSON")
+    params = json.loads(rsp["msg"]["msg_body"])
+    check(params.get("port") == 7236 and params.get("client_id") == 1
+          and params.get("server_ip") == "127.0.0.1"
+          and params.get("component_name") == "" and params.get("notifyKey") == ""
+          and params.get("privacyProtect") is False,
+          "CastParams : port 7236, client_id 1, server_ip, component/notifyKey vides",
+          json.dumps({k: v for k, v in params.items() if k != "odmf_auth_info"}))
+    try:
+        auth_obj = json.loads(params["odmf_auth_info"])
+        auth_ok = (auth_obj.get("public_key") == identity["public_key"]
+                   and auth_obj.get("id") == identity["id"])
+    except (ValueError, KeyError):
+        auth_ok = False
+    check(auth_ok, "odmf_auth_info = identité publiée (/tmp/oplus-cast-identity.json)")
+    pcctl = by_cmd["pc_control"][0]
+    check(pcctl["key"] == "pc_control" and pcctl["msg"].get("msg_cmd") == "pc_control"
+          and pcctl["msg"].get("msg_body") == "",
+          "pc_control : clé de premier rang (dispatch 60), CastMessage pc_control")
+    sync_item = by_cmd["pc_devicetype_supportodmf"][0]
+    check(sync_item["body"].get("device_type") == "Win"
+          and sync_item["body"].get("pc_support_odmf") is True
+          and sync_item["body"].get("audioPath") == 0,
+          "pc_devicetype_supportodmf : CastSync (device_type Win, audioPath REMOTE)")
+
+    section("screen_record_authorize reçu -> réponse unique allow_value=1")
+    allow1_before = sum(1 for i in cast_items(phone)
+                        if i["cmd"] == "screen_record_authorize"
+                        and isinstance(i["body"], dict)
+                        and i["body"].get("allow_value") == 1)
+    phone.send_phone_ability("screen_record_authorize", {"allow_value": 0})
+    await asyncio.sleep(0.05)
+    phone.send_phone_ability("screen_record_authorize", {"allow_value": 0})
+    await asyncio.sleep(0.3)
+    allow1_after = sum(1 for i in cast_items(phone)
+                       if i["cmd"] == "screen_record_authorize"
+                       and isinstance(i["body"], dict)
+                       and i["body"].get("allow_value") == 1)
+    check(allow1_after - allow1_before == 1,
+          "une seule réponse {allow_value: 1} (garde anti-boucle)",
+          f"avant={allow1_before} après={allow1_after}")
+
+    # -------------------------------------------------------------- publish
+    section("publish() bidirectionnel et événements")
+    n = await engine.publish("Oplus_MacConnect", {"key": "clipboard_data", "value": "hello"})
+    check(n == 1, "publish dict -> 1 destinataire", str(n))
+    ok = await wait_for(lambda: any(
+        topic == "Oplus_MacConnect" and payload.get("key") == "clipboard_data"
+        and payload.get("value") == "hello"
+        for topic, payload, _ in phone.databus), 2)
+    check(ok, "le téléphone reçoit la publication (topic Oplus_MacConnect)")
+    n = await engine.publish("Oplus_MacConnect", json.dumps({"key": "k2", "value": "v2"}))
+    check(n == 1 and await wait_for(lambda: any(
+        payload.get("key") == "k2" and payload.get("value") == "v2"
+        for topic, payload, _ in phone.databus if topic == "Oplus_MacConnect"), 2),
+        "publish chaîne JSON désérialisée")
+    n = await engine.publish("Oplus_MacConnect", {"key": "k3", "value": "v3"}, device_id=PHONE_ID)
+    check(n == 1, "publish filtré sur device_id connu -> 1", str(n))
+    n = await engine.publish("Oplus_MacConnect", {"key": "k4", "value": "v4"},
+                             device_id="DEADBEEF0000")
+    check(n == 0, "publish filtré sur device_id inconnu -> 0", str(n))
+
+    phone.send_dbs("Oplus_MacConnect", {"key": "batteryInfo",
+                                        "value": json.dumps({"batteryLevel": 77})})
+    ok = await wait_for(lambda: any(
+        name == "databus" and body.get("topic") == "Oplus_MacConnect"
+        and body.get("device_id") == PHONE_ID
+        and json.loads(body.get("msg", "{}")).get("key") == "batteryInfo"
+        for name, body in events), 2)
+    check(ok, "databus entrant -> on_event('databus', {topic, msg, device_id})")
+
+    # ---------------------------------------------------- recast phone_start_mirror
+    section("recast : phone_start_mirror reçu du téléphone")
+    rsp_before = sum(1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key")
+    phone.send_dbs("Oplus_MacConnect", {
+        "key": "phone_start_mirror",
+        "value": json.dumps({"deviceType": 1, "ip": "127.0.0.1"}),
+    })
+    ok_recast = await wait_for(lambda: sum(
+        1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key") >= rsp_before + 1, 5)
+    check(ok_recast, "phone_start_mirror déclenche une nouvelle séquence cast",
+          f"rsp={sum(1 for i in cast_items(phone) if i['cmd'] == 'rsp_odmf_key')}")
+    ok_recast_post = await wait_for(lambda: sum(
+        1 for i in cast_items(phone) if i["cmd"] == "resolution") >= 4, 5)
+    check(ok_recast_post, "extras post de la recast reçus")
+
+    # --------------------------------------------------------- remote_devices
+    section("appareils distants et cycle de vie")
+    remotes = engine.remote_devices()
+    target = next((d for d in remotes if d.get("deviceId") == PHONE_ID), None)
+    check(target is not None, "remote_devices contient le téléphone", str(remotes)[:160])
+    if target:
+        check(target.get("connected") is True and target.get("ip") == "127.0.0.1"
+              and target.get("deviceName") == "CPH2791"
+              and target["abilityInfo"].get("PhoneModel") == "CPH2791"
+              and target["abilityInfo"].get("Resolution") == "1272*2772",
+              "objet device : id/nom/ip/connecté/abilityInfo",
+              json.dumps(target))
+    check(any(name == "peer_info" for name, _ in events),
+          "événement peer_info émis")
+
+    await phone.close()
+    ok_lost = await wait_for(lambda: any(
+        name == "agent_lost" and body.get("deviceId") == PHONE_ID
+        for name, body in events), 2)
+    check(ok_lost, "fermeture session -> on_event('agent_lost', {deviceId})")
+    check(engine.remote_devices() == [], "remote_devices vidé après perte")
+
+    await engine.stop()
+    section("arrêt")
+    check(True, "engine.stop() sans exception")
+    check(not await can_connect(chan_port, 0.5), "canal PORT-REQUEST fermé à l'arrêt")
+
+    # ---------------------------------- second moteur : conflit + mode fenêtre
+    section("mirage + has_conflict (second moteur)")
+    os.environ["CAST_MIRAGE_COMPONENT"] = "com.test.app"
+    os.environ["CAST_EXTRA_POST_DELAY"] = "0.05"
+    logs2: list[str] = []
+    engine2 = DspEngine(device_id=ENGINE_ID, device_name="DeepPurple",
+                        device_type=6, local_ip="127.0.0.1",
+                        identity_path=identity_path,
+                        log=logs2.append,
+                        on_event=lambda e, b: None)
+    await engine2.start()
+    phone2 = FakePhone(device_id="B2C3D4E5F607", name="CPH2791", has_conflict=True)
+    info2 = await phone2.scp_handshake(engine2.ports["scp"])
+    check(info2.get("sync_secure_ok"), "SCP (2e moteur) : SYNC_SECURE")
+    epi2 = await phone2.epi_connect(engine2.ports["epi"][0])
+    check(epi2.get("auth_ok"), "EPI (2e moteur) : auth ksc")
+    phone2.send_dbs(None, {
+        "sub": [{"dbs_topic_name": "Oplus_Cast", "dbs_topic_tag": 0}],
+        "pub": [{"dbs_topic_name": "Oplus_Cast", "dbs_topic_tag": 0}],
+    }, kind="msg_topic_sync")
+    ok2 = await wait_for(lambda: (
+        sum(1 for i in cast_items(phone2) if i["cmd"] == "mirage_start") >= 1
+        and sum(1 for i in cast_items(phone2) if i["cmd"] == "screen_record_authorize") >= 2
+    ), 6)
+    items2 = cast_items(phone2)
+    cmds2 = [i["cmd"] for i in items2]
+    check(ok2, "séquence cast en conflit + mirage reçue", str(cmds2))
+    check(cmds2[:7] == ["pc_devicetype_supportodmf", "process_cast_conflict",
+                        "resolution", "screen_record_authorize", "rsp_odmf_key",
+                        "pc_control", "mirage_start"],
+          "conflit : process_cast_conflict -> … -> mirage_start", str(cmds2[:8]))
+    by2 = {}
+    for item in items2:
+        by2.setdefault(item["cmd"], []).append(item)
+    conflict_body = by2["process_cast_conflict"][0]["body"]
+    check(conflict_body.get("castComponent") == "com.test.app"
+          and conflict_body.get("device_type") == "Win",
+          "process_cast_conflict : CastSync castComponent=component_name")
+    params2 = json.loads(by2["rsp_odmf_key"][0]["msg"]["msg_body"])
+    check(params2.get("component_name") == "com.test.app"
+          and by2["pc_devicetype_supportodmf"][0]["body"].get("castComponent")
+          == "com.test.app",
+          "mode fenêtre : component_name/castComponent = CAST_MIRAGE_COMPONENT")
+    check(by2["mirage_start"][0]["msg"].get("msg_cmd") == "mirage_start"
+          and by2["mirage_start"][0]["key"] == "mirage_start",
+          "mirage_start : clé de premier rang (dispatch 6)")
+    await phone2.close()
+    await engine2.stop()
+    return report()
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(run()))
