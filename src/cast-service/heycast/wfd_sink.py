@@ -145,6 +145,9 @@ class WfdSink:
         self._pending_rtp: list[bytes] = []
         self._branch = None
         self._audio_branch = None
+        self._audio_queue = None
+        self._audio_pad = None
+        self._audio_name = ""
         self._codec = ""
         self.audio_enabled = os.environ.get("WFD_SINK_AUDIO", "1") != "0"
         self._width = 0
@@ -461,11 +464,22 @@ class WfdSink:
         self.log(f"[wfd] branche {codec} montée ({branch.element.get_name()})")
 
     def _attach_audio_pad(self, pad, name: str) -> None:
-        """Pad audio du TS (AAC-ADTS, `audio/mpeg`) -> faad -> autoaudiosink."""
-        if self._audio_branch is not None:
+        """Pad audio du TS (AAC-ADTS, `audio/mpeg`) -> queue ; la branche sink
+        audio n'est montée qu'après le preroll vidéo, sinon un sink ajouté
+        pendant le preroll laisse tsdemux bloqué sur le premier buffer."""
+        if self._audio_pad is not None:
             return
         if not self.audio_enabled:
             self.log(f"[wfd] pad audio ignoré (WFD_SINK_AUDIO=0) : {name}")
+            return
+        result = pad.link(self._audio_queue.get_static_pad("sink"))
+        if result != Gst.PadLinkReturn.OK:
+            self.log(f"[wfd] ERREUR liaison pad audio {name}: {result}")
+            return
+        self._audio_pad, self._audio_name = pad, name
+
+    def _mount_audio_branch(self) -> None:
+        if self._audio_pad is None or self._audio_branch is not None:
             return
         desc = ("fakesink sync=false" if self.sink == "fake"
                 else "faad ! audioconvert ! audioresample ! autoaudiosink")
@@ -474,14 +488,16 @@ class WfdSink:
             branch.set_name("audio-aac")
             self._pipeline.add(branch)
             branch.sync_state_with_parent()
-            result = pad.link(branch.get_static_pad("sink"))
+            result = self._audio_queue.get_static_pad("src").link(
+                branch.get_static_pad("sink"))
             if result != Gst.PadLinkReturn.OK:
                 raise RuntimeError(f"liaison audio refusée: {result}")
         except Exception as exc:                           # noqa: BLE001
-            self.log(f"[wfd] ERREUR branche audio {name}: {exc!r}")
+            self.errors.append(f"audio: {exc!r}")
+            self.log(f"[wfd] ERREUR branche audio {self._audio_name}: {exc!r}")
             return
         self._audio_branch = branch
-        self.log(f"[wfd] branche audio montée ({name} : {desc})")
+        self.log(f"[wfd] branche audio montée ({self._audio_name} : {desc})")
 
     def _on_decoded(self, pad, info, user_data=None):
         self.frames += 1
@@ -512,6 +528,11 @@ class WfdSink:
                     f"caps=\"{caps}\" ! rtpmp2tdepay name=depay "
                     "! tsdemux name=demux")
         self._pipeline = Gst.parse_launch(desc)
+        if self.audio_enabled:
+            self._audio_queue = Gst.ElementFactory.make("queue", "audioq")
+            self._audio_queue.set_property("max-size-buffers", 400)
+            self._audio_queue.set_property("leaky", 2)
+            self._pipeline.add(self._audio_queue)
         if self.transport_mode == "tcp":
             self._appsrc = self._pipeline.get_by_name("src")
         demux = self._pipeline.get_by_name("demux")
@@ -562,6 +583,8 @@ class WfdSink:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._drain_bus()
+            if self.frames >= 1:
+                self._mount_audio_branch()
             if self.frames >= max(1, until_frames) or self.errors:
                 break
             await asyncio.sleep(0.1)
