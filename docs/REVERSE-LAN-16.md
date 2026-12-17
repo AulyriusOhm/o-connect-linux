@@ -934,6 +934,50 @@ wlan0↔eth0.
 
 ---
 
+### 6.7 Capture réelle (14:06:37, dsp-service.log) : le datagramme UDP 194 o. est un `SERVICE-PUBLISH`
+
+Payload exact (décodé depuis `dsp-service.log` l. 786, `head=`/`hex=` après redémarrage
+14:05:48 avec le logging de pc-run) :
+
+```
+SERVICE-PUBLISH * HTTP/1.1\r\n
+MAN: "sdp/1"\r\n
+NS: 4\r\n
+DSP: 10150\r\n
+CSP: 0\r\n
+PDID: AA0000000003\r\n
+DT: 8\r\n
+DN: \r\n
+VIRTUAL_IP: \r\n
+TS: 1797512796389\r\n
+NSDATA: YbN04OIvAiMACBU0kxIAEQIAAAAAsAAAAAAAAAAAAAABgBA\r\n
+\r\n
+```
+
+- Ce n'est donc **ni un `QUERY` ni un `ANNOUNCE` du chemin `LanDiscover`** : c'est un paquet
+  du **second étage SDP de `libcpkit.so`** (Rust `discoveryService`/`publishService`,
+  `jni_sdp`/`jni_fusion_discovery`), méthode `SERVICE-PUBLISH` (variantes `SERVICE-QUERY`,
+  `SERVICE-ACK` dans les strings). Il publie un **service** identifié par `NS` = `4`
+  (et non le `NS: scp.device` du chemin découverte legacy), avec un `NSDATA` base64 de
+  35 octets = `61 b3 74 e0 e2 2f 02 23 00 08 15 34 93 12 00 11 02 00 00 00 00 b0 00 00 00
+  00 00 00 00 00 00 01 80 10` (contient le PDID `AA0000000003` précédé de `0x61`).
+  `TS` = 2026-12-17 14:06:36.389 (epoch ms).
+- Le téléphone (`DT: 8`, `PDID: AA0000000003`, `DN` vide, `VIRTUAL_IP` vide, `DSP: 10150`)
+  émet donc maintenant son **advertisement de service PTC** sur eth0 : c'est le signe que
+  le patch transport/eth0 fonctionne aussi pour l'étage natif.
+- **Ce paquet n'appelle pas de réponse** : c'est un publish (push) qu'un client
+  `discoveryService` écoute ; le PC peut l'ignorer (ou au mieux le classer `SERVICE-PUBLISH`
+  pour ne pas le logguer « méthode non traitée »). Il ne remplace pas le `QUERY`
+  `scp.device` du §6.2 : **aucun `QUERY * HTTP/1.1` n'a encore été émis par le téléphone**,
+  donc aucun client de découverte PTC (`startDiscovery`/`startGlobalDeviceDiscovery` plan
+  LAN) n'est actif — cohérent avec §6.5 (la page 添加新设备 16.0.33 est ONet, pas PTC).
+- Piste alternative à tester si MyDevices ne déclenche pas le plan LAN : la découverte du
+  second étage (`FusionProvider.discoveryService(serviceId, ...)`) consiste à envoyer un
+  `SERVICE-QUERY` pour le service `NS` et à attendre `SERVICE-PUBLISH`/`SERVICE-ACK` d'un
+  pair. Le service publié par le téléphone (`NS: 4`) est le candidat à imiter côté PC
+  (émettre un `SERVICE-PUBLISH` `NS: 4` avec `DT: 6`, `DN: DeepPurple`, `PDID`, `DSP`,
+  `CSP`). Non vérifié (aucun `SERVICE-QUERY` observé pour l'instant).
+
 ## 7. Index des références
 
 - AccessoryFramework (GSI, décompilé `/tmp/decomp/af/sources`) : `up/d.java` (LanDiscover),
