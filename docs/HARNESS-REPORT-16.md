@@ -2,7 +2,7 @@
 
 Portage 1:1 : le **main process officiel** (`official/asar/background.js`, 10 408 627 o,
 8 628 779 caractères, 1 557 modules webpack, non modifié) est exécuté par Electron 26.6.10
-sous Linux après **4 micro-patchs** sur la **copie** `harness/app/resources/app/background.js`
+sous Linux après **5 micro-patchs** sur la **copie** `harness/app/resources/app/background.js`
 (`verify.js` prouve que la copie = officiel + patchs uniquement, sha256(16) `bb14ce96a17f73da`).
 
 **Résultat : les deux fenêtres s'ouvrent et chargent l'UI officielle.**
@@ -50,9 +50,10 @@ s'il manque (jamais commité).
 | **P04** | `getDspUrl/getRcUrl/getCastUrl()` | 4 | seuls `\\.\pipe\*` (win) et `/tmp/oplus-*-ipc` (mac) → `undefined` sur linux → `http.request` sans `socketPath` = `localhost:80` (`ECONNREFUSED ::1:80`). Ajout `\|"linux"===process.platform` sur les 3 (transport socket Unix déjà géré) | S | **résolu** |
 | **P05** | `CastManager.getDevProcessPath/getProdProcessPath()` | 83 | `""` sur linux → `spawn("")` ENOENT, cast impossible. Branches linux → `harness/app/app_process/cast_service/phoneCast.exe` (lanceur `exec python3 -m main "$@"` dans `src/cast-service`) | S | **résolu** (lanceur testé : cast-service démarre, sockets `/tmp/oplus-cast-ipc` + `/tmp/oplus-cast-event` en écoute) |
 | **P06** | `WsClientManager.initNetworkListener()` | 878/`WsClientManager` | `setTimeout(…,0)` avant `initLog()` : `i.logger` est `null` au boot → `TypeError: Cannot read properties of null (reading 'info')` **non capturé** (Electron afficherait sa boîte d'erreur). Garde `i.logger&&i.logger.info(…)` | S | **résolu** |
+| **P07** | `handleNotificationInit()` | 878/`databusManager` | bug officiel 16.0.33 : appelle `Object(c.getLoclIp)()` alors que le module 15 n'exporte plus `getLoclIp` → `TypeError: Object(...) is not a function` (rejet non géré) dès `on_dbs_status_result`. Garde `"function"==typeof c.getLoclIp&&await Object(c.getLoclIp)()` | S | **résolu** |
 
-Vérification : `node harness/patches/apply.js` → 4 APPLY (idempotent : SKIP ensuite) ;
-`node harness/patches/verify.js` → `REVERT … occurrences=1` ×4, sha256 identiques →
+Vérification : `node harness/patches/apply.js` → 5 APPLY (idempotent : SKIP ensuite) ;
+`node harness/patches/verify.js` → `REVERT … occurrences=1` ×5, sha256 identiques →
 `OK: copy == official + patches only`.
 
 Notes :
@@ -69,7 +70,7 @@ Notes :
 | Chemin | Rôle |
 |---|---|
 | `harness/reset.sh` | **déplacé** depuis `harness/patches/reset.sh` ; chemins locaux (`official/asar`, Wine `O+Connect`), idempotent : copie l'asar, `index.node` (trace), `assets/`, réécrit `main=harness-main.js`, copie `harness-main.js`, crée `harness/app/app_process/cast_service/phoneCast.exe` (bash → `cd …/src/cast-service && exec python3 -m main "$@"`), applique + vérifie les patchs. |
-| `harness/patches/patches.js` | P01, P04, P05, P06 (ci-dessus). |
+| `harness/patches/patches.js` | P01, P04, P05, P06, P07 (ci-dessus). |
 | `harness/patches/apply.js` / `verify.js` | inchangés (idempotence + preuve copie = officiel + patchs). |
 | `harness/harness-main.js` | intercepte `Module._extensions['.node']` **et** `process.dlopen` (16.0.33 utilise `dlopen`) : `index.node` → `harness/shims/neon-bridge/index.js` si présent, sinon `harness/stubs/neon-bridge/index.js` (Proxy journalisant) ; `network-interface.node` → `harness/shims/network-interface.js` / `harness/stubs/network-interface.js` / proxy ; spawne `python3 -m main` dans `src/dsp-service` (log `harness/logs/dsp-service.log`) si `src/dsp-service/main.py` existe, sinon repli `harness/stubs/dsp-stub.js` ; trace et **tue** tous les enfants spawnés à la sortie ; logs `[HARNESS]`, captures, auto-exit. |
 | `harness/run.sh` | borné : `timeout` dur, auto-exit, `pkill` Electron avant/après, purge des sockets `/tmp/oplus-{dsp,cast}-{ipc,event}`, arrêt des `python3 -m main` dont le cwd est dans **ce** worktree (`src/cast-service|src/dsp-service`), `--no-sandbox` par défaut. |
@@ -89,8 +90,9 @@ APPLY P01-getAppExePath-linux -> background.js
 APPLY P04-ipc-socket-paths-linux -> background.js
 APPLY P05-phonecast-service-linux -> background.js
 APPLY P06-network-listener-logger-guard -> background.js
-4 patch(es) applied, 0 skipped
-REVERT … occurrences=1 (×4)
+APPLY P07-notification-init-getloclip-guard -> background.js
+5 patch(es) applied, 0 skipped
+REVERT … occurrences=1 (×5)
 official sha256(16) = bb14ce96a17f73da len=8628779
 reverted sha256(16) = bb14ce96a17f73da len=8628779
 OK: copy == official + patches only
