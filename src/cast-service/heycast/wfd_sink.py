@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import socket
 import sys
 import time
@@ -683,10 +684,15 @@ def main() -> int:
     parser.add_argument("--request-idr", type=float, default=0.0, metavar="SEC",
                         help="envoie SET_PARAMETER wfd_idr_request toutes les N s "
                              "(0 = jamais)")
-    parser.add_argument("--audio", default="auto",
+    parser.add_argument("--audio", default=None,
                         choices=("auto", "fake", "none"),
-                        help="piste AAC (auto=autoaudiosink, fake=fakesink, none=ignorée)")
+                        help="piste AAC (auto=pulsesink/pipewiresink/autoaudiosink, "
+                             "fake=fakesink, none=ignorée ; défaut: WFD_SINK_AUDIO=0 "
+                             "-> none, sinon auto)")
     args = parser.parse_args()
+    if args.audio is None:
+        args.audio = ("none" if os.environ.get("WFD_SINK_AUDIO", "1").strip() == "0"
+                      else "auto")
     return asyncio.run(_amain(args))
 
 

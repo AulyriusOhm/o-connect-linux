@@ -122,7 +122,8 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
   NOP sur ce `cbz` (APK castfix, offset 10727796) force le préfixe CSD aux IDR.
 * **Audio AAC** : le sink monte aussi la piste AAC-ADTS (PID 0x1100) :
   `aacparse ! avdec_aac ! audioconvert ! audioresample ! <sink>` (`--audio auto|fake|none`,
-  gain par défaut `pulsesink`/`pipewiresink`/`autoaudiosink`, `fakesink` en `--sink fake`).
+  gain par défaut `pulsesink`/`pipewiresink`/`autoaudiosink`, `fakesink` en `--sink fake` ;
+  `WFD_SINK_AUDIO=0` dans l'env du spawn équivaut à `--audio none`).
   Sinks ajoutés dynamiquement (`pad-added`) sur pipeline déjà PLAYING : `async=false`
   obligatoire (dans `media.pipeline.build_elementary_branch` et `build_audio_branch`),
   sinon le préroll d'un second pad bloque le muxage (`tsdemux` stall).
