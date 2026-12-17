@@ -14,6 +14,41 @@ session.py    GstMediaSession(MediaSession) : GStreamer isolé dans un thread GL
 selftest.py   preuve autonome : émetteur local -> GstMediaSession, sans téléphone
 ```
 
+## Runtime GStreamer sur l'hôte (sans root)
+
+L'hôte fournit `gst-launch-1.0`/`gst-inspect-1.0` (GStreamer 1.28.2) et
+`python3-gi`, mais il manque deux choses au plan média :
+
+* le typelib **`GstWebRTC-1.0`** (`gir1.2-gst-plugins-bad-1.0`) — sans lui
+  `gi.require_version("GstWebRTC", "1.0")` échoue sur
+  « Namespace GstWebRTC not available » ;
+* le plugin **`nice`** (`gstreamer1.0-nice`, `libgstnice.so`) — sans lui
+  `webrtcbin` émet sur le bus « libnice elements are not available » et ne
+  produit jamais d'offre/réponse (le paquet `libnice10` seul ne suffit pas).
+
+Les deux s'installent sans root dans un prefix local via `apt-get download` +
+`dpkg-deb -x` :
+
+```
+tools/oc_gst_bootstrap.sh          # prefix par défaut : ~/.local/share/oconnect/gst-sysroot
+source scripts/oc_gst_env.sh       # exporte GI_TYPELIB_PATH, GST_PLUGIN_PATH, LD_LIBRARY_PATH
+```
+
+`tools/oc_gst_bootstrap.sh` est idempotent : il ne télécharge que les typelibs
+(absents du système **et** du prefix) et les paquets des éléments manquants
+(`rtph265depay`, `h265parse`, `libde265dec`, `openh264dec`, `webrtcbin`,
+`rtpvp8/9depay`, `vp8dec`/`vp9dec`, `rtpopusdepay`/`rtpopuspay`, `opusdec`,
+`opusenc`, `qtdemux`, `glimagesink`, `waylandsink`, `nicesrc`…). Le prefix est
+surchargeable par `OC_GST_PREFIX` (hors dépôt). `scripts/oc_gst_env.sh` lance le
+bootstrap lui-même si `GstWebRTC-1.0.typelib` manque dans le prefix.
+
+Vérification :
+
+```
+cd src/cast-service
+bash -c 'source ../../scripts/oc_gst_env.sh && python3 media/selftest.py'
+```
+
 ## Import
 
 Paquet implicite (aucun `__init__.py`) : `src/cast-service` doit être dans
@@ -118,11 +153,17 @@ webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun
 ## Autotest
 
 ```
+source scripts/oc_gst_env.sh
 python3 src/cast-service/media/selftest.py --duration 10
 python3 src/cast-service/media/selftest.py --sink fake
 python3 src/cast-service/media/selftest.py --codec h264 \
-    --source .../captures/app_miroir_20261110_1435.mp4
+    --source .../captures/odmf_flux_10nov_1401_49trames.mp4
 ```
+
+Sans `--source`, la capture est prise dans `$OCONNECT_MEDIA_CAPTURE`, sinon
+cherchée dans `captures/` du dépôt puis dans les répertoires de captures connus
+(`flux_20261111_live.mp4` pour H265, `odmf_flux_10nov_*.mp4` pour H264) ;
+l'absence de capture est signalée explicitement.
 
 Deux `webrtcbin` dans le même processus : l'émetteur (`filesrc ! qtdemux !
 h26Xparse ! rtph26Xpay`, audio d'appoint `audiotestsrc ! opusenc ! rtpopuspay`)

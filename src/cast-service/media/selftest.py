@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -39,9 +40,39 @@ from media import quality, sdp as sdp_tools  # noqa: E402
 from media.base import IceCandidate, MediaStats, SdpDescription  # noqa: E402
 from media.session import GstMediaSession  # noqa: E402
 
-DEFAULT_SOURCE = "/home/user/Documents/local/oconnect-linux/captures/flux_20261111_live.mp4"
 DEFAULT_WIDTH = 1272
 DEFAULT_HEIGHT = 2772
+
+CAPTURE_ENV = "OCONNECT_MEDIA_CAPTURE"
+CAPTURE_DIRS = (
+    Path(__file__).resolve().parents[3] / "captures",
+    Path("/home/user/Documents/perso/developpement/oconnect-linux/captures"),
+    Path("/home/user/Documents/local/oconnect-linux/captures"),
+)
+CAPTURE_FILES = {
+    "h265": ("flux_20261111_live.mp4", "flux_20261111_30s_light.mp4"),
+    "h264": (
+        "odmf_flux_10nov_1401_49trames.mp4",
+        "odmf_flux_10nov_1358_61trames.mp4",
+        "preuve_miroir_10nov.mp4",
+    ),
+}
+
+
+def default_source(codec: str) -> str:
+    """Capture du téléphone : $OCONNECT_MEDIA_CAPTURE, sinon les captures connues."""
+    override = os.environ.get(CAPTURE_ENV)
+    if override:
+        return override
+    for directory in CAPTURE_DIRS:
+        for name in CAPTURE_FILES[codec]:
+            candidate = directory / name
+            if candidate.is_file():
+                return str(candidate)
+    raise SystemExit(
+        "aucune capture %s trouvée (cherché %s) : passer --source ou définir %s"
+        % (codec, [str(d) for d in CAPTURE_DIRS], CAPTURE_ENV)
+    )
 
 
 class Sender:
@@ -351,7 +382,7 @@ async def amain(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Autotest du plan média (sans téléphone)")
-    parser.add_argument("--source", default=DEFAULT_SOURCE)
+    parser.add_argument("--source", default=None)
     parser.add_argument("--codec", choices=("h265", "h264"), default="h265")
     parser.add_argument("--duration", type=float, default=6.0)
     parser.add_argument("--sink", default="auto", choices=("auto", "gl", "wayland", "fake"))
@@ -359,6 +390,8 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=DEFAULT_HEIGHT)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
+    if args.source is None:
+        args.source = default_source(args.codec)
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
