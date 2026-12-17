@@ -328,6 +328,38 @@ async def check_signaling() -> None:
     await server.stop()
     await asyncio.sleep(0.05)
 
+    # Sans /start_mirror (cast-service permanent, téléphone qui se connecte après
+    # rsp_odmf_key) : aucun SET_PARAMETER 0x0, aucun crash.
+    section("(c) sans /start_mirror — pas de SET_PARAMETER 0x0")
+    factory2 = FakeMediaFactory()
+    server2 = SignalingServer(factory=factory2,
+                              cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                              identity=Identity.generate(), events=RecordingEvents(),
+                              log=lambda message: None)
+    port2 = await server2.start()
+    video2 = PhoneSocket(Identity.generate(), port2, "12345678")
+    audio2 = PhoneSocket(Identity.generate(), port2, "0000000123456")
+    await video2.open()
+    await audio2.open()
+    await video2.authenticate(server2.identity, Identity.generate())
+    await audio2.authenticate(server2.identity, Identity.generate())
+    await video2.pair()
+    await audio2.pair()
+    await video2.drain(0.3)
+    broadcasts = [commands.parse(body["data"]["msg"])
+                  for _, body in video2.transcript
+                  if body.get("cmd") == "customBroadcast"]
+    target_zero = [b for b in broadcasts
+                   if commands.name(b) == "SET_PARAMETER" and b.get("width") == 0]
+    check(not target_zero, "aucune cible /start_mirror : aucun SET_PARAMETER 0x0",
+          str(target_zero[:1]))
+    check("create_offer" in [call[0] for call in factory2.last().calls],
+          "sans /start_mirror : la session média offre quand même (pas de crash)")
+    video2.close()
+    audio2.close()
+    await server2.stop()
+    await asyncio.sleep(0.05)
+
 
 def check_commands() -> None:
     section("(c) COMMAND — corps JSON exacts de la spec")

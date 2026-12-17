@@ -397,6 +397,15 @@ class CastSession:
 
     def send_set_parameter(self, why: str = "") -> None:
         target = self.server.cfg
+        if target.width <= 0 or target.height <= 0:
+            # Sans /start_mirror, ne pas envoyer SET_PARAMETER 0x0 au téléphone
+            # (CAST_DEFAULT_WIDTH/HEIGHT ou /start_mirror donnent la cible).
+            if not getattr(self, "_set_parameter_skipped", False):
+                self._set_parameter_skipped = True
+                self.log(f"SET_PARAMETER non envoyé : résolution inconnue "
+                         f"({target.width}x{target.height}) ({why}) — "
+                         f"/start_mirror ou CAST_DEFAULT_WIDTH/HEIGHT")
+            return
         self.send(commands.set_parameter(target.width, target.height, target.fps,
                                          target.rotates_with_content,
                                          target.fold_rotates_with_content))

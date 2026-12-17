@@ -53,6 +53,12 @@ MEDIA_SINK = os.environ.get("CAST_MEDIA_SINK", "auto")
 # (§4.7 : 60/90/120). Le plan de contrôle n'a pas cette sonde : 60 est le plancher
 # prouvé de la table, et `/start_mirror` ne transporte aucun fps (§4.3).
 DEFAULT_FPS = int(os.environ.get("CAST_DEFAULT_FPS", "60"))
+# Cible de `SET_PARAMETER` et de la plage de débit quand `/start_mirror` n'a pas été
+# appelé avant la connexion du téléphone (cast-service permanent + téléphone qui se
+# connecte directement après `rsp_odmf_key`). 0 = comportement historique (aucune
+# cible : `SET_PARAMETER` n'est pas émis).
+DEFAULT_WIDTH = int(os.environ.get("CAST_DEFAULT_WIDTH", "0"))
+DEFAULT_HEIGHT = int(os.environ.get("CAST_DEFAULT_HEIGHT", "0"))
 # §4.2 : les clés sont prouvées, les valeurs par défaut ne le sont pas.
 ROTATES_WITH_CONTENT = os.environ.get("CAST_ROTATES_WITH_CONTENT", "1") != "0"
 FOLD_ROTATES_WITH_CONTENT = os.environ.get("CAST_FOLD_ROTATES_WITH_CONTENT", "0") != "0"
@@ -89,6 +95,8 @@ def build_config() -> ControlConfig:
         sink_ota=SINK_OTA,
         sink_version=SINK_VERSION,
         fps=DEFAULT_FPS,
+        width=DEFAULT_WIDTH,
+        height=DEFAULT_HEIGHT,
         rotates_with_content=ROTATES_WITH_CONTENT,
         fold_rotates_with_content=FOLD_ROTATES_WITH_CONTENT,
         hardware_acceleration=HARDWARE_ACCELERATION,
