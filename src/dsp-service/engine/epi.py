@@ -140,6 +140,7 @@ class EpiSession:
         self.capex_probed = False
         self.cast = cast_mod.CastState()
         self.autostart_done = False
+        self.cast_sub_retriggered = False
         self.hb_task: Optional[asyncio.Task] = None
         self.closed = False
 
@@ -568,13 +569,21 @@ class EpiServer:
                 return
         kind = outer.get("dbs_msg_type")
         if kind == "msg_topic_sync" or (
-                isinstance(body, dict) and "sub" in body and "pub" in body):
-            subs = [t.get("dbs_topic_name") for t in (body.get("sub") or [])]
-            pubs = [t.get("dbs_topic_name") for t in (body.get("pub") or [])]
+                isinstance(body, dict) and isinstance(body.get("sub"), list)):
+            subs = [t.get("dbs_topic_name") for t in (body.get("sub") or [])
+                    if isinstance(t, dict)]
+            pubs = [t.get("dbs_topic_name") for t in (body.get("pub") or [])
+                    if isinstance(t, dict)]
             session.phone_sub = [t for t in subs if t]
             session.phone_pub = [t for t in pubs if t]
-            session.log(f"téléphone : abonné à {len(subs)} topics, publie sur "
-                        f"{len(pubs)} ({', '.join(session.phone_pub)})")
+            session.log(f"téléphone : abonné à {len(session.phone_sub)} topics "
+                        f"({', '.join(session.phone_sub)}), publie sur "
+                        f"{len(session.phone_pub)} ({', '.join(session.phone_pub)})")
+            if (TOPIC_CAST in session.phone_sub and session.autostart_done
+                    and not session.cast_sub_retriggered
+                    and self.on_cast_trigger is not None):
+                session.cast_sub_retriggered = True
+                self.on_cast_trigger(session, "abonnement Oplus_Cast")
             return
         if isinstance(body, dict) and body.get("key") is not None:
             topic = ((outer.get("dbs_msg_topic") or {}).get("dbs_topic_name") or "")
