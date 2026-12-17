@@ -111,15 +111,29 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
   `fakesink` sans affichage via `media.pipeline.sink_chain`). CSeq base 1000,
   `--connect-timeout` pour un sink pré-armé (retry TCP, jamais de connect+close),
   `--video-format`/`--audio-codecs` règlent les capacités annoncées en M2.
+* **Preuve hors ligne que le flux réel décode avec SPS/PPS** : ES réel extrait de
+  `/tmp/wfd_stream.ts` (PID 0x1011 : 1 IDR + 9 slices = 1 image 1280x720 à ~0,3 fps
+  en TCG) + SPS/PPS Baseline injectés (`67 42 c0 20 8c 68 05 00 5b a0 1e 11 08 d4` /
+  `68 ce 3c 80`, IDR `65 b8 00 04…` identique à celui du tél) →
+  `tsdemux → build_elementary_branch("H264","fake")` (vah264dec matériel) décode
+  **4 buffers 1280x720** ; `avdec_h264`/`openh264dec`/`vah264dec` acceptent tous.
+  Côté tél `Converter::initEncoder` (0x94150–0x94194) : `AMediaCodec_configure` OK →
+  `cbz w21, 0x941d4` saute le flag `[Converter+0x88]` « prepend SPS/PPS manuel » ;
+  NOP sur ce `cbz` (APK castfix, offset 10727796) force le préfixe CSD aux IDR.
+* `src/cast-service/heycast/ts_inspect.py` : inspecte une capture MPEG-TS
+  (`python3 src/cast-service/heycast/ts_inspect.py /tmp/wfd_stream.ts --decode`) :
+  PMT/flux (H264/H265/AAC), comptage NAL (IDR/slice/SPS/PPS), présence SPS/PPS,
+  décodage par la branche du sink (frames + résolution + décodeur).
 * `src/cast-service/heycast/wfd_source.py` — faux source WFD local pour les tests
   (pilote tout : `OPTIONS`, `GET_PARAMETER` noms, `SET_PARAMETER` négocié + URL +
   `Rotation: 0`, trigger `wfd_trigger_method: SETUP`, répond `454` à tout
-  `GET_PARAMETER`/`SET_PARAMETER` du sink, RTP/MP2T d'une capture H.265).
-* `src/cast-service/heycast/selftest.py` — **15/15** : ordre exact du source réel,
-  capacités sink complètes en M2 (dont `wfd_content_protection: none`,
-  `osc_rotates_with_content: true`), pas de Session en M1/M2, CSeq ≥ 1000, aucun
-  GET_PARAMETER/SET_PARAMETER du sink, SETUP client_port = port UDP du sink,
-  H.265 1272x2772 décodé.
+  `GET_PARAMETER`/`SET_PARAMETER` du sink, RTP/MP2T d'une capture H.265, modes UDP
+  et TCP interleaved).
+* `src/cast-service/heycast/selftest.py` — **31/31** (transports UDP et TCP
+  interleaved) : ordre exact du source réel, capacités sink complètes en M2 (dont
+  `wfd_content_protection: none`, `osc_rotates_with_content: true`), pas de Session
+  en M1/M2, CSeq ≥ 1000, aucun GET_PARAMETER/SET_PARAMETER/TEARDOWN du sink,
+  `SETUP client_port` / `interleaved`, H.265 1272x2772 décodé.
 
 Usage contre le vrai téléphone (dès que 7236 écoute sur le tél) :
 
