@@ -67,6 +67,8 @@ export CAST_SERVER_IP="$HOST_IP"
 export CAST_SIGNALING_HOST="0.0.0.0"
 export CAST_SIGNALING_PORT="${CAST_SIGNALING_PORT:-7236}"
 export DISPLAY="${DISPLAY:-:0}"
+# GStreamer GL : fenêtre X11 réelle pour glimagesink (sinon backend Wayland/EGL invisible pour xwininfo)
+export GST_GL_WINDOW="${GST_GL_WINDOW:-x11}"
 
 mkdir -p "$LOG_DIR"
 ELECTRON="$ROOT/node_modules/.bin/electron"
