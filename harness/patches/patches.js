@@ -1,19 +1,12 @@
-// HARNESS ONLY - the patch list mirrored in docs/HARNESS-REPORT.md.
-// find/replace are exact byte substrings of official/asar/background.js (minified, 8 lines).
+// HARNESS ONLY - the patch list mirrored in docs/HARNESS-REPORT-16.md.
+// find/replace are exact byte substrings of official/asar/background.js (version 16.0.33, minified).
 const patches = [
   {
     id: 'P01-getAppExePath-linux',
     file: 'background.js',
-    note: 'app.getAppExePath() has win32/darwin branches only -> returns undefined on linux -> path.dirname(undefined) crash at module init.',
-    find: 'getAppExePath(){try{const e=a.app.getPath("exe"),t=r.a.dirname(e);if("win32"===process.platform)return t;if("darwin"===process.platform)return r.a.dirname(t)}catch(e){return""}}',
-    replace: 'getAppExePath(){try{const e=a.app.getPath("exe"),t=r.a.dirname(e);if("win32"===process.platform)return t;if("darwin"===process.platform)return r.a.dirname(t);if("linux"===process.platform)return t}catch(e){return""}}',
-  },
-  {
-    id: 'P03-listener-manager-stack-probe',
-    file: 'background.js',
-    note: 'Diagnostic only: the app logs "[ListenerManager] Invalid parameters" with an undefined event; add the stack so the faulty registration site is identifiable.',
-    find: 'return console.error("[ListenerManager] Invalid parameters:",{emitter:t,event:n,handler:a}),()=>{}',
-    replace: 'return console.error("[ListenerManager] Invalid parameters:",{emitter:t,event:n,handler:a,stack:new Error().stack}),()=>{}',
+    note: 'getAppExePath() has win32/darwin branches only -> returns undefined on linux -> path.dirname(undefined) crash at module init.',
+    find: 'getAppExePath(){try{const e=a.app.getPath("exe"),t=o.a.dirname(e);if("win32"===process.platform)return t;if("darwin"===process.platform)return o.a.dirname(t)}catch(e){return""}}',
+    replace: 'getAppExePath(){try{const e=a.app.getPath("exe"),t=o.a.dirname(e);if("win32"===process.platform)return t;if("darwin"===process.platform)return o.a.dirname(t);if("linux"===process.platform)return t}catch(e){return""}}',
   },
   {
     id: 'P04-ipc-socket-paths-linux',
@@ -23,18 +16,18 @@ const patches = [
     replace: 'getDspUrl(){return "darwin"===process.platform||"linux"===process.platform?"/tmp/oplus-dsp-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\dspipc`:void 0}getRcUrl(){return "darwin"===process.platform||"linux"===process.platform?"/tmp/dsprc-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\dsprcipc`:void 0}getCastUrl(){return "darwin"===process.platform||"linux"===process.platform?"/tmp/oplus-cast-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\castipc`:void 0}',
   },
   {
-    id: 'P05-phonecast-stub-linux',
+    id: 'P05-phonecast-service-linux',
     file: 'background.js',
-    note: 'CastManager.getDevProcessPath/getProdProcessPath return "" when the platform is neither darwin nor win32, so spawn("") throws ENOENT and the cast never starts. On linux both point at harness/app/app_process/phoneCast.exe, the shebang stub that logs argv and exits 0.',
-    find: 'getDevProcessPath(){return s.a.isMac()?_.a.resolve(__dirname,`../../cast-service/output/${this.fileName}.app/Contents/MacOS/${this.fileName}`):s.a.isWin()?_.a.resolve(__dirname,"../../cast-service/output/win/phoneCast.exe"):""}getProdProcessPath(){return s.a.isMac()?_.a.join(__dirname,"..","/app_process/手机投屏.app/Contents/MacOS/手机投屏"):s.a.isWin()?_.a.join(__dirname,"../..","/app_process/phoneCast.exe"):""}',
-    replace: 'getDevProcessPath(){return s.a.isMac()?_.a.resolve(__dirname,`../../cast-service/output/${this.fileName}.app/Contents/MacOS/${this.fileName}`):s.a.isWin()?_.a.resolve(__dirname,"../../cast-service/output/win/phoneCast.exe"):_.a.resolve(__dirname,"../../app_process/phoneCast.exe")}getProdProcessPath(){return s.a.isMac()?_.a.join(__dirname,"..","/app_process/手机投屏.app/Contents/MacOS/手机投屏"):s.a.isWin()?_.a.join(__dirname,"../..","/app_process/phoneCast.exe"):_.a.join(__dirname,"../..","app_process/phoneCast.exe")}',
+    note: 'CastManager.getDevProcessPath/getProdProcessPath return "" when the platform is neither darwin nor win32, so spawn("") throws ENOENT and the cast never starts. On linux both point at harness/app/app_process/cast_service/phoneCast.exe, the launcher script that execs src/cast-service.',
+    find: 'getDevProcessPath(){return c.a.isMac()?l.a.resolve(__dirname,`../../cast-service/output/${this.fileName}.app/Contents/MacOS/${this.fileName}`):c.a.isWin()?l.a.resolve(__dirname,"../../cast-service/output/win/phoneCast.exe"):""}getProdProcessPath(){return c.a.isMac()?l.a.join(__dirname,"..","/app_process/手机投屏.app/Contents/MacOS/手机投屏"):c.a.isWin()?l.a.join(__dirname,"../..","/app_process/cast_service/phoneCast.exe"):""}',
+    replace: 'getDevProcessPath(){return c.a.isMac()?l.a.resolve(__dirname,`../../cast-service/output/${this.fileName}.app/Contents/MacOS/${this.fileName}`):c.a.isWin()?l.a.resolve(__dirname,"../../cast-service/output/win/phoneCast.exe"):l.a.resolve(__dirname,"../../app_process/cast_service/phoneCast.exe")}getProdProcessPath(){return c.a.isMac()?l.a.join(__dirname,"..","/app_process/手机投屏.app/Contents/MacOS/手机投屏"):c.a.isWin()?l.a.join(__dirname,"../..","/app_process/cast_service/phoneCast.exe"):l.a.join(__dirname,"../..","app_process/cast_service/phoneCast.exe")}',
   },
   {
-    id: 'P06-ex-url-linux',
+    id: 'P06-network-listener-logger-guard',
     file: 'background.js',
-    note: 'getEXUrl() (ex-service IPC, used by screenshare start/stop and the HDR probe) is undefined on linux -> the http client builds socketPath=undefined and falls back to http://localhost:80 (ECONNREFUSED ::1:80). Mirror the macOS unix socket; the ex-service itself does not exist on Linux yet, so calls now fail with ENOENT instead of a bogus TCP connect.',
-    find: "getEXUrl(){return s.a.isMac()?\"/tmp/oplus-ex-ipc\":s.a.isWin()?String.raw`\\\\.\\pipe\\exipc`:void 0}",
-    replace: "getEXUrl(){return \"darwin\"===process.platform||\"linux\"===process.platform?\"/tmp/oplus-ex-ipc\":s.a.isWin()?String.raw`\\\\.\\pipe\\exipc`:void 0}",
+    note: 'WsClientManager.initNetworkListener() runs from a setTimeout(0) before initLog(): the module logger is still null on linux and i.logger.info() throws an uncaught TypeError at boot (Electron would show its error dialog). Guard the call.',
+    find: '}),i.logger.info(c,"network listener initialized"))',
+    replace: '}),i.logger&&i.logger.info(c,"network listener initialized"))',
   },
 ];
 

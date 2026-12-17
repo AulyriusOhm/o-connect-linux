@@ -1,0 +1,554 @@
+"""Point d'entrée de dsp-service — équivalent Linux de `daemon/devicespace.exe` +
+`datatrans.dll` (volet IPC/databus/device, CONTRATS-DSP §2).
+
+Le service expose :
+  - HTTP/1.1 sur socket Unix `/tmp/oplus-dsp-ipc` (28 endpoints `dspipc`, §2.1) ;
+  - le flux d'événements `/tmp/oplus-dsp-event` (§2.2) ;
+  - un databus local (create_publisher/create_subscribe/publish_message) relayé au
+    moteur `engine.DspEngine` (§2.4) et aux abonnés locaux (`databus_callback`) ;
+  - le modèle device local/distant alimenté par les callbacks `on_event` du moteur.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import threading
+from typing import Any, Callable, Optional
+
+import config
+from databus import DBS_STATUS_OK, DataBus
+from device import DeviceModel, peer_event_body
+from ipc.events import EventBus
+from ipc.http_server import HttpError, UnixHttpServer
+from ipc.routes import DspRoutes
+
+LOG = logging.getLogger("dsp")
+
+
+class LocalEngine:
+    """Moteur de repli quand `engine/` (T2) n'est pas encore présent.
+
+    Contrat `DspEngine` de CONTRATS-DSP §2.4, sans aucun protocole téléphone : le
+    service reste utilisable localement (IPC, databus local, /ping).
+    """
+
+    def __init__(self, *, device_id: str, device_name: str, device_type: int,
+                 local_ip: str, identity_path: str,
+                 log: Callable[[str], None],
+                 on_event: Callable[[str, dict], None]) -> None:
+        self.device_id = device_id
+        self.device_name = device_name
+        self.device_type = device_type
+        self.local_ip = local_ip
+        self.identity_path = identity_path
+        self.log = log
+        self.on_event = on_event
+        self._local = {
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "deviceType": device_type,
+            "ip": local_ip,
+            "isSameAccount": False,
+            "abilityInfo": {"Resolution": "", "PhoneModel": ""},
+            "online": True,
+            "connected": True,
+        }
+
+    async def start(self) -> None:
+        self.log("LocalEngine : aucun moteur de protocole (engine/ absent)")
+
+    async def stop(self) -> None:
+        pass
+
+    async def publish(self, topic: str, payload: dict | str,
+                      device_id: str | None = None) -> int:
+        self.log(f"LocalEngine.publish topic={topic!r} : aucun téléphone connecté")
+        return 0
+
+    def local_device(self) -> dict:
+        return dict(self._local)
+
+    def remote_devices(self) -> list[dict]:
+        return []
+
+
+class DspService:
+    """Socle : databus local, modèle device, processus enfants, endpoints dspipc."""
+
+    def __init__(self, *, events: EventBus, engine: Any = None,
+                 log: Optional[Callable[[str], None]] = None,
+                 settings: Any = config) -> None:
+        self.events = events
+        self.engine = engine
+        self.log = log or LOG.info
+        self.settings = settings
+        self.databus = DataBus(self._emit_databus, log=self.log)
+        self.devices = DeviceModel(settings.local_device(), log=self.log)
+        self._children: dict[int, subprocess.Popen] = {}
+        self._children_lock = threading.Lock()
+        self._stopping = False
+        self.initialized = False
+        self.init_user_path = ""
+        self.log_level_mode = ""
+        self.logging_enabled = True
+        self.file_paths: dict = {}
+        self.auto_upload: dict = {}
+        self.statistics_enabled = True
+        self.statistics_events = 0
+        self.statistics_last: dict = {}
+        self.file_transfer = False
+        self.websocket_status: Any = None
+        self.device_status: dict[str, Any] = {}
+        self.connections: list[dict] = []
+        self.noop_calls: list[tuple[str, Any]] = []
+
+    # --- cycle de vie -----------------------------------------------------
+    async def start(self) -> None:
+        if self.engine is None:
+            self.engine = create_engine(self)
+        result = self.engine.start()
+        if inspect.isawaitable(result):
+            await result
+        self._refresh_local_from_engine()
+        try:
+            remotes = self.engine.remote_devices()
+        except Exception as exc:                              # noqa: BLE001
+            self.log(f"remote_devices en échec: {exc!r}")
+            remotes = []
+        for device in remotes or []:
+            if isinstance(device, dict):
+                self.devices.upsert(device, online=True)
+        self.events.bind_service("service_connected", replay_key="bind_connected")
+        self.events.bind_service("transport_enable", replay_key="bind_transport")
+        self.log(f"dsp-service : moteur démarré, {len(remotes or [])} device(s) distant(s)")
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self.events.bind_service("service_disconnected")
+        if self.engine is not None:
+            try:
+                result = self.engine.stop()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:                          # noqa: BLE001
+                self.log(f"engine.stop en échec: {exc!r}")
+        with self._children_lock:
+            procs = list(self._children.values())
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        self.log("dsp-service arrêté")
+
+    # --- device -----------------------------------------------------------
+    def _local_defaults(self) -> dict:
+        return self.settings.local_device()
+
+    def _refresh_local_from_engine(self) -> None:
+        if self.engine is None:
+            return
+        try:
+            local = self.engine.local_device()
+        except Exception as exc:                              # noqa: BLE001
+            self.log(f"local_device en échec: {exc!r}")
+            return
+        if isinstance(local, dict) and local:
+            self.devices.set_local(local)
+
+    def local_device_data(self) -> str:
+        self._refresh_local_from_engine()
+        device = self.devices.local_device()
+        device.update({
+            "client_device_id": device.get("deviceId", ""),
+            "local_device_id": device.get("deviceId", ""),
+            "local_module_id": self.settings.DEVICE_MODEL,
+            "local_device_name": device.get("deviceName", ""),
+        })
+        return json.dumps(device, separators=(",", ":"))
+
+    def remote_device_data(self) -> str:
+        device = self.devices.connected_device()
+        if device is None:
+            return "{}"
+        return json.dumps(device, separators=(",", ":"))
+
+    # --- callbacks moteur (CONTRATS-DSP §2.4) -----------------------------
+    def handle_engine_event(self, event: str, body: Optional[dict] = None) -> None:
+        name = str(event or "")
+        body = body if isinstance(body, dict) else {"value": body}
+        try:
+            if name == "databus":
+                msg = body.get("msg")
+                if not isinstance(msg, str):
+                    msg = (json.dumps(msg, separators=(",", ":"))
+                           if msg is not None else "")
+                self.databus.on_remote_databus(str(body.get("topic") or ""), msg,
+                                               str(body.get("device_id") or ""))
+            elif name == "agent_found":
+                device = self.devices.upsert(body, online=True)
+                self.events.agent_found(device)
+            elif name == "agent_lost":
+                device_id = str(body.get("deviceId") or body.get("device_id")
+                                or body.get("id") or "")
+                device = self.devices.mark_lost(device_id)
+                self.events.agent_lost(device)
+            elif name == "peer_info":
+                device = self.devices.update_peer(body)
+                self.events.peer_device_info(peer_event_body(device))
+            else:
+                self.log(f"on_event moteur inconnu: {name!r} {body!r}")
+        except Exception as exc:                              # noqa: BLE001
+            self.log(f"on_event({name!r}) en échec: {exc!r}")
+
+    def _emit_databus(self, inner: dict) -> None:
+        self.events.databus_callback(inner)
+
+    def _signal_databus_ready(self) -> None:
+        status = {"event": "on_dbs_status_result", "dbs_status": DBS_STATUS_OK}
+        self.events.databus_callback(status, replay_key="dbs_status")
+        enable = {"event": "databus_callback_enable"}
+        self.events.databus_callback(enable, replay_key="dbs_enable")
+
+    # --- endpoints --------------------------------------------------------
+    def init(self, params: dict) -> dict:
+        self.initialized = True
+        self.init_user_path = str(params.get("user_path") or "")
+        self.log(f"/init user_path={self.init_user_path!r}")
+        self._signal_databus_ready()
+        return {}
+
+    def ping_data(self) -> str:
+        payload = {"pid": os.getpid(), "versioncode": self.settings.VERSIONCODE}
+        return json.dumps(payload, separators=(",", ":"))
+
+    def register_app(self, params: dict) -> dict:
+        app_id = self.databus.register_app(str(params.get("app_name") or ""))
+        self.databus.notify_register_app(app_id)
+        return {"app_id": app_id}
+
+    def _topic_args(self, params: dict) -> tuple[int, str, int]:
+        app_id = params.get("app_id")
+        if app_id is None:
+            raise HttpError(400, "app_id manquant")
+        try:
+            app_id = int(app_id)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"app_id invalide: {app_id!r}") from None
+        topic_name = params.get("topic_name")
+        if not isinstance(topic_name, str) or not topic_name:
+            raise HttpError(400, "topic_name manquant")
+        topic_tag = params.get("topic_tag", 0)
+        try:
+            topic_tag = int(topic_tag or 0)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"topic_tag invalide: {topic_tag!r}") from None
+        return app_id, topic_name, topic_tag
+
+    def create_publisher(self, params: dict) -> dict:
+        app_id, topic_name, topic_tag = self._topic_args(params)
+        self.databus.create_publisher(app_id, topic_name, topic_tag)
+        return {}
+
+    def create_subscribe(self, params: dict) -> dict:
+        app_id, topic_name, topic_tag = self._topic_args(params)
+        self.databus.create_subscribe(app_id, topic_name, topic_tag)
+        return {}
+
+    def _publish_args(self, params: dict) -> tuple[int, int, str, str]:
+        app_id = params.get("app_id", 0)
+        try:
+            app_id = int(app_id or 0)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"app_id invalide: {app_id!r}") from None
+        topic_name = params.get("topic_name")
+        if not isinstance(topic_name, str) or not topic_name:
+            raise HttpError(400, "topic_name manquant")
+        topic_tag = params.get("topic_tag", 0)
+        try:
+            topic_tag = int(topic_tag or 0)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"topic_tag invalide: {topic_tag!r}") from None
+        if "msg" not in params:
+            raise HttpError(400, "msg manquant")
+        msg = params.get("msg")
+        if not isinstance(msg, str):
+            msg = json.dumps(msg, separators=(",", ":"))
+        return app_id, topic_tag, topic_name, msg
+
+    async def publish_message(self, params: dict) -> dict:
+        _, topic_tag, topic_name, msg = self._publish_args(params)
+        return await self._publish(topic_name, topic_tag, msg)
+
+    async def publish_message_to_device(self, params: dict) -> dict:
+        _, topic_tag, topic_name, msg = self._publish_args(params)
+        device_ids = params.get("device_ids")
+        if not isinstance(device_ids, list) or not device_ids:
+            raise HttpError(400, "device_ids doit être une liste non vide")
+        return await self._publish(topic_name, topic_tag, msg,
+                                   [str(value) for value in device_ids])
+
+    async def _publish(self, topic_name: str, topic_tag: int, msg: str,
+                       device_ids: Optional[list[str]] = None) -> dict:
+        subscribers = self.databus.deliver_local(topic_name, topic_tag, msg)
+        self.databus.published += 1
+        payload = _payload_of(msg)
+        recipients = 0
+        if device_ids is None:
+            recipients += await self._engine_publish(topic_name, payload, None)
+        else:
+            for device_id in device_ids:
+                recipients += await self._engine_publish(topic_name, payload, device_id)
+        targets = "tous" if device_ids is None else ",".join(device_ids)
+        self.log(f"publish_message topic={topic_name} tag={topic_tag} -> {targets} "
+                 f"({recipients} destinataire(s), {subscribers} abonné(s) local(aux))")
+        return {"recipients": recipients, "subscribers": subscribers}
+
+    async def _engine_publish(self, topic: str, payload: dict | str,
+                              device_id: Optional[str]) -> int:
+        if self.engine is None:
+            return 0
+        try:
+            result = self.engine.publish(topic, payload, device_id)
+            if inspect.isawaitable(result):
+                result = await result
+            return int(result or 0)
+        except Exception as exc:                              # noqa: BLE001
+            self.log(f"engine.publish({topic!r}) en échec: {exc!r}")
+            return 0
+
+    def channel_local_ip_data(self, params: dict) -> str:
+        info: dict[str, Any] = {"ip": self.settings.LOCAL_IP}
+        device_id = str(params.get("deviceId") or "")
+        if device_id:
+            info["deviceId"] = device_id
+        return json.dumps(info, separators=(",", ":"))
+
+    def feature_enable_data(self, params: dict) -> str:
+        ids = params.get("feature_id_list")
+        if ids is None:
+            ids = [1, 2]
+        if not isinstance(ids, list):
+            ids = [ids]
+        features = []
+        for raw in ids:
+            try:
+                feature_id = int(raw)
+            except (TypeError, ValueError):
+                continue
+            features.append({"feature_id": feature_id,
+                             "is_enable": self.settings.feature_enable(feature_id)})
+        return json.dumps(features, separators=(",", ":"))
+
+    def update_device_status(self, params: dict) -> dict:
+        name = str(params.get("status_name") or "")
+        if name:
+            self.device_status[name] = params.get("state")
+        self.log(f"/update_device_status {name}={params.get('state')!r}")
+        return {}
+
+    def cancel_all_connection(self, params: dict) -> dict:
+        self.connections.append({"action": "cancel_all", **params})
+        self.log(f"/cancel_all_connection connect_type={params.get('connect_type')!r}")
+        return {}
+
+    def reject_connection(self, params: dict) -> dict:
+        self.connections.append({"action": "reject", **params})
+        self.log(f"/reject_connection device_id={params.get('device_id')!r} "
+                 f"connect_type={params.get('connect_type')!r}")
+        return {}
+
+    def start_child_process(self, params: dict) -> int:
+        path = params.get("path")
+        name = str(params.get("name") or "")
+        args = params.get("args") or []
+        elevation = bool(params.get("require_elevation", False))
+        if not isinstance(path, str) or not path:
+            raise HttpError(400, "path manquant")
+        if not isinstance(args, list):
+            raise HttpError(400, "args doit être une liste")
+        argv = [path] + [str(value) for value in args]
+        try:
+            proc = subprocess.Popen(argv)
+        except OSError as exc:
+            raise HttpError(500, f"spawn {name or path!r} impossible: {exc}") from None
+        with self._children_lock:
+            self._children[proc.pid] = proc
+        self.log(f"/start_child_process name={name!r} pid={proc.pid} argv={argv} "
+                 f"require_elevation={elevation}")
+        threading.Thread(target=self._watch_child, args=(proc, name), daemon=True,
+                         name=f"dsp-child-{proc.pid}").start()
+        return proc.pid
+
+    def _watch_child(self, proc: subprocess.Popen, name: str) -> None:
+        status = proc.wait()
+        with self._children_lock:
+            self._children.pop(proc.pid, None)
+        self.log(f"child_process {name!r} pid={proc.pid} terminé status={status}")
+        if not self._stopping:
+            self.events.child_process_exit(proc.pid, status)
+
+    def kill_child_process(self, params: dict) -> dict:
+        raw_pid = params.get("pid")
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"pid invalide: {raw_pid!r}") from None
+        with self._children_lock:
+            proc = self._children.get(pid)
+        if proc is None or proc.poll() is not None:
+            self.log(f"/kill_child_process pid={pid} inconnu (déjà terminé ?)")
+            return {"killed": False}
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        except OSError as exc:
+            raise HttpError(500, f"kill {pid}: {exc}") from None
+        self.log(f"/kill_child_process pid={pid} terminé")
+        return {"killed": True}
+
+    def set_log_mode(self, params: dict) -> dict:
+        self.log_level_mode = str(params.get("mode") or "")
+        self.log(f"/set_log_mode mode={self.log_level_mode!r}")
+        return {}
+
+    def set_file_path(self, params: dict) -> dict:
+        self.file_paths.update(params)
+        self.log(f"/set_file_path {json.dumps(params, separators=(',', ':'))[:200]}")
+        return {}
+
+    def auto_upload_log_feedback(self, params: dict) -> dict:
+        self.auto_upload = dict(params)
+        self.log(f"/auto_upload_log_feedback switch={params.get('switch')!r} "
+                 f"devices={len(params.get('devices_list') or [])}")
+        return {}
+
+    def statistics_setting(self, params: dict) -> dict:
+        self.statistics_enabled = bool(params.get("is_open", True))
+        self.log(f"/statistics_setting is_open={self.statistics_enabled} "
+                 f"region={params.get('region')!r}")
+        return {}
+
+    def statistics_record(self, params: dict) -> dict:
+        self.statistics_events += 1
+        self.statistics_last = dict(params)
+        self.log(f"/statistics_record eventID={params.get('eventID')!r}")
+        return {}
+
+    def file_transfer_status(self, params: dict) -> dict:
+        self.file_transfer = bool(params.get("is_file_transferring", False))
+        self.log(f"/file_transfer_status is_file_transferring={self.file_transfer}")
+        return {}
+
+    def set_websocket_status(self, params: Any) -> dict:
+        self.websocket_status = params
+        if isinstance(params, dict):
+            params = params.get("value", params)
+        self.log(f"/set_websocket_status {params!r}")
+        return {}
+
+    def record_noop(self, name: str, params: Any) -> dict:
+        self.noop_calls.append((name, params))
+        self.log(f"/{name} (no-op Linux) {json.dumps(params, default=str)[:160]}")
+        return {}
+
+
+def _payload_of(msg: str) -> dict | str:
+    """`msg` est une chaîne JSON (`{"key":…,"value":…}`) : le moteur reçoit le dict."""
+    try:
+        value = json.loads(msg)
+    except ValueError:
+        return msg
+    return value if isinstance(value, (dict, list)) else msg
+
+
+def create_engine(service: DspService):
+    """Instancie `engine.DspEngine` (CONTRATS-DSP §2.4) ou `LocalEngine`."""
+    settings = service.settings
+    kwargs = dict(
+        device_id=settings.DEVICE_ID,
+        device_name=settings.DEVICE_NAME,
+        device_type=settings.DEVICE_TYPE,
+        local_ip=settings.LOCAL_IP,
+        identity_path=settings.IDENTITY_PATH,
+        log=service.log,
+        on_event=service.handle_engine_event,
+    )
+    try:
+        from engine import DspEngine
+    except ImportError as exc:
+        service.log(f"engine.DspEngine absent ({exc}) : repli LocalEngine")
+        return LocalEngine(**kwargs)
+    return DspEngine(**kwargs)
+
+
+def setup_logging(level: Optional[str] = None) -> None:
+    logging.basicConfig(
+        level=getattr(logging, (level or config.LOG_LEVEL).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        stream=sys.stderr,
+    )
+
+
+async def serve() -> None:
+    LOG.info("dsp-service démarrage (ipc=%s, event=%s, device=%r id=%s ip=%s)",
+             config.IPC_SOCKET, config.EVENT_SOCKET, config.DEVICE_NAME,
+             config.DEVICE_ID, config.LOCAL_IP)
+    events = EventBus(config.EVENT_SOCKET, log=LOG.info)
+    await events.start()
+    service = DspService(events=events, log=LOG.info)
+    http = UnixHttpServer(config.IPC_SOCKET, DspRoutes(service, log=LOG.info),
+                          log=LOG.info)
+    try:
+        await http.start()
+        await service.start()
+    except Exception as exc:
+        LOG.error("dsp-service démarrage en échec : %r", exc)
+        await service.stop()
+        await http.stop()
+        await events.stop()
+        raise
+    LOG.info("dsp-service prêt : IPC %s, événements %s",
+             config.IPC_SOCKET, config.EVENT_SOCKET)
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signame in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(signame, stop.set)
+        except NotImplementedError:
+            signal.signal(signame, lambda *_: stop.set())
+    await stop.wait()
+
+    LOG.info("dsp-service arrêt demandé")
+    await service.stop()
+    await http.stop()
+    await events.stop()
+
+
+def main() -> int:
+    setup_logging()
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:                                  # noqa: BLE001
+        LOG.error("dsp-service arrêt sur erreur : %r", exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

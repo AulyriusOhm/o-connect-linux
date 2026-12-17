@@ -6,10 +6,13 @@ const fs = require('fs');
 const Module = require('module');
 const cp = require('child_process');
 
-const INSTALL = path.resolve(__dirname, '..', '..');
-const RES = path.join(INSTALL, 'resources');
-const STUBS = path.resolve(INSTALL, '..', 'stubs');
-const LOG = process.env.HARNESS_LOG || path.resolve(INSTALL, '..', 'logs', 'harness-internal.log');
+const INSTALL = path.resolve(__dirname, '..', '..');          // harness/app
+const RES = path.join(INSTALL, 'resources');                  // harness/app/resources
+const HARNESS_ROOT = path.resolve(INSTALL, '..');             // harness
+const STUBS = path.join(HARNESS_ROOT, 'stubs');               // harness/stubs
+const SHIMS = path.join(HARNESS_ROOT, 'shims');               // harness/shims
+const REPO = path.resolve(HARNESS_ROOT, '..');                // repo root
+const LOG = process.env.HARNESS_LOG || path.resolve(HARNESS_ROOT, 'logs', 'harness-internal.log');
 
 function log(...a) {
   const line = a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ');
@@ -22,6 +25,7 @@ function log(...a) {
 
 log('harness-main start pid=' + process.pid + ' platform=' + process.platform);
 log('install root = ' + INSTALL);
+log('repo root = ' + REPO);
 log('official main = ' + path.join(__dirname, 'background.js'));
 log('resourcesPath(before) = ' + process.resourcesPath);
 
@@ -78,14 +82,35 @@ function genericStub(name) {
   return new Proxy(target, handler);
 }
 
+// Map an intercepted native addon to its Linux JS replacement.
+// 16.0.33 loads <app>/index.node (neon-bridge) and <app>/network-interface.node via
+// process.dlopen; the neon-bridge Linux shim lives in harness/shims/neon-bridge/index.js
+// (T3) and falls back to the logging proxy in harness/stubs/neon-bridge/index.js.
+function resolveNodeShim(filename) {
+  const base = path.basename(filename);
+  if (base === 'index.node') {
+    for (const c of [path.join(SHIMS, 'neon-bridge', 'index.js'), path.join(STUBS, 'neon-bridge', 'index.js')]) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  }
+  if (base === 'network-interface.node') {
+    for (const c of [path.join(SHIMS, 'network-interface.js'), path.join(STUBS, 'network-interface.js')]) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  }
+  for (const c of [path.join(SHIMS, base.replace(/\.node$/, '.js')), path.join(STUBS, base.replace(/\.node$/, '.js'))]) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
 const realNodeLoader = Module._extensions['.node'];
 
 Module._extensions['.node'] = function (module, filename) {
-  const base = path.basename(filename, '.node');
-  const dir = path.basename(path.dirname(filename));
-  const candidate = path.join(STUBS, dir, base + '.js');
-  const candidate2 = path.join(STUBS, base + '.js');
   log('INTERCEPT require(*.node) ' + filename);
+  const shim = resolveNodeShim(filename);
   if (process.env.HARNESS_REAL_NATIVE === '1' && fs.existsSync(filename)) {
     try {
       realNodeLoader(module, filename);
@@ -95,19 +120,60 @@ Module._extensions['.node'] = function (module, filename) {
       log('  -> real native load FAILED: ' + e.code + ' | ' + e.message.split('\n')[0]);
     }
   }
-  if (fs.existsSync(candidate)) {
-    log('  -> stub ' + candidate);
-    module.exports = require(candidate);
-    return;
-  }
-  if (fs.existsSync(candidate2)) {
-    log('  -> stub ' + candidate2);
-    module.exports = require(candidate2);
+  if (shim) {
+    log('  -> shim ' + shim);
+    module.exports = require(shim);
     return;
   }
   log('  -> generic proxy stub (no file found)');
-  module.exports = genericStub(dir + '/' + base);
+  module.exports = genericStub(path.basename(filename, '.node'));
 };
+
+const realDlopen = process.dlopen;
+function dlopenIntercept(module, filename, ...rest) {
+  const shim = resolveNodeShim(filename);
+  if (shim) {
+    log('INTERCEPT process.dlopen ' + filename);
+    if (process.env.HARNESS_REAL_NATIVE === '1' && fs.existsSync(filename)) {
+      try {
+        realDlopen.call(process, module, filename, ...rest);
+        log('  -> real native load OK');
+        return;
+      } catch (e) {
+        log('  -> real native load FAILED: ' + e.code + ' | ' + e.message.split('\n')[0]);
+      }
+    }
+    log('  -> shim ' + shim);
+    module.exports = require(shim);
+    return;
+  }
+  return realDlopen.call(process, module, filename, ...rest);
+}
+try {
+  process.dlopen = dlopenIntercept;
+  log('process.dlopen intercepted');
+} catch (e) {
+  try {
+    Object.defineProperty(process, 'dlopen', { value: dlopenIntercept, configurable: true, writable: true });
+    log('process.dlopen intercepted (defineProperty)');
+  } catch (e2) {
+    log('process.dlopen interception FAILED: ' + e2.message);
+  }
+}
+
+const spawnedChildren = new Set();
+function trackChild(child, cmd) {
+  if (!child || typeof child.on !== 'function') return child;
+  spawnedChildren.add(child);
+  child.once('exit', () => spawnedChildren.delete(child));
+  return child;
+}
+function killChildren() {
+  for (const child of spawnedChildren) {
+    try { child.kill('SIGKILL'); } catch (_) {}
+  }
+  spawnedChildren.clear();
+}
 
 function fmtArg(a) {
   return typeof a === 'string' ? a : a && a.length !== undefined ? Array.from(a).join(' ') : JSON.stringify(a);
@@ -120,10 +186,12 @@ for (const fn of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFil
     const argv = Array.isArray(args[1]) ? args[1] : undefined;
     const opts = argv === undefined ? args[1] : args[2];
     log('SPAWN ' + fn + ' cmd=' + cmd + (argv ? ' argv=' + JSON.stringify(argv) : '') +
-        ' cwd=' + (opts && opts.cwd) + ' shell=' + (opts && opts.shell) + ' windowsHide=' + (opts && opts.windowsHide) +
-        ' detached=' + (opts && opts.detached));
+        ' cwd=' + (opts && opts.cwd) + ' shell=' + (opts && opts.shell) +
+        ' windowsHide=' + (opts && opts.windowsHide) + ' detached=' + (opts && opts.detached));
     try {
-      return orig.apply(this, args);
+      const out = orig.apply(this, args);
+      if (fn !== 'spawnSync' && fn !== 'execSync' && fn !== 'execFileSync') trackChild(out, cmd);
+      return out;
     } catch (e) {
       log('SPAWN ' + fn + ' THREW: ' + e.code + ' ' + e.message);
       throw e;
@@ -148,7 +216,7 @@ for (const mod of [http, https]) {
     mod[fn] = function (...args) {
       const o = args[0];
       if (o && typeof o === 'object') {
-        log('HTTP ' + (mod === http ? 'http' : 'https') + '.' + fn + ' ' + (o.method || 'GET') + ' ' + (o.href || ('host=' + o.host + ' hostname=' + o.hostname + ' port=' + o.port + ' path=' + o.path)));
+        log('HTTP ' + (mod === http ? 'http' : 'https') + '.' + fn + ' ' + (o.method || 'GET') + ' ' + (o.href || ('host=' + o.host + ' hostname=' + o.hostname + ' port=' + o.port + ' path=' + o.path + ' socketPath=' + o.socketPath)));
       } else {
         log('HTTP ' + (mod === http ? 'http' : 'https') + '.' + fn + ' ' + String(args[0]));
       }
@@ -160,13 +228,13 @@ const net = require('net');
 const origConnect = net.connect;
 net.connect = function (...args) {
   const o = args[0];
-  if (o && typeof o === 'object') log('NET connect host=' + o.host + ' port=' + o.port);
+  if (o && typeof o === 'object') log('NET connect host=' + o.host + ' port=' + o.port + ' path=' + o.path);
   else log('NET connect ' + JSON.stringify(args.slice(0, 2)));
   return origConnect.apply(this, args);
 };
 
 const { app, BrowserWindow } = require('electron');
-const SHOTS = path.resolve(INSTALL, '..', 'logs', 'shots');
+const SHOTS = path.join(HARNESS_ROOT, 'logs', 'shots');
 
 if (process.env.HARNESS_HEADLESS === '1') {
   app.commandLine.appendSwitch('ozone-platform', 'headless');
@@ -185,21 +253,25 @@ for (const fn of ['quit', 'exit', 'relaunch']) {
     return orig.apply(this, args);
   };
 }
-process.on('exit', (code) => log('PROCESS exit code=' + code));
+process.on('exit', (code) => {
+  killChildren();
+  log('PROCESS exit code=' + code);
+});
 
 const EXIT_MS = Number(process.env.HARNESS_EXIT_MS || 0);
 if (EXIT_MS > 0) {
   setTimeout(() => {
     const n = BrowserWindow.getAllWindows().length;
     log('SELF-EXIT after ' + EXIT_MS + 'ms windows=' + n);
-    app.quit();
+    // app.quit() loops on the official before-quit handler (background.js:2:379956: the hash
+    // "#/" branch calls app.quit() again) and hides the window on non-win; exit directly.
+    app.exit(0);
     setTimeout(() => {
       log('SELF-EXIT forced process.exit(0)');
       process.exit(0);
     }, 3000);
   }, EXIT_MS);
 }
-
 
 app.on('browser-window-created', (_e, win) => {
   const id = win.id;
@@ -235,11 +307,21 @@ require('./background.js');
 log('official background.js require() returned');
 
 if (process.env.HARNESS_NO_DSP !== '1') {
-  const dsp = cp.spawn(process.execPath, [path.join(STUBS, 'dsp-stub.js')], {
-    stdio: ['ignore', 'ignore', 'ignore'],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSP_SOCKET: '/tmp/oplus-dsp-ipc' },
-  });
-  log('dsp stub pid=' + dsp.pid);
+  const DSP_DIR = path.join(REPO, 'src', 'dsp-service');
+  const DSP_LOG = path.join(HARNESS_ROOT, 'logs', 'dsp-service.log');
+  let dsp;
+  if (fs.existsSync(path.join(DSP_DIR, 'main.py'))) {
+    fs.mkdirSync(path.dirname(DSP_LOG), { recursive: true });
+    const fd = fs.openSync(DSP_LOG, 'a');
+    dsp = cp.spawn('python3', ['-m', 'main'], { cwd: DSP_DIR, stdio: ['ignore', fd, fd] });
+    log('dsp-service (real, ' + DSP_DIR + ') pid=' + dsp.pid + ' log=' + DSP_LOG);
+  } else {
+    dsp = cp.spawn(process.execPath, [path.join(STUBS, 'dsp-stub.js')], {
+      stdio: ['ignore', 'ignore', 'ignore'],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSP_SOCKET: '/tmp/oplus-dsp-ipc' },
+    });
+    log('dsp stub (src/dsp-service/main.py absent) pid=' + dsp.pid);
+  }
   const killDsp = () => {
     try { dsp.kill('SIGKILL'); } catch (_) {}
   };
