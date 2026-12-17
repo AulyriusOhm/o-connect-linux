@@ -335,9 +335,37 @@ class Loopback:
         self.last_stats = stats
 
 
+def sink_checks() -> bool:
+    """Repli d'affichage : sans serveur X11/Wayland joignable -> fakesink."""
+    saved = {name: os.environ.get(name) for name in ("DISPLAY", "WAYLAND_DISPLAY")}
+    try:
+        for name in saved:
+            os.environ.pop(name, None)
+        sans = gst_pipeline._sink_elements("auto")
+        os.environ["DISPLAY"] = ":98765"
+        mort = gst_pipeline._sink_elements("auto")
+        os.environ["DISPLAY"] = ":0"
+        x11 = gst_pipeline._sink_elements("auto")
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    print("sinks auto : sans affichage=" + ",".join(f for f, _ in sans)
+          + " | DISPLAY mort=" + ",".join(f for f, _ in mort)
+          + " | DISPLAY=:0=" + ",".join(f for f, _ in x11))
+    ok = sans == gst_pipeline.SINK_FAKE and mort == gst_pipeline.SINK_FAKE
+    if os.path.exists("/tmp/.X11-unix/X0"):
+        ok = ok and x11 == gst_pipeline.SINK_GL
+    return ok
+
+
 async def amain(args) -> int:
     print(f"GStreamer {Gst.version_string()}")
     print(f"sink demandé: {args.sink} ; source: {args.source} ({args.codec})")
+    affichage_ok = sink_checks()
+    print(f"choix du sink : {'OK' if affichage_ok else 'ÉCHEC'}")
     boucle = Loopback(args)
 
     print("\n--- phase 1 : offre de notre session, plage de débit injectée ---")
@@ -371,7 +399,8 @@ async def amain(args) -> int:
     print(f"callbacks on_stats reçus : {boucle.stats_seen}")
     print(f"erreurs de session : {boucle.errors or 'aucune'}")
 
-    ok = stats.frames > 0 and stats.fps > 1.0 and stats.codec in sdp_tools.VIDEO_CODECS
+    ok = (stats.frames > 0 and stats.fps > 1.0 and stats.codec in sdp_tools.VIDEO_CODECS
+          and affichage_ok)
     if boucle.sender is not None:
         boucle.sender.close()
     if boucle.receiver is not None:

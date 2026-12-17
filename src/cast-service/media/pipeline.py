@@ -200,7 +200,27 @@ def _sink_elements(kind: str) -> tuple[tuple[str, dict], ...]:
 
 
 def _display_available() -> bool:
-    return bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+    """Vrai si un serveur d'affichage joignable existe (socket Unix X11/Wayland).
+
+    Un `DISPLAY`/`WAYLAND_DISPLAY` posé sans serveur derrière (session fermée) fait
+    échouer `glimagesink` au changement d'état et tue la session média ; on retombe
+    alors sur `fakesink` plutôt que de perdre le miroir.
+    """
+    wayland = os.environ.get("WAYLAND_DISPLAY", "")
+    if wayland:
+        base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        path = wayland if os.path.isabs(wayland) else os.path.join(base, wayland)
+        if os.path.exists(path):
+            return True
+    host, sep, rest = os.environ.get("DISPLAY", "").rpartition(":")
+    if not sep:
+        return False
+    number = rest.split(".")[0]
+    if not number.isdigit():
+        return False
+    if host and host != "unix":
+        return True
+    return os.path.exists(f"/tmp/.X11-unix/X{number}")
 
 
 def _element(factory: str, properties: dict | None = None) -> Gst.Element:

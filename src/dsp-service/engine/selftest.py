@@ -475,7 +475,7 @@ def setup_env(tmpdir: str) -> None:
                  "CAST_SYNC", "CAST_MT", "CAST_PORT", "CAST_SERVER_IP",
                  "CAST_CONFLICT_PROBE", "CAST_CONFLICT_WAIT", "CAST_SEQ_DELAY",
                  "CAST_STEP_DELAY", "CAST_EXTRA_POST_DELAY", "CAST_EXTRA_REPEAT",
-                 "CAST_MIRAGE_KEYS", "SCP_IDENTITY_JSON"):
+                 "CAST_MIRAGE_KEYS", "SCP_IDENTITY_JSON", "CAST_IDENTITY_WAIT"):
         os.environ.pop(name, None)
     os.environ.update({
         "DSP_HOST": "127.0.0.1",
@@ -494,6 +494,7 @@ def setup_env(tmpdir: str) -> None:
         "CAST_EXTRA_POST_DELAY": "0.08",
         "CAST_EXTRA_REPEAT": "1",
         "DSP_CAST_AUTOSTART": "1",
+        "CAST_IDENTITY_WAIT": "0",
     })
 
 
@@ -565,6 +566,34 @@ async def run() -> int:
     check(ok_bad is False and "introuvable" in (stub2.cast.last_error or "")
           and not stub2.sent,
           "identité ODMF absente : cast_sequence abandonne sans rien publier")
+
+    # cast-service publie son identité juste après avoir lié 7236 : `phone_start_mirror`
+    # peut arriver avant. `CAST_IDENTITY_WAIT` laisse le temps au fichier d'apparaître.
+    stub3 = _StubSession()
+    stub3.peer_id = PHONE_ID.lower()
+    os.environ["CAST_IDENTITY_WAIT"] = "2.0"
+    os.environ["CAST_SYNC"] = "0"
+    os.environ["CAST_EXTRA"] = "0"
+    os.environ["CAST_PC_CONTROL"] = "0"
+    late_path = os.path.join(tmpdir, "late-identity.json")
+
+    async def _publish_late() -> None:
+        await asyncio.sleep(0.15)
+        write_identity(late_path)
+
+    late_task = asyncio.ensure_future(_publish_late())
+    late_logs: list[str] = []
+    ok_late = await cast_mod.cast_sequence(
+        stub3, local_ip="127.0.0.1", identity_path=late_path,
+        log=late_logs.append, why="test-late")
+    late_task.cancel()
+    check(ok_late and stub3.cast.cast_sent and len(stub3.sent) == 1
+          and any("pas encore publiée" in line for line in late_logs),
+          "identité publiée pendant CAST_IDENTITY_WAIT : rsp_odmf_key part",
+          f"{len(stub3.sent)} envoi(s)")
+    os.environ["CAST_IDENTITY_WAIT"] = "0"
+    for name in ("CAST_SYNC", "CAST_EXTRA", "CAST_PC_CONTROL"):
+        os.environ.pop(name, None)
 
     await engine.start()
     section("démarrage et appareil local")

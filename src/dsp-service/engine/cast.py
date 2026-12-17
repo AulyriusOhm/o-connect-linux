@@ -151,6 +151,33 @@ def odmf_auth_info_text(identity_path: str) -> str:
     return _validate_auth_text(text, f"identité ODMF {identity_path}")
 
 
+async def wait_identity(identity_path: str, *, log: Callable[[str], None],
+                        timeout: Optional[float] = None,
+                        interval: float = 0.05) -> str:
+    """`odmf_auth_info` en attendant la publication d'identité par cast-service.
+
+    cast-service (spawné par `phoneCast.exe`/le harnais au moment du cast) écrit
+    `/tmp/oplus-cast-identity.json` atomiquement dès que sa signalisation écoute ;
+    `phone_start_mirror` peut arriver avant. On attend `CAST_IDENTITY_WAIT`
+    secondes (défaut 2 s, 0 = aucune attente) au lieu d'abandonner la séquence.
+    """
+    if timeout is None:
+        timeout = float(os.environ.get("CAST_IDENTITY_WAIT", "2.0"))
+    deadline = time.monotonic() + max(0.0, timeout)
+    annonce = False
+    while True:
+        try:
+            return odmf_auth_info_text(identity_path)
+        except CastConfigError as exc:
+            if time.monotonic() >= deadline:
+                raise
+            if not annonce:
+                log(f"CAST identité ODMF pas encore publiée ({exc}) : "
+                    f"attente jusqu'à {timeout:g}s")
+                annonce = True
+            await asyncio.sleep(interval)
+
+
 def cast_params(local_ip: str, identity_path: str) -> dict:
     """com.oplus.linker…CastSceneManager$CastParams (Gson)."""
     return {
@@ -470,6 +497,7 @@ async def cast_sequence(session, *, local_ip: str, identity_path: str,
     try:
         if delay > 0:
             await asyncio.sleep(delay)
+        await wait_identity(identity_path, log=log)
         params = cast_params(local_ip, identity_path)
         log(f"CAST CONFIG port={params['port']} "
             f"component_name={params['component_name']!r} "

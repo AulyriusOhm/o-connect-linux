@@ -134,8 +134,10 @@ webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun
   (`vah265dec`/`vah264dec` d'abord, puis `nvh265dec`/`nvh264dec`, puis
   `vaapih265dec`/`vaapih264dec`) ; sur Fedora 44 ils ne sont pas enregistrés et
   le repli logiciel `libde265dec` / `openh264dec` s'applique.
-* Repli de rendu : `sink="auto"` = GL si un affichage est présent, `waylandsink`
-  sinon, `fakesink` en dernier recours (`--sink fake` pour un test sans écran).
+* Repli de rendu : `sink="auto"` = GL si un serveur X11/Wayland joignable existe
+  (socket `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` ou `/tmp/.X11-unix/X<n>` d'après
+  `DISPLAY`), sinon `fakesink` (`--sink fake` pour forcer un test sans écran).
+  `CAST_MEDIA_SINK` (`auto|gl|wayland|fake`) porte ce choix dans cast-service.
 * La branche audio n'est montée que si le téléphone envoie de l'audio (pad
   `OPUS`).
 
@@ -171,4 +173,12 @@ offre, `GstMediaSession` répond en `recvonly`. La phase 1 imprime le SDP d'offr
 de notre session (avec les attributs de débit) ; la phase 2 échange SDP et
 candidats et mesure trames décodées / fps / résolution / codec, journalise la
 première trame audio décodée et les PLI reçus par l'émetteur après
-`request_keyframe()`.
+`request_keyframe()`. Un contrôle préalable vérifie le repli d'affichage
+(`sinks auto` : sans affichage / `DISPLAY` mort -> `fakesink`, `DISPLAY=:0` -> GL).
+
+La chaîne complète avec le **vrai cast-service** et un faux téléphone (sockets
+ODMF, auth ECDH, offre/réponse, décodage, `onCastSuccess`) :
+
+```
+python3 src/cast-service/selftest_e2e.py
+```

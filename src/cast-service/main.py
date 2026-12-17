@@ -47,16 +47,25 @@ def publish_identity(identity: Identity) -> None:
     `rsp_odmf_key` transporte `odmf_auth_info` : la clé publique avec laquelle le
     téléphone chiffre son `odmf_id`. Le déchiffrement se fait ici, donc c'est cette
     clé-là qui doit partir, et non celle d'un autre processus.
+
+    Écriture atomique (fichier temporaire + `os.replace`) : dsp-service lit ce
+    fichier pendant que cast-service démarre, il ne doit jamais voir un JSON partiel.
     """
     path = config.IDENTITY_PUBLISH_PATH
     if not path:
         return
+    tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(path, "w", encoding="utf-8") as handle:
+        with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(identity.auth_info(), handle, separators=(",", ":"))
-        os.chmod(path, 0o600)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
         LOG.info("identité publiée dans %s", path)
     except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         LOG.warning("identité non publiée (%s) : l'orchestrateur utilisera la sienne",
                     exc)
 
@@ -75,8 +84,15 @@ async def serve(argv=None) -> None:
     LOG.info("cast-service démarrage (mode=%s, phone_model=%r, argv=%s)",
              mode, phone_model, list(argv)[1:])
 
+    # Nouvelle paire de clés : la publication précédente (autre clé) ne doit pas
+    # être lue par dsp-service pendant ce démarrage.
+    existing_key = os.path.exists(config.IDENTITY_KEY_PATH)
     identity = Identity.load_or_create(config.IDENTITY_KEY_PATH, config.IDENTITY_ID_PATH)
-    publish_identity(identity)
+    if not existing_key and config.IDENTITY_PUBLISH_PATH:
+        try:
+            os.unlink(config.IDENTITY_PUBLISH_PATH)
+        except OSError:
+            pass
     cfg = config.build_config()
     events = EventBus(config.EVENT_SOCKET, log=LOG.info)
     await events.start()
@@ -92,6 +108,9 @@ async def serve(argv=None) -> None:
         events.service_unable(str(exc))
         await events.stop()
         raise
+    # Publiée une fois la signalisation liée : sa présence garantit à dsp-service
+    # (qui l'attend avant `rsp_odmf_key`) que le port 7236 accepte déjà le téléphone.
+    publish_identity(identity)
     LOG.info("cast-service prêt : signalisation %s:%d, IPC %s, événements %s "
              "(odmf_id=%s)", cfg.host, port, config.IPC_SOCKET, config.EVENT_SOCKET,
              identity.id_b64)

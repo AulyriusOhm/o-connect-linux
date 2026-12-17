@@ -43,6 +43,10 @@ IDENTITY_PUBLISH_PATH = os.environ.get("CAST_IDENTITY_PUBLISH",
                                        "/tmp/oplus-cast-identity.json")
 
 LOG_LEVEL = os.environ.get("CAST_LOG_LEVEL", "INFO")
+# Port du serveur de temps (§5.9) ; surchargeable pour des tests isolés.
+TIMESYNC_PORT = int(os.environ.get("CAST_TIMESYNC_PORT", "7238"))
+# Sink vidéo : `auto` (GL puis Wayland puis fakesink), `gl`, `wayland` ou `fake`.
+MEDIA_SINK = os.environ.get("CAST_MEDIA_SINK", "auto")
 
 # --- plan de contrôle -------------------------------------------------------
 # Le fps transmis à StartClient est plafonné par l'UI via GetMaxCastFrameRate
@@ -89,6 +93,7 @@ def build_config() -> ControlConfig:
         fold_rotates_with_content=FOLD_ROTATES_WITH_CONTENT,
         hardware_acceleration=HARDWARE_ACCELERATION,
         hardware_info=hardware_info(),
+        timesync_port=TIMESYNC_PORT,
     )
 
 
@@ -132,7 +137,8 @@ def make_media_session(
                    on_local_candidate=on_local_candidate,
                    on_stats=on_stats,
                    on_error=on_error,
-                   video_only=True)
+                   video_only=True,
+                   sink=MEDIA_SINK)
 
 
 def hardware_info() -> dict:
