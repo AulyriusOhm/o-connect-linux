@@ -28,7 +28,9 @@ import hmac
 import json
 import os
 import socket
+import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -565,7 +567,91 @@ def setup_env(tmpdir: str) -> None:
         "CAST_EXTRA_REPEAT": "1",
         "DSP_CAST_AUTOSTART": "1",
         "CAST_IDENTITY_WAIT": "0",
+        "SYNERGY_WSS_PORT": "0",
+        "SYNERGY_CERT": os.path.join(tmpdir, "wss-cert.pem"),
+        "SYNERGY_KEY": os.path.join(tmpdir, "wss-key.pem"),
     })
+
+
+async def _wss_client_frame(opcode: int, payload: bytes) -> bytes:
+    mask = b"\x11\x22\x33\x44"
+    head = bytes([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        head += bytes([0x80 | n])
+    elif n < 65536:
+        head += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+    else:
+        head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+    return head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+
+
+async def check_synergy_wss(tmpdir: str) -> None:
+    from engine import synergy
+    section("wss Synergy (8080) : handshake, reqksc -> rspksc, ping/pong")
+    check(synergy.accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+          == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "Sec-WebSocket-Accept RFC 6455")
+    cert = os.path.join(tmpdir, "wss-cert.pem")
+    key = os.path.join(tmpdir, "wss-key.pem")
+    made = subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=127.0.0.1"],
+        capture_output=True, timeout=30)
+    if made.returncode != 0 or not os.path.exists(cert):
+        check(False, "certificat de test généré (openssl)", made.stderr[-120:].decode("utf-8", "replace"))
+        return
+    logs: list[str] = []
+    hits: list[str] = []
+    srv = synergy.SynergyServer(host="127.0.0.1", port=0, cert=cert, key=key,
+                                log=logs.append,
+                                on_start_mirror=lambda: hits.append("start_mirror"))
+    port = await srv.start()
+    check(bool(port), "serveur wss lié", str(port))
+    if not port:
+        return
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
+    writer.write((
+        "GET / HTTP/1.1\r\nHost: 192.168.42.1:8080\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+    await writer.drain()
+    head = await reader.readuntil(b"\r\n\r\n")
+    check(b"101 Switching Protocols" in head
+          and b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in head, "handshake WS 101")
+    req = {"category": "synergy", "msg_body": {"cmd_body": "", "cmd_type": "reqksc",
+           "cmd_value": -1}, "msg_type": "cmd", "src_role": "synergy"}
+    writer.write(await _wss_client_frame(0x1, json.dumps(req).encode()))
+    writer.write(await _wss_client_frame(0x9, b"ping"))
+    await writer.drain()
+    reply = await asyncio.wait_for(reader.readexactly(2), 3)
+    import struct as _struct
+    n = reply[1] & 0x7F
+    if n == 126:
+        n = _struct.unpack(">H", await reader.readexactly(2))[0]
+    payload = await reader.readexactly(n)
+    obj = json.loads(payload.decode())
+    check(obj.get("msg_body", {}).get("cmd_type") == "rspksc"
+          and len(obj["msg_body"].get("cmd_body", "")) == 32,
+          "reqksc -> rspksc (cmd_body 32 zéros)", payload[:80].decode("utf-8", "replace"))
+    pong = await asyncio.wait_for(reader.readexactly(2), 3)
+    if (pong[1] & 0x7F):
+        await reader.readexactly(pong[1] & 0x7F)
+    check((pong[0] & 0x0F) == 0xA, "ping -> pong")
+    info = {"category": "synergy", "msg_body": {"info_body": "", "info_type": "start_mirror",
+            "info_value": 0}, "msg_type": "info", "src_role": "synergy"}
+    writer.write(await _wss_client_frame(0x1, json.dumps(info).encode()))
+    await writer.drain()
+    ok_hit = await wait_for(lambda: bool(hits), 2)
+    check(ok_hit, "info start_mirror -> on_start_mirror()")
+    check(any("start_mirror" in line for line in logs), "start_mirror journalisé")
+    big = {"category": "synergy", "msg_body": {"info_body": "x" * 5000,
+           "info_type": "wallpaper", "info_value": 0}, "msg_type": "info"}
+    check(len(synergy.summarize(big)) < 200, "summarize tronque les gros corps (wallpaper)")
+    writer.close()
+    await srv.stop()
 
 
 async def run() -> int:
@@ -1016,6 +1102,7 @@ async def run() -> int:
           "mirage_start : clé de premier rang (dispatch 6)")
     await phone2.close()
     await engine2.stop()
+    await check_synergy_wss(tmpdir)
     return report()
 
 

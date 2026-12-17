@@ -81,7 +81,7 @@ import os
 from typing import Callable, Optional
 
 from . import cast as cast_mod
-from . import epi, scp, sdp
+from . import epi, scp, sdp, synergy
 from .cast import CastConfigError
 
 __all__ = ["DspEngine", "CastConfigError"]
@@ -149,6 +149,10 @@ class DspEngine:
             on_session_closed=self._on_session_closed,
             on_session_ready=self._on_session_ready,
             on_peer=self._on_peer)
+        self._wss = synergy.synergy_from_env(
+            log=lambda text: self.log(f"[wss] {text}"), host=self.host,
+            on_start_mirror=self._on_wss_start_mirror)
+        self.wss_start_mirror = False
 
     # ------------------------------------------------------------ cycle de vie
     async def start(self) -> None:
@@ -158,10 +162,13 @@ class DspEngine:
         self._sdp.csp_port = scp_port
         sdp_port = await self._sdp.start(self.host, self._sdp_port)
         epi_ports = await self._epi.start(self.host, self._epi_ports)
-        self.ports = {"sdp": sdp_port, "scp": scp_port, "epi": epi_ports}
+        wss_port = await self._wss.start()
+        self.ports = {"sdp": sdp_port, "scp": scp_port, "epi": epi_ports,
+                      "wss": wss_port}
         self._started = True
         self.log(f"moteur protocole prêt : SDP {sdp_port}, SCP {scp_port}, "
                  f"EPI {', '.join(map(str, epi_ports))} "
+                 f"wss {wss_port if wss_port else 'non démarré'} "
                  f"(device_id={self.device_id}, nom={self.device_name})")
         targets = [t.strip() for t in os.environ.get("DSP_ANNOUNCE_TARGETS", "").split(",")
                    if t.strip()]
@@ -175,8 +182,13 @@ class DspEngine:
         await self._sdp.stop()
         await self._scp.stop()
         await self._epi.stop()
+        await self._wss.stop()
         self._started = False
         self.log("moteur protocole arrêté")
+
+    def _on_wss_start_mirror(self) -> None:
+        self.wss_start_mirror = True
+        self.log("[wss] start_mirror reçu du téléphone (miroir HeyCast 14.x)")
 
     async def _announce_loop(self, targets: list[str]) -> None:
         port = int(os.environ.get("DSP_ANNOUNCE_PORT", "10150"))
