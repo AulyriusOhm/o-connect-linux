@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import socket
 import sys
 import time
@@ -143,7 +144,9 @@ class WfdSink:
         self._appsrc = None
         self._pending_rtp: list[bytes] = []
         self._branch = None
+        self._audio_branch = None
         self._codec = ""
+        self.audio_enabled = os.environ.get("WFD_SINK_AUDIO", "1") != "0"
         self._width = 0
         self._height = 0
         self.frames = 0
@@ -432,6 +435,9 @@ class WfdSink:
         if caps is None or caps.get_size() == 0:
             return
         name = caps.get_structure(0).get_name()
+        if name.startswith("audio/"):
+            self._attach_audio_pad(pad, name)
+            return
         codec = CODEC_BY_CAPS.get(name)
         if codec is None:
             self.log(f"[wfd] pad tsdemux ignoré : {name}")
@@ -453,6 +459,29 @@ class WfdSink:
         branch.decoder.get_static_pad("src").add_probe(
             Gst.PadProbeType.BUFFER, self._on_decoded, None)
         self.log(f"[wfd] branche {codec} montée ({branch.element.get_name()})")
+
+    def _attach_audio_pad(self, pad, name: str) -> None:
+        """Pad audio du TS (AAC-ADTS, `audio/mpeg`) -> faad -> autoaudiosink."""
+        if self._audio_branch is not None:
+            return
+        if not self.audio_enabled:
+            self.log(f"[wfd] pad audio ignoré (WFD_SINK_AUDIO=0) : {name}")
+            return
+        desc = ("fakesink sync=false" if self.sink == "fake"
+                else "faad ! audioconvert ! audioresample ! autoaudiosink")
+        try:
+            branch = Gst.parse_bin_from_description(desc, True)
+            branch.set_name("audio-aac")
+            self._pipeline.add(branch)
+            branch.sync_state_with_parent()
+            result = pad.link(branch.get_static_pad("sink"))
+            if result != Gst.PadLinkReturn.OK:
+                raise RuntimeError(f"liaison audio refusée: {result}")
+        except Exception as exc:                           # noqa: BLE001
+            self.log(f"[wfd] ERREUR branche audio {name}: {exc!r}")
+            return
+        self._audio_branch = branch
+        self.log(f"[wfd] branche audio montée ({name} : {desc})")
 
     def _on_decoded(self, pad, info, user_data=None):
         self.frames += 1
