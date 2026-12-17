@@ -65,6 +65,7 @@ async def run_one(args, transport: str) -> None:
                    log=lambda line: print(line, flush=True))
     stats = {"frames": 0, "width": 0, "height": 0, "codec": "", "exchanges": [],
              "transport": "", "transport_mode": "", "source_params": {},
+             "audio_frames": 0, "audio_codec": "",
              "errors": ["exception"]}
     try:
         stats = await sink.run(until_frames=args.frames, timeout=args.timeout)
@@ -145,6 +146,9 @@ async def run_one(args, transport: str) -> None:
           and stats["height"] == 2772,
           f"[{transport}] codec H265 1272x2772 décodé",
           f"{stats['codec']} {stats['width']}x{stats['height']}")
+    check(stats["audio_codec"] == "AAC" and stats["audio_frames"] >= 1,
+          f"[{transport}] piste audio AAC décodée",
+          f"{stats['audio_codec']} {stats['audio_frames']} trames")
 
 
 def main() -> int:

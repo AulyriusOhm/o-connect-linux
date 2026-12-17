@@ -94,6 +94,35 @@ def encode_params(values: dict) -> bytes:
             + "\r\n").encode("utf-8")
 
 
+def build_audio_branch(sink_desc: str = "fakesink sync=false"):
+    """Branche audio AAC (ADTS) : `aacparse -> avdec_aac -> convert -> resample -> sink`."""
+    factories = ["aacparse", "avdec_aac", "audioconvert", "audioresample"]
+    elements = []
+    for factory in factories:
+        element = Gst.ElementFactory.make(factory)
+        if element is None:
+            raise RuntimeError(f"élément GStreamer absent : {factory}")
+        elements.append(element)
+    parts = sink_desc.split()
+    sink_element = Gst.ElementFactory.make(parts[0], "audiosink")
+    if sink_element is None:
+        raise RuntimeError(f"sink audio absent : {parts[0]}")
+    if parts[0] == "fakesink":
+        sink_element.set_property("sync", False)
+    try:
+        sink_element.set_property("async", False)
+    except TypeError:
+        pass
+    elements.append(sink_element)
+    bin_ = Gst.Bin.new("es-aac")
+    for element in elements:
+        bin_.add(element)
+    for previous, current in zip(elements, elements[1:]):
+        previous.link(current)
+    bin_.add_pad(Gst.GhostPad.new("sink", elements[0].get_static_pad("sink")))
+    return bin_, elements[1]
+
+
 def presentation_url_of(params: dict, host: str, port: int) -> str:
     """URL du flux : `wfd_presentation_URL` du source, sinon convention WFD."""
     raw = params.get("wfd_presentation_url", "")
@@ -108,7 +137,7 @@ class WfdSink:
                  sink: str = "auto", video_format: str = "", audio_codecs: str = "",
                  transport: str = "udp", connect_timeout: float = 0.0,
                  handshake_timeout: float = 3.0, idr_interval: float = 0.0,
-                 log=print) -> None:
+                 audio: str = "auto", log=print) -> None:
         self.host = host
         self.port = int(port)
         self.video_port = int(video_port) or free_udp_port()
@@ -119,6 +148,7 @@ class WfdSink:
         self.connect_timeout = float(connect_timeout)
         self.handshake_timeout = float(handshake_timeout)
         self.idr_interval = float(idr_interval)
+        self.audio = audio
         self.log = log
 
         self.reader: asyncio.StreamReader | None = None
@@ -147,7 +177,10 @@ class WfdSink:
         self._width = 0
         self._height = 0
         self.frames = 0
+        self.audio_frames = 0
+        self.audio_codec = ""
         self.errors: list[str] = []
+        self.warnings: list[str] = []
         self._closed = False
 
     # --- capacités du sink --------------------------------------------------
@@ -432,6 +465,9 @@ class WfdSink:
         if caps is None or caps.get_size() == 0:
             return
         name = caps.get_structure(0).get_name()
+        if name.startswith("audio/"):
+            self._attach_audio(pad, caps)
+            return
         codec = CODEC_BY_CAPS.get(name)
         if codec is None:
             self.log(f"[wfd] pad tsdemux ignoré : {name}")
@@ -453,6 +489,44 @@ class WfdSink:
         branch.decoder.get_static_pad("src").add_probe(
             Gst.PadProbeType.BUFFER, self._on_decoded, None)
         self.log(f"[wfd] branche {codec} montée ({branch.element.get_name()})")
+
+    def _audio_sink_description(self) -> str:
+        if self.sink == "fake" or self.audio == "fake":
+            return "fakesink sync=false"
+        for factory in ("pulsesink", "pipewiresink", "autoaudiosink"):
+            if gst_pipeline.has_element(factory):
+                return factory
+        return "fakesink sync=false"
+
+    def _attach_audio(self, pad: Gst.Pad, caps: Gst.Caps) -> None:
+        if self.audio == "none":
+            self.log("[wfd] audio ignoré (--audio none)")
+            return
+        structure = caps.get_structure(0)
+        if structure.get_name() not in ("audio/mpeg", "audio/x-aac"):
+            self.log(f"[wfd] audio tsdemux ignoré : {structure.get_name()}")
+            return
+        try:
+            bin_, decoder = build_audio_branch(self._audio_sink_description())
+            self._pipeline.add(bin_)
+            bin_.sync_state_with_parent()
+            result = pad.link(bin_.get_static_pad("sink"))
+            if result != Gst.PadLinkReturn.OK:
+                raise RuntimeError(f"liaison audio refusée: {result}")
+            decoder.get_static_pad("src").add_probe(
+                Gst.PadProbeType.BUFFER, self._on_audio_decoded, None)
+        except Exception as exc:                           # noqa: BLE001
+            self.warnings.append(f"audio: {exc!r}")
+            self.log(f"[wfd] audio non monté : {exc!r}")
+            return
+        self.audio_codec = "AAC"
+        self.log(f"[wfd] branche audio AAC montée ({self._audio_sink_description()})")
+
+    def _on_audio_decoded(self, pad, info, user_data=None):
+        self.audio_frames += 1
+        if self.audio_frames == 1:
+            self.log("[wfd] PREMIÈRE TRAME AUDIO DÉCODÉE (AAC)")
+        return Gst.PadProbeReturn.OK
 
     def _on_decoded(self, pad, info, user_data=None):
         self.frames += 1
@@ -480,8 +554,8 @@ class WfdSink:
                     "! tsdemux name=demux")
         else:
             desc = (f"udpsrc name=src port={self.video_port} "
-                    f"caps=\"{caps}\" ! rtpmp2tdepay name=depay "
-                    "! tsdemux name=demux")
+                    f"buffer-size=8388608 caps=\"{caps}\" "
+                    "! rtpmp2tdepay name=depay ! tsdemux name=demux")
         self._pipeline = Gst.parse_launch(desc)
         if self.transport_mode == "tcp":
             self._appsrc = self._pipeline.get_by_name("src")
@@ -544,6 +618,8 @@ class WfdSink:
             "width": self._width,
             "height": self._height,
             "codec": self._codec,
+            "audio_codec": self.audio_codec,
+            "audio_frames": self.audio_frames,
             "transport": self.transport,
             "transport_mode": self.transport_mode,
             "exchanges": list(self.exchanges),
@@ -571,7 +647,7 @@ async def _amain(args) -> int:
                    sink=args.sink, video_format=args.video_format,
                    audio_codecs=args.audio_codecs, transport=args.transport,
                    connect_timeout=args.connect_timeout,
-                   idr_interval=args.request_idr,
+                   idr_interval=args.request_idr, audio=args.audio,
                    log=lambda line: print(line, flush=True))
     try:
         stats = await sink.run(until_frames=args.until_frames,
@@ -607,6 +683,9 @@ def main() -> int:
     parser.add_argument("--request-idr", type=float, default=0.0, metavar="SEC",
                         help="envoie SET_PARAMETER wfd_idr_request toutes les N s "
                              "(0 = jamais)")
+    parser.add_argument("--audio", default="auto",
+                        choices=("auto", "fake", "none"),
+                        help="piste AAC (auto=autoaudiosink, fake=fakesink, none=ignorée)")
     args = parser.parse_args()
     return asyncio.run(_amain(args))
 
