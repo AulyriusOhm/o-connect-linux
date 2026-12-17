@@ -900,6 +900,17 @@ wlan0↔eth0.
 
 ### 6.6 Récapitulatif actionnable (ce qui manque dans l'ordre)
 
+> **Mise à jour 13:57 (patch de TEST @lead, vérifié sur l'émulateur)** : le contournement
+> « transport ETHERNET accepté + `v.d.g0()`→eth0 + `sm.b.h` transport 3 » rend
+> `AndroidMultiLanServer` opérationnel sur eth0 (`userNif=[eth0 ... LISTEN JOIN],
+> tcpServer LISTEN, ipv4=192.168.42.10`) et le téléphone a émis des datagrammes UDP
+> (194 o.) vers `239.255.255.250:10150` à 13:56:48. Les étapes 1–2 ci-dessous (wlan0,
+> IPv4 LAN) sont donc **remplacées par ce patch** ; il reste l'étape 3 (re-déclenchement
+> UI PTC), l'étape 4 (client MyDevices/plan LAN pour afficher), l'étape 5 (répondeur UDP
+> du PC) et le décodage du datagramme (§6.3 : le payload UDP est le **même texte SDP
+> `QUERY`** que le probe TCP, produit par `QueryPacket.nativeUnpackQuery`, pas un format
+> binaire distinct).
+
 1. `wlan0` dans l'invité **avec une IPv4 du réseau LAN** : `192.168.42.11/24` (pas
    `10.99.0.2/24`), car (a) `sm.x.a.b` binde le socket de réception/émission sur cette
    IPv4:10151 et refuse sans IPv4, (b) l'IP source du QUERY et l'adresse de réponse
