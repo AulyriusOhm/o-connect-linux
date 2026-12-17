@@ -28,12 +28,15 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from . import ukey2
+
 CURVE = ec.SECP256R1()
 
 PROTO_THREADED = 0x30
 SCP_PORT_DEFAULT = 10152
 
 MSG_HELLO, MSG_SYNC, MSG_SYNC_SECURE = 0, 1, 2
+MSG_UKEY2_INIT, MSG_UKEY2_FINISHED = 3, 4
 MSG_DISCONNECT = 65535
 
 
@@ -219,10 +222,14 @@ class ScpResponder:
                  log: Callable[[str], None],
                  identity_path: Optional[str] = None,
                  legacy_identity: Optional[str] = None,
+                 device_name: str = "DeepPurple",
+                 model_id: str = "000000",
                  on_peer: Optional[Callable[[str, str], None]] = None) -> None:
         self.device_id = device_id.upper()
         self.ksc = ksc
         self.alias = alias
+        self.device_name = device_name or "DeepPurple"
+        self.model_id = model_id or "000000"
         self.log = log
         self.identity_path = identity_path or "/tmp/oplus-dsp-scp-identity.pem"
         self.legacy_identity = legacy_identity
@@ -231,6 +238,7 @@ class ScpResponder:
         self.port = SCP_PORT_DEFAULT
         self._server: Optional[asyncio.AbstractServer] = None
         self._sessions: set[ScpSession] = set()
+        self._probes: dict[tuple[str, int], asyncio.Task] = {}
 
     async def start(self, host: str, port: int) -> int:
         if self.legacy_identity:
@@ -242,6 +250,9 @@ class ScpResponder:
         return self.port
 
     async def stop(self) -> None:
+        for task in list(self._probes.values()):
+            task.cancel()
+        self._probes.clear()
         for session in list(self._sessions):
             self._close(session)
         if self._server is not None:
@@ -265,6 +276,7 @@ class ScpResponder:
         session = ScpSession(reader, writer, peer)
         self._sessions.add(session)
         self.log(f"SCP-CONNECTED {peer}")
+        self._start_cloud_probe(str(peer[0]))
         buf = b""
         try:
             while True:
@@ -283,6 +295,52 @@ class ScpResponder:
         finally:
             self._close(session)
             self.log(f"SCP-CLOSED {peer}")
+
+    # ------------------------------------------- sonde LAN (CloudProbeConnection)
+    def _start_cloud_probe(self, peer_ip: str) -> None:
+        """Le téléphone attend que le pair se connecte à lui sur 10153
+        (`CloudProbeConnection.startListenProbe`, legacy `probe_phone`) pour valider
+        le chemin LAN ; sinon `lan probe fail, retry other connect` + DISCONNECT
+        « wlan connect failed ». Fenêtre ~2 s (PairContract), on réessaie ~8 s."""
+        if os.environ.get("DSP_CLOUD_PROBE", "1") == "0":
+            return
+        try:
+            port = int(os.environ.get("DSP_CLOUD_PROBE_PORT", "10153"))
+            tries = int(os.environ.get("DSP_CLOUD_PROBE_TRIES", "40"))
+            delay = float(os.environ.get("DSP_CLOUD_PROBE_DELAY", "0.2"))
+        except ValueError:
+            port, tries, delay = 10153, 40, 0.2
+        key = (peer_ip, port)
+        if key in self._probes:
+            return
+        self._probes[key] = asyncio.ensure_future(
+            self._cloud_probe(peer_ip, port, tries, delay))
+
+    async def _cloud_probe(self, ip: str, port: int, tries: int,
+                           delay: float) -> None:
+        try:
+            for _ in range(max(1, tries)):
+                try:
+                    reader, writer = await asyncio.open_connection(ip, port)
+                except (OSError, asyncio.TimeoutError):
+                    await asyncio.sleep(delay)
+                    continue
+                self.log(f"SCP sonde LAN {ip}:{port} connectée (CloudProbe)")
+                try:
+                    while await reader.read(4096):
+                        pass
+                except (OSError, asyncio.CancelledError):
+                    pass
+                finally:
+                    try:
+                        writer.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.log(f"SCP sonde LAN {ip}:{port} fermée")
+                return
+            self.log(f"SCP sonde LAN {ip}:{port} impossible ({tries} essais)")
+        finally:
+            self._probes.pop((ip, port), None)
 
     # ---------------------------------------------------------------- trames
     def _on_packet(self, session: ScpSession, pkt: bytes) -> None:
@@ -311,7 +369,11 @@ class ScpResponder:
             return _mirror(frame, inner_tag_index=0)        # hello
         if body.startswith(b"\x08\x01\x12"):
             self._note_fiche(session, body)
-            return _mirror(frame, inner_tag_index=1)        # fiche
+            return self._build_sync_reply(session, frame)
+        if body.startswith(b"\x08\x03\x12"):
+            return self._on_ukey2_init(session, frame)
+        if body.startswith(b"\x08\x04\x12"):
+            return self._on_ukey2_finished(session, frame)
         if body.startswith(b"\x08\x05\x12"):
             return self._build_ver_reply(frame)
         if body.startswith(b"\x08\x06\x12"):
@@ -342,6 +404,68 @@ class ScpResponder:
         if info:
             session.state["fiche"] = info
             self.log(f"SCP fiche {session.peer[0]} : {info}")
+
+    def _build_sync_reply(self, session: ScpSession, frame: bytes) -> bytes:
+        """SYNC (ScpSyncData x0, cf. ag/x0.java) : {1:deviceName, 2:keyType,
+        3:customData, 4:deviceType, 5:activeTriggerMode, 6:modelId, 7:linkType}.
+
+        Le client vérifie (ws/c.java:199-211) que keyType vaut son keyType local
+        (UKEY2=1 sans compte O+) ou BOTH(3) ; le miroir qui incrémentait le 2e
+        varint transformait UKEY2(1) en OOBKEY(2) -> erreur 2509 'key type not
+        match'. On échoie donc keyType et on annonce un PC (deviceType=6)."""
+        body = frame[12:]
+        _, off = read_varint(body, 1)
+        mlen, i = read_varint(body, off + 1)
+        fields = pb_fields(body[i:i + mlen])
+        key_type = fields.get(2, 1)
+        if not isinstance(key_type, int):
+            key_type = 1
+        custom = fields.get(3, b"")
+        if not isinstance(custom, bytes):
+            custom = b""
+        active = fields.get(5, 0)
+        if not isinstance(active, int):
+            active = 0
+        link = fields.get(7, 1)
+        if not isinstance(link, int):
+            link = 1
+        sub = (pb_bytes(1, self.device_name.encode()) + pb_int(2, key_type)
+               + pb_bytes(3, custom) + pb_int(4, 6) + pb_int(5, active)
+               + pb_bytes(6, self.model_id.encode()) + pb_int(7, link))
+        session.state["key_type"] = key_type
+        self.log(f"SCP SYNC keyType={key_type} -> réponse (écho keyType, "
+                 f"deviceType=6, {self.device_name})")
+        return _frame_out(frame, pb_int(1, MSG_SYNC) + pb_bytes(2, sub))
+
+    def _on_ukey2_init(self, session: ScpSession, frame: bytes) -> Optional[bytes]:
+        body = frame[12:]
+        _, off = read_varint(body, 1)
+        mlen, i = read_varint(body, off + 1)
+        data = body[i:i + mlen]
+        responder = session.state.get("ukey2")
+        if responder is None:
+            responder = ukey2.Ukey2Responder()
+            session.state["ukey2"] = responder
+        server_init = responder.process_client_init(data)
+        self.log(f"SCP UKEY2_INIT ({len(data)} o.) -> SERVER_INIT "
+                 f"({len(server_init)} o.)")
+        return _frame_out(frame, pb_int(1, MSG_UKEY2_INIT) + pb_bytes(2, server_init))
+
+    def _on_ukey2_finished(self, session: ScpSession, frame: bytes) -> Optional[bytes]:
+        body = frame[12:]
+        _, off = read_varint(body, 1)
+        mlen, i = read_varint(body, off + 1)
+        data = body[i:i + mlen]
+        responder = session.state.get("ukey2")
+        if responder is None or not data:
+            self.log("SCP UKEY2_FINISHED inattendu (pas de UKEY2_INIT)")
+            return _frame_out(frame, pb_int(1, MSG_UKEY2_FINISHED) + pb_bytes(2, b""))
+        key = responder.process_client_finished(data)
+        session.state["session_key"] = key
+        session.state["channel_nonce"] = responder.channel_nonce
+        self.log(f"SCP UKEY2 terminé key={key.hex()[:16]}… "
+                 f"nonce={responder.channel_nonce.hex()}")
+        return _frame_out(frame, pb_int(1, MSG_UKEY2_FINISHED) + pb_bytes(2, b""))
 
     def _build_ver_reply(self, frame: bytes) -> bytes:
         req, _, _, _, _ = _json_from_frame(frame)
@@ -463,6 +587,25 @@ class ScpResponder:
         if plain is None:
             self.log(f"SCP canal non déchiffré ({len(body)} o., nonces connus : "
                      f"{[n for n in ('channel_nonce', 'peer_nonce') if st.get(n)]})")
+            uk = st.get("ukey2")
+            if uk is not None and getattr(uk, "finished", False):
+                try:
+                    import json as _json
+                    rec = {
+                        "client_init": uk._client_init_raw.hex(),
+                        "server_init": uk._server_init_raw.hex(),
+                        "iv_spec": uk.iv_spec.hex(),
+                        "secret": uk.secret.hex(),
+                        "next_key": uk.next_key.hex(),
+                        "client_key": uk.client_key.hex(),
+                        "server_key": uk.server_key.hex(),
+                        "body": body.hex(),
+                        "frame": pkt.hex(),
+                    }
+                    with open("/tmp/ukey2_fail.jsonl", "a") as _fh:
+                        _fh.write(_json.dumps(rec) + "\n")
+                except Exception:  # noqa: BLE001
+                    pass
             return
         self._on_channel_plain(session, plain, pkt[1])
 

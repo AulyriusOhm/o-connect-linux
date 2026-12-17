@@ -109,6 +109,74 @@ async def can_connect(port: int, timeout: float = 1.5) -> bool:
     return False
 
 
+async def ukey2_scp_probe(port: int, device_id: str) -> dict:
+    """Client SCP/UKY2 tel que le téléphone sans compte O+ (ws/c.java + ScpUKey2)."""
+    from engine import ukey2 as uk
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    info: dict = {}
+    # SYNC x0 : keyType=1 (UKEY2)
+    x0 = (scp_mod.pb_bytes(1, b"PHONE") + scp_mod.pb_int(2, 1)
+          + scp_mod.pb_bytes(3, b"{}") + scp_mod.pb_int(4, 8)
+          + scp_mod.pb_int(5, 0) + scp_mod.pb_bytes(6, b"000000")
+          + scp_mod.pb_int(7, 1))
+    writer.write(scp_packet(0x30, scp_mod.pb_int(1, 1) + scp_mod.pb_bytes(2, x0)))
+    await writer.drain()
+    head, body = await scp_read(reader)
+    sync = scp_mod.pb_fields(scp_mod.pb_fields(body)[2])
+    info["sync_keytype"] = sync.get(2)
+    info["sync_dt"] = sync.get(4)
+    info["sync_name"] = sync.get(1)
+
+    priv = ec.generate_private_key(ec.SECP256R1())
+    iv_spec = os.urandom(16)
+    gpk = uk._encode_ec_public_key(priv.public_key())
+    fin_raw = scp_mod.pb_int(1, 4) + scp_mod.pb_bytes(
+        2, scp_mod.pb_bytes(1, gpk) + scp_mod.pb_bytes(2, iv_spec))
+    commitment = hashlib.sha512(fin_raw).digest()
+    ci_pb = (scp_mod.pb_int(1, 1) + scp_mod.pb_bytes(2, os.urandom(32))
+             + scp_mod.pb_bytes(3, scp_mod.pb_int(1, 100)
+                                + scp_mod.pb_bytes(2, commitment))
+             + scp_mod.pb_bytes(4, b"AES_256_CBC-HMAC_SHA256"))
+    ci_raw = scp_mod.pb_int(1, 2) + scp_mod.pb_bytes(2, ci_pb)
+    writer.write(scp_packet(0x30, scp_mod.pb_int(1, 3) + scp_mod.pb_bytes(2, ci_raw)))
+    await writer.drain()
+    _, body = await scp_read(reader)
+    si_raw = scp_mod.pb_fields(body)[2]
+    si_msg = scp_mod.pb_fields(si_raw)
+    si = scp_mod.pb_fields(si_msg[2])
+    info["server_init_ok"] = (si_msg.get(1) == 3 and si.get(1) == 1
+                              and len(si.get(2, b"")) == 32
+                              and si.get(3) == 100)
+    spub = uk._decode_ec_public_key(si[4])
+    secret = hashlib.sha256(priv.exchange(ec.ECDH(), spub)).digest()
+    transcript = ci_raw + si_raw
+    nxt = uk._hkdf(secret, b"UKEY2 v1 next", transcript)
+    client_key = uk._hkdf(nxt, uk.KEY_SALT, b"client")
+    writer.write(scp_packet(0x30, scp_mod.pb_int(1, 4) + scp_mod.pb_bytes(2, fin_raw)))
+    await writer.drain()
+    head, body = await scp_read(reader)
+    info["finished_ack"] = head[1] == 0x34 and scp_mod.pb_fields(body).get(1) == 4
+
+    nonce = iv_spec[:12]
+    z0 = (scp_mod.pb_bytes(1, device_id.encode())
+          + scp_mod.pb_bytes(2, os.urandom(16)) + scp_mod.pb_bytes(3, os.urandom(6)))
+    pt = scp_mod.pb_int(1, 2) + scp_mod.pb_bytes(2, z0)
+    ct = AESGCM(client_key).encrypt(nonce, pt, None)
+    writer.write(scp_packet(0x38, ct))
+    await writer.drain()
+    _, body = await scp_read(reader)
+    try:
+        plain = AESGCM(client_key).decrypt(nonce, body, None)
+        sub = scp_mod.pb_fields(scp_mod.pb_fields(plain)[2])
+        info["ukey2_channel_ok"] = (scp_mod.pb_fields(plain).get(1) == 2
+                                    and sub.get(1) == ENGINE_ID.encode())
+    except Exception as exc:  # noqa: BLE001
+        info["ukey2_channel_ok"] = False
+        info["ukey2_channel_err"] = repr(exc)
+    writer.close()
+    return info
+
+
 class FakePhone:
     """Téléphone de test : SCP, EPI/TL, databus, réponses automatiques."""
 
@@ -156,7 +224,9 @@ class FakePhone:
         await writer.drain()
         head, body = await scp_read(reader)
         inner2 = scp_mod.pb_fields(scp_mod.pb_fields(body)[2])
-        info["fiche_varint_inc"] = inner2.get(2) == 2
+        # Réponse SYNC sémantique : keyType écho (UKEY2=1, pas +1) et PC (DT=6).
+        info["fiche_keytype_echo"] = inner2.get(2) == 1
+        info["fiche_device_type_pc"] = inner2.get(4) == 6
 
         ver_req = json.dumps({"ver": [1, 2, 3], "op": 0},
                              separators=(",", ":")).encode()
@@ -653,7 +723,8 @@ async def run() -> int:
     scp_info = await phone.scp_handshake(engine.ports["scp"])
     check(scp_info.get("hello_type") == 0x34 and scp_info.get("hello_nonce_inc"),
           "hello miroir (type 0x34, nonce+1)")
-    check(scp_info.get("fiche_varint_inc"), "fiche miroir (varint témoin +1)")
+    check(scp_info.get("fiche_keytype_echo"), "SYNC: keyType écho (UKEY2=1, pas +1)")
+    check(scp_info.get("fiche_device_type_pc"), "SYNC: deviceType=6 (PC) annoncé")
     check(scp_info.get("ver_ok"), "ver : version max choisie (3) + op 1")
     check(scp_info.get("salt_ok"), "salt : sel/id 32 o., keyId, op+1")
     check(scp_info.get("keychange_ok"), "ServerKeyChange : tpk/pk/pks/pkv/op")
@@ -665,6 +736,16 @@ async def run() -> int:
           str(scp_info.get("sync_secure_err", "")))
     check(phone.ksc and phone.alias, "ksc/alias du PC reçus pour l'auth EPI",
           f"ksc={phone.ksc.hex()} alias={phone.alias.hex()}")
+
+    # Téléphone sans compte O+ : SYNC keyType=UKEY2(1) puis handshake UKEY2 + canal.
+    uk_info = await ukey2_scp_probe(engine.ports["scp"], PHONE_ID)
+    check(uk_info.get("sync_keytype") == 1 and uk_info.get("sync_dt") == 6,
+          "SYNC UKEY2 : keyType écho=1, deviceType=6")
+    check(uk_info.get("server_init_ok"), "UKEY2 : SERVER_INIT (P256_SHA512, pk EC_P256)")
+    check(uk_info.get("finished_ack"), "UKEY2 : CLIENT_FINISHED -> ack type 4")
+    check(uk_info.get("ukey2_channel_ok"),
+          "canal UKEY2 (clientKey/iv_spec[:12]) : SYNC_SECURE déchiffré",
+          str(uk_info.get("ukey2_channel_err", "")))
 
     # ------------------------------------------------------------------- EPI
     section("EPI : OFFER, auth ksc, type 0 / Capex")

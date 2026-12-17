@@ -128,6 +128,7 @@ class DspEngine:
         self._scp = scp.ScpResponder(
             device_id=self.device_id, ksc=self.ksc, alias=self.ksc_alias,
             log=lambda text: self.log(f"[scp] {text}"),
+            device_name=self.device_name,
             identity_path=os.environ.get("OCONNECT_SCP_IDENTITY_KEY",
                                         "/tmp/oplus-dsp-scp-identity.pem"),
             legacy_identity=os.environ.get("SCP_IDENTITY_JSON"),
