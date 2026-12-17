@@ -423,8 +423,13 @@ class ScpResponder:
         phone_custom = fields.get(3, b"")
         if not isinstance(phone_custom, bytes):
             phone_custom = b""
-        lan_port = int(os.environ.get("SYNERGY_WSS_PORT", "8080"))
-        custom = pb_int(1, lan_port) if lan_port > 0 else phone_custom
+        # Ne PAS annoncer le port LAN (ScpLanInfo.port=8080) ici : il est repris par la
+        # couche datatrans du téléphone comme port du serveur EPI (au lieu de 46888), la
+        # connexion EPI aboutit sur le wss 8080 et meurt en PD timer expired -> pas de
+        # session TL, pas de onConnected UI (régression 5e5d533, run 23:49). On échoit
+        # le customData du téléphone (vide) comme au run validé 15:09 ; OPSynergy 14.x
+        # utilise DEFAULT_SYNERGY_PORT_FOR_PC=8080 si mIpPort<=0.
+        custom = phone_custom
         active = fields.get(5, 0)
         if not isinstance(active, int):
             active = 0
@@ -437,8 +442,7 @@ class ScpResponder:
         session.state["key_type"] = key_type
         self.log(f"SCP SYNC keyType={key_type} -> réponse (écho keyType, "
                  f"deviceType=6, {self.device_name}, "
-                 f"customData(phone)={phone_custom.hex() or '-'} "
-                 f"-> lan_port={lan_port if lan_port > 0 else '-'})")
+                 f"customData(phone)={phone_custom.hex() or '-'} -> écho)")
         return _frame_out(frame, pb_int(1, MSG_SYNC) + pb_bytes(2, sub))
 
     def _on_ukey2_init(self, session: ScpSession, frame: bytes) -> Optional[bytes]:
