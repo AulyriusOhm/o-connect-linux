@@ -1,12 +1,16 @@
 """Faux source WFD/HeyCast 14.x (pour selftest) : serveur RTSP + RTP/MPEG-TS.
 
 Imite le serveur RTSP du téléphone 14.x (`libheycastcore.so`, fork
-`WifiDisplaySource`) tel qu'observé en live : à la connexion TCP le source parle en
-premier (`OPTIONS *` puis `GET_PARAMETER` demandant les capacités du sink, auxquelles
-le sink doit répondre par des **valeurs**) ; le sink enchaîne `GET_PARAMETER`
-(capacités du source), `SET_PARAMETER` (choix + `wfd_presentation_URL` +
-`wfd_trigger_method: SETUP`), puis le source envoie le trigger SETUP ; le sink fait
-`SETUP` (`RTP/AVP/UDP;unicast;client_port=P-P+1`) puis `PLAY` → RTP/MPEG-TS.
+`WifiDisplaySource`) tel qu'observé en live (fenêtres 16:05/16:09) : le source
+**pilote tout** à la connexion TCP :
+
+    OPTIONS * (CSeq 1)                             -> sink 200 Public
+    GET_PARAMETER rtsp://localhost/wfd1.0 (noms)   -> sink 200, VALEURS des capacités
+    SET_PARAMETER rtsp://localhost/wfd1.0          -> sink 200
+        (paramètres négociés + wfd_presentation_URL: rtsp://<tel>:<port>/wfd1.0/streamid=0 none)
+    puis le sink enchaîne SETUP (RTP/AVP/UDP;unicast;client_port=P-P+1) et PLAY
+    -> RTP/MPEG-TS. Tout GET_PARAMETER/SET_PARAMETER du sink -> 454 Session Not Found
+    (comportement réel du fork).
 """
 
 from __future__ import annotations
@@ -23,14 +27,10 @@ if str(ROOT) not in sys.path:
 
 PUBLIC = ("org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, "
           "SET_PARAMETER, RECONFIG, SET_INPUT_FPS")
-VIDEO_CAPS = "00 00 01 01 00000040 00000000 00000000 00 0000 0000 00 none none"
-AUDIO_CAPS = "LPCM 00000002 00"
+SOURCE_UIBC = ("input_category_list=GENERIC,HIDC;generic_cap_list=SingleTouch, "
+               "MultiTouch;hidc_cap_list=Keyboard/USB, Keyboard/BT;port=4321")
 SINK_REQUIRED = ("wfd_video_formats", "wfd_audio_codecs", "wfd_client_rtp_ports",
                  "wfd_uibc_capability")
-M4_REQUIRED = ("wfd_video_formats", "wfd_audio_codecs", "wfd_client_rtp_ports",
-               "wfd_uibc_capability", "wfd_presentation_url",
-               "wfd_trigger_method", "wfd_pc_display_mode",
-               "wfd_car_display_mode", "osc_display_mode")
 PAYLOADER = {"h265": "h265parse", "h264": "h264parse"}
 
 
@@ -55,8 +55,12 @@ class WfdSource:
         self.port = 0
         self.errors: list[str] = []
         self.requests: list[tuple[str, str]] = []
-        self.m4_params: dict = {}
+        self.request_statuses: list[int] = []
         self.sink_caps: dict = {}
+        self.sink_caps_headers: dict = {}
+        self.m1_headers: dict = {}
+        self.sink_cseqs: list[int] = []
+        self.sink_rejected: list[str] = []
         self.client_port = 0
         self.played = False
         self._server: asyncio.AbstractServer | None = None
@@ -194,82 +198,70 @@ class WfdSource:
             self._pending.pop(cseq, None)
             raise
         self.requests.append((method, url.rsplit("/", 1)[-1] if url != "*" else "*"))
+        self.request_statuses.append(status)
         return status, resp_headers, resp_body
 
+    def _negotiated_set_parameter(self) -> bytes:
+        lines = [
+            f"wfd_video_formats: {self.sink_caps.get('wfd_video_formats', '')}",
+            f"wfd_audio_codecs: {self.sink_caps.get('wfd_audio_codecs', '')}",
+            f"wfd_presentation_URL: rtsp://{self.host}:{self.port}/wfd1.0/"
+            "streamid=0 none",
+            f"wfd_client_rtp_ports: "
+            f"{self.sink_caps.get('wfd_client_rtp_ports', '')}",
+            f"wfd_uibc_capability: {SOURCE_UIBC}",
+            "Rotation: 0",
+        ]
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
     async def _source_handshake(self) -> None:
-        """Le source parle en premier : OPTIONS puis GET_PARAMETER (noms)."""
+        """Le source pilote : OPTIONS, GET_PARAMETER(noms), SET_PARAMETER négocié."""
         try:
-            status, _h, _b = await self._request(
+            status, m1_headers, _b = await self._request(
                 "OPTIONS", "*", {"Require": "org.wfa.wfd1.0"})
+            self.m1_headers = m1_headers
             if status != 200:
                 self.errors.append(f"réponse OPTIONS du sink -> {status}")
                 return
             names = ("wfd_video_formats\r\nwfd_audio_codecs\r\n"
                      "wfd_client_rtp_ports\r\nwfd_uibc_capability\r\n").encode()
-            status, _h, body = await self._request(
+            status, cap_headers, body = await self._request(
                 "GET_PARAMETER", "rtsp://localhost/wfd1.0",
                 {"Content-Type": "text/parameters"}, names)
             if status != 200:
                 self.errors.append(f"réponse GET_PARAMETER du sink -> {status}")
                 return
             self.sink_caps = _parse_params(body)
+            self.sink_caps_headers = cap_headers
             missing = [k for k in SINK_REQUIRED if k not in self.sink_caps]
             if missing:
                 self.errors.append(f"capacités sink manquantes : {missing}")
+                return
             match = re.search(r"unicast\s+(\d+)",
                               self.sink_caps.get("wfd_client_rtp_ports", ""))
             if match:
                 self.client_port = int(match.group(1))
             self.log(f"[fake-wfd] capacités sink reçues : {self.sink_caps}")
-        except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
-            self.errors.append(f"handshake source interrompu : {exc!r}")
-
-    def _source_params_body(self) -> bytes:
-        lines = [
-            f"wfd_video_formats: {VIDEO_CAPS}",
-            f"wfd_audio_codecs: {AUDIO_CAPS}",
-            "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 19000 0 mode=play",
-            f"wfd_presentation_URL: rtsp://{self.host}:{self.port}/wfd1.0/streamid=0 none",
-            "wfd_pc_display_mode: 1272 2772",
-            "wfd_car_display_mode: 0 0",
-            "osc_display_mode: 0",
-            "wfd_uibc_capability: input_category_list=GENERIC;"
-            "generic_cap_list=SingleTouch;port=4321",
-        ]
-        return ("\r\n".join(lines) + "\r\n").encode("utf-8")
-
-    async def _send_trigger(self) -> None:
-        try:
-            await self._request(
+            status, _h, _b = await self._request(
                 "SET_PARAMETER", "rtsp://localhost/wfd1.0",
                 {"Content-Type": "text/parameters"},
-                b"wfd_trigger_method: SETUP\r\n")
+                self._negotiated_set_parameter())
+            if status != 200:
+                self.errors.append(f"réponse SET_PARAMETER du sink -> {status}")
         except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
-            self.errors.append(f"trigger SETUP non acquitté : {exc!r}")
+            self.errors.append(f"handshake source interrompu : {exc!r}")
 
     async def _on_request(self, message) -> None:
         _, method, url, headers, body = message
         cseq = headers.get("cseq", "0")
+        if cseq.isdigit():
+            self.sink_cseqs.append(int(cseq))
         session = {"Session": "1;timeout=60"}
         if method == "OPTIONS":
             await self._reply(cseq, 200, {"Public": PUBLIC})
-        elif method == "GET_PARAMETER":
-            await self._reply(cseq, 200,
-                              {"Content-Type": "text/parameters"}, 
-                              self._source_params_body())
-        elif method == "SET_PARAMETER":
-            params = _parse_params(body)
-            missing = [key for key in M4_REQUIRED if key not in params]
-            if missing:
-                self.errors.append(f"M4 incomplet : {missing}")
-                await self._reply(cseq, 400)
-                return
-            self.m4_params = params
-            match = re.search(r"unicast\s+(\d+)", params["wfd_client_rtp_ports"])
-            if match:
-                self.client_port = int(match.group(1))
-            await self._reply(cseq, 200, session)
-            asyncio.ensure_future(self._send_trigger())
+        elif method in ("GET_PARAMETER", "SET_PARAMETER"):
+            self.sink_rejected.append(method)
+            await self._reply(cseq, 454, session)
         elif method == "SETUP":
             match = re.search(r"client_port=(\d+)-(\d+)",
                               headers.get("transport", ""))

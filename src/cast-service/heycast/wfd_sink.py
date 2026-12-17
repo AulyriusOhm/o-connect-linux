@@ -2,24 +2,21 @@
 
 Le téléphone 14.x (`Screencast`/HeyCast 14.0.004, `libheycastcore.so` = fork de
 `android::WifiDisplaySource`) ouvre, après le `start_mirror` Synergy (wss 8080), un
-serveur RTSP `rtsp://<tel>:7236/wfd1.0` (`org.wfa.wfd1.0`). Le **source parle en
-premier** (relevé live) : à la connexion TCP il envoie
+serveur RTSP `rtsp://<tel>:7236/wfd1.0` (`org.wfa.wfd1.0`). **Le source pilote tout**
+(relevé live des fenêtres 16:05/16:09) :
 
-    OPTIONS * RTSP/1.0 (Require: org.wfa.wfd1.0)
-    GET_PARAMETER rtsp://localhost/wfd1.0  (noms : wfd_video_formats, wfd_audio_codecs,
-                                            wfd_client_rtp_ports, wfd_uibc_capability)
+    source -> sink  OPTIONS * RTSP/1.0 (Require: org.wfa.wfd1.0)          -> 200 Public
+    source -> sink  GET_PARAMETER rtsp://localhost/wfd1.0 (NOMS)          -> 200 text/parameters
+                    corps = VALEURS des capacités sink (wfd_video_formats,
+                    wfd_audio_codecs, wfd_client_rtp_ports, wfd_uibc_capability…)
+    source -> sink  SET_PARAMETER rtsp://localhost/wfd1.0                 -> 200
+                    (paramètres négociés + wfd_presentation_URL: … none + Rotation: 0)
+    sink -> source  SETUP <wfd_presentation_URL> Transport: RTP/AVP/UDP;unicast;client_port=P-P+1
+    sink -> source  PLAY  <wfd_presentation_URL>                          -> RTP/MPEG-TS vers P
 
-et attend les **valeurs** (capacités du sink) ; toute fermeture ou erreur pendant ce
-handshake fait `onDisplayError 2` / tear-down côté téléphone. Séquence du sink :
-
-    réponse 200 à OPTIONS (Public) et à GET_PARAMETER (valeurs des capacités sink)
-    GET_PARAMETER rtsp://localhost/wfd1.0   -> paramètres du source
-    SET_PARAMETER rtsp://localhost/wfd1.0   -> wfd_video_formats/wfd_audio_codecs/
-        wfd_client_rtp_ports/wfd_uibc_capability/wfd_presentation_URL + trigger SETUP
-    (attente du trigger SETUP du source, tolérée absente)
-    SETUP <wfd_presentation_URL> Transport: RTP/AVP/UDP;unicast;client_port=P-P+1
-    PLAY  <wfd_presentation_URL>
-    <- RTP/MPEG-TS (video/mp2ts) -> rtpmp2tdepay ! tsdemux ! parse ! décodeur ! sink
+Le sink n'envoie NI `OPTIONS` NI `GET_PARAMETER` NI `SET_PARAMETER` : le source répond
+`454 Session Not Found` à tout `GET_PARAMETER` du sink (constaté). CSeq du sink à
+partir de 1000, pas de `Session:` avant la réponse SETUP.
 
 Usage :
     source scripts/oc_gst_env.sh
@@ -52,13 +49,10 @@ PUBLIC = ("org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, "
           "SET_PARAMETER, RECONFIG, SET_INPUT_FPS")
 DEFAULT_VIDEO_FORMAT = ("00 00 01 01 00000040 00000000 00000000 "
                         "00 0000 0000 00 none none")
-DEFAULT_AUDIO = "LPCM 00000002 00"
-SINK_UIBC = ("input_category_list=GENERIC;generic_cap_list=SingleTouch, "
-             "Keyboard, Mouse;hidc_cap_list=none;port=none")
-FORK_KEYS = ("wfd_pc_display_mode", "wfd_car_display_mode", "osc_display_mode",
-             "wfd_videosize_capability")
-ASKED_PARAMS = ("wfd_video_formats", "wfd_audio_codecs", "wfd_client_rtp_ports",
-                "wfd_uibc_capability")
+DEFAULT_AUDIO = "AAC 0000000F 00"
+SINK_UIBC = ("input_category_list=GENERIC;generic_cap_list=Keyboard, Mouse, "
+             "SingleTouch;hidc_cap_list=none;port=none")
+DEFAULT_OSC_MODE = "mode=0;display=1080:2400;dpi=560;fps=30"
 CODEC_BY_CAPS = {"video/x-h265": "H265", "video/x-h264": "H264"}
 
 
@@ -96,32 +90,8 @@ def encode_params(values: dict) -> bytes:
             + "\r\n").encode("utf-8")
 
 
-def format_m4(params: dict, *, video_port: int, presentation_url: str,
-              video_format: str = "", audio_codecs: str = "",
-              extra: dict | None = None) -> bytes:
-    """Corps du `SET_PARAMETER` (M4) : choix du sink sur les capacités du source."""
-    video = video_format or params.get("wfd_video_formats") or DEFAULT_VIDEO_FORMAT
-    audio = (audio_codecs or params.get("wfd_audio_codecs", "").split(",")[0].strip()
-             or DEFAULT_AUDIO)
-    values = {
-        "wfd_video_formats": video,
-        "wfd_audio_codecs": audio,
-        "wfd_client_rtp_ports": f"RTP/AVP/UDP;unicast {video_port} 0 mode=play",
-        "wfd_content_protection": "none",
-        "wfd_uibc_capability": SINK_UIBC,
-        "wfd_presentation_URL": f"{presentation_url} none",
-        "wfd_trigger_method": "SETUP",
-    }
-    for key in FORK_KEYS:
-        if params.get(key):
-            values[key] = params[key]
-    for key, value in (extra or {}).items():
-        values[key] = value
-    return encode_params(values)
-
-
 def presentation_url_of(params: dict, host: str, port: int) -> str:
-    """URL du flux vidéo : `wfd_presentation_URL` du source, sinon convention WFD."""
+    """URL du flux : `wfd_presentation_URL` du source, sinon convention WFD."""
     raw = params.get("wfd_presentation_url", "")
     token = raw.split()[0] if raw.split() else ""
     return token or f"rtsp://{host}:{port}/wfd1.0/streamid=0"
@@ -132,29 +102,30 @@ class WfdSink:
 
     def __init__(self, host: str, port: int = 7236, *, video_port: int = 0,
                  sink: str = "auto", video_format: str = "", audio_codecs: str = "",
-                 extra_m4: dict | None = None, log=print) -> None:
+                 connect_timeout: float = 0.0, handshake_timeout: float = 3.0,
+                 log=print) -> None:
         self.host = host
         self.port = int(port)
         self.video_port = int(video_port) or free_udp_port()
         self.sink = sink
         self.video_format = video_format
         self.audio_codecs = audio_codecs
-        self.extra_m4 = dict(extra_m4 or {})
+        self.connect_timeout = float(connect_timeout)
+        self.handshake_timeout = float(handshake_timeout)
         self.log = log
 
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self._buf = b""
-        self._cseq = 0
+        self._cseq = 999
         self._pending: dict[int, asyncio.Future] = {}
         self._session_id = ""
         self._reader_task: asyncio.Task | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
         self._source_asked: asyncio.Event | None = None
+        self._source_params_ready: asyncio.Event | None = None
         self._trigger_setup: asyncio.Event | None = None
 
         self.source_params: dict = {}
-        self.source_capabilities: dict = {}
         self.transport = ""
         self.exchanges: list[tuple[str, str, int]] = []
 
@@ -177,8 +148,9 @@ class WfdSink:
                 f"RTP/AVP/UDP;unicast {self.video_port} 0 mode=play"),
             "wfd_uibc_capability": SINK_UIBC,
             "wfd_standby_resume_capability": "supported",
+            "osc_display_mode": DEFAULT_OSC_MODE,
+            "wfd_videosize_capability": "true;",
         }
-        values.update(self.extra_m4)
         if names:
             wanted = [name for name in names if name in values]
             if wanted:
@@ -262,27 +234,29 @@ class WfdSink:
         session = {"Session": self._session_id} if self._session_id else {}
         if method == "OPTIONS":
             self.log(f"[wfd] << OPTIONS cseq={cseq}")
-            await self._respond(cseq, 200, {"Public": PUBLIC, **session})
+            await self._respond(cseq, 200, {"Public": PUBLIC})
         elif method == "GET_PARAMETER":
             names = parse_names(body)
             caps = self.sink_capabilities(names)
             self.log(f"[wfd] << GET_PARAMETER cseq={cseq} noms={names} -> "
-                     f"capacités sink ({len(caps)})")
+                     f"capacités sink en valeurs ({len(caps)})")
             await self._respond(cseq, 200,
-                                {"Content-Type": "text/parameters", **session},
+                                {"Content-Type": "text/parameters"},
                                 encode_params(caps))
             if self._source_asked is not None:
                 self._source_asked.set()
         elif method == "SET_PARAMETER":
-            text = body.decode("utf-8", "replace")
             params = parse_params(body)
-            self.log(f"[wfd] << SET_PARAMETER cseq={cseq} {text[:160]!r}")
+            self.log(f"[wfd] << SET_PARAMETER cseq={cseq} "
+                     f"{json.dumps(params, ensure_ascii=False)[:400]}")
+            self.source_params.update(params)
+            await self._respond(cseq, 200, session)
             trigger = params.get("wfd_trigger_method", "").lower()
             if "teardown" in trigger:
-                await self._respond(cseq, 200, session)
                 self._stop_media()
             else:
-                await self._respond(cseq, 200, session)
+                if self._source_params_ready is not None:
+                    self._source_params_ready.set()
                 if "setup" in trigger and self._trigger_setup is not None:
                     self._trigger_setup.set()
         elif method == "TEARDOWN":
@@ -318,59 +292,53 @@ class WfdSink:
             raise
         self.exchanges.append((method, url if url == "*" else url.rsplit("/", 1)[-1],
                                status))
-        self.log(f"[wfd] >> {method} {url} -> {status} ({len(resp_body)} o"
-                 f"{', ' + resp_headers.get('transport', '') if resp_headers.get('transport') else ''})")
+        self.log(f"[wfd] >> {method} {url} -> {status} ({len(resp_body)} o)")
         if resp_headers.get("session"):
             self._session_id = resp_headers["session"]
         return status, resp_headers, resp_body
 
     # --- handshake ----------------------------------------------------------
+    async def _connect(self):
+        deadline = time.monotonic() + max(0.0, self.connect_timeout)
+        while True:
+            try:
+                return await asyncio.open_connection(self.host, self.port)
+            except (ConnectionRefusedError, OSError):
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(0.1)
+
     async def handshake(self) -> dict:
-        self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
-        self._loop = asyncio.get_running_loop()
+        self.reader, self.writer = await self._connect()
         self._source_asked = asyncio.Event()
+        self._source_params_ready = asyncio.Event()
         self._trigger_setup = asyncio.Event()
         self._reader_task = asyncio.create_task(self._read_loop())
         self.log(f"[wfd] connecté {self.host}:{self.port}, port RTP local "
                  f"{self.video_port}")
 
-        # 1. Le source parle en premier (OPTIONS + GET_PARAMETER) : le lecteur y
-        #    répond. On lui laisse la main, puis on interroge ses capacités.
+        # Le source pilote : OPTIONS + GET_PARAMETER(noms) -> nos capacités,
+        # puis SET_PARAMETER(paramètres négociés + wfd_presentation_URL).
         try:
-            await asyncio.wait_for(self._source_asked.wait(), 1.0)
-            self.log("[wfd] le source a demandé nos capacités (M1/M2/M3) : répondu")
+            await asyncio.wait_for(self._source_asked.wait(),
+                                   self.handshake_timeout)
         except asyncio.TimeoutError:
-            self.log("[wfd] source silencieux : OPTIONS sortant (M1)")
-            status, _h, _b = await self._request(
-                "OPTIONS", "*", {"Require": "org.wfa.wfd1.0"})
-            if status != 200:
-                raise RuntimeError(f"OPTIONS -> {status}")
-
-        status, _h, body = await self._request(
-            "GET_PARAMETER", "rtsp://localhost/wfd1.0",
-            {"Content-Type": "text/parameters"},
-            ("\r\n".join(ASKED_PARAMS) + "\r\n").encode())
-        if status != 200:
-            raise RuntimeError(f"GET_PARAMETER -> {status}")
-        self.source_capabilities = parse_params(body)
-        self.source_params = dict(self.source_capabilities)
-        self.log(f"[wfd] réponses GET_PARAMETER du source : "
-                 f"{json.dumps(self.source_capabilities, ensure_ascii=False)[:400]}")
-
-        url = presentation_url_of(self.source_params, self.host, self.port)
-        m4 = format_m4(self.source_params, video_port=self.video_port,
-                       presentation_url=url, video_format=self.video_format,
-                       audio_codecs=self.audio_codecs, extra=self.extra_m4)
-        self.log(f"[wfd] SET_PARAMETER (M4) : {m4.decode('utf-8', 'replace')!r}")
-        status, _h, _b = await self._request(
-            "SET_PARAMETER", "rtsp://localhost/wfd1.0",
-            {"Content-Type": "text/parameters"}, m4)
-        if status != 200:
-            raise RuntimeError(f"SET_PARAMETER -> {status}")
-
-        # 2. Le source peut renvoyer un trigger SETUP (sinon on enchaîne).
+            raise RuntimeError("le source n'a pas demandé nos capacités "
+                               "(GET_PARAMETER) à temps") from None
+        self.log("[wfd] M1/M2/M3 : OPTIONS + GET_PARAMETER du source acquittés")
         try:
-            await asyncio.wait_for(self._trigger_setup.wait(), 0.8)
+            await asyncio.wait_for(self._source_params_ready.wait(),
+                                   self.handshake_timeout)
+        except asyncio.TimeoutError:
+            raise RuntimeError("le source n'a pas envoyé ses paramètres "
+                               "(SET_PARAMETER) à temps") from None
+        url = presentation_url_of(self.source_params, self.host, self.port)
+        self.log(f"[wfd] paramètres du source : "
+                 f"{json.dumps(self.source_params, ensure_ascii=False)[:400]}")
+        self.log(f"[wfd] wfd_presentation_URL = {url}")
+
+        try:
+            await asyncio.wait_for(self._trigger_setup.wait(), 0.5)
             self.log("[wfd] trigger SETUP reçu du source")
         except asyncio.TimeoutError:
             pass
@@ -518,14 +486,10 @@ class WfdSink:
 
 
 async def _amain(args) -> int:
-    extra = {}
-    for item in args.extra or []:
-        key, _, value = item.partition(":")
-        if key:
-            extra[key.strip()] = value.strip()
     sink = WfdSink(args.host, args.port, video_port=args.video_port,
                    sink=args.sink, video_format=args.video_format,
-                   audio_codecs=args.audio_codecs, extra_m4=extra,
+                   audio_codecs=args.audio_codecs,
+                   connect_timeout=args.connect_timeout,
                    log=lambda line: print(line, flush=True))
     try:
         stats = await sink.run(until_frames=args.until_frames,
@@ -550,10 +514,10 @@ def main() -> int:
                         choices=("auto", "gl", "wayland", "fake"))
     parser.add_argument("--video-format", default="")
     parser.add_argument("--audio-codecs", default="")
-    parser.add_argument("--extra", action="append", default=[],
-                        metavar="CLE:VALEUR", help="paramètre M4 additionnel")
     parser.add_argument("--until-frames", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=25.0)
+    parser.add_argument("--connect-timeout", type=float, default=0.0,
+                        help="réessaie la connexion TCP jusqu'à N s (pré-armé)")
     args = parser.parse_args()
     return asyncio.run(_amain(args))
 

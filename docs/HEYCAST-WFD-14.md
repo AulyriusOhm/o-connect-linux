@@ -26,30 +26,35 @@ téléphone ouvre son serveur RTSP après `start_mirror` (wss Synergy 8080).
 Méthodes annoncées (`Public`) : `org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE,
 GET_PARAMETER, SET_PARAMETER, RECONFIG, SET_INPUT_FPS` ; `Require: org.wfa.wfd1.0`.
 
-Séquence observée en live (relevé @apk-reverse #120 : **le source parle en premier**,
-le sink doit répondre par des **valeurs**, pas par une liste de noms) :
+Séquence observée en live (fenêtres 16:05/16:09, logs tél #130 + sink `/tmp/wfd_armed_sink*.log`)
+— **le source pilote tout**, le sink ne doit envoyer NI `GET_PARAMETER` NI `SET_PARAMETER`
+(le téléphone répond `454 Session Not Found`, puis `onDisplayError 2` / teardown) :
 
-1. `source -> sink` `OPTIONS * RTSP/1.0` (`Require: org.wfa.wfd1.0`) — le sink répond
-   `200` avec `Public`
-2. `source -> sink` `GET_PARAMETER rtsp://localhost/wfd1.0` dont le corps liste les
-   **noms** `wfd_video_formats`, `wfd_audio_codecs`, `wfd_client_rtp_ports`,
-   `wfd_uibc_capability` — le sink répond `200 Content-Type: text/parameters` avec
-   ses **valeurs** (capacités). Toute fermeture/erreur ici = `onDisplayError 2` /
-   tear-down côté téléphone (`com.oplus.cast` meurt).
-3. `sink -> source` `GET_PARAMETER rtsp://localhost/wfd1.0` (mêmes noms) → 200
-   `wfd_video_formats`, `wfd_audio_codecs`, `wfd_presentation_URL`, modes fork…
-4. `sink -> source` `SET_PARAMETER rtsp://localhost/wfd1.0` (M4, `Content-Type:
-   text/parameters`) → choix du sink + `wfd_presentation_URL` +
-   `wfd_trigger_method: SETUP`
-5. `source -> sink` `SET_PARAMETER` `wfd_trigger_method: SETUP` (trigger, acquitté)
-6. `sink -> source` `SETUP <wfd_presentation_URL>` avec
-   `Transport: RTP/AVP/UDP;unicast;client_port=P-P+1`
-7. `sink -> source` `PLAY <wfd_presentation_URL>` → RTP/MPEG-TS (`video/mp2ts`)
-   vers `P`
-8. `GET_PARAMETER` périodiques (keepalive) ; `TEARDOWN` à la fin
+1. `source -> sink` `OPTIONS * RTSP/1.0` (`CSeq: 1`, `Require: org.wfa.wfd1.0`) →
+   sink `200` avec `Public` (sans `Session`)
+2. `source -> sink` `GET_PARAMETER rtsp://localhost/wfd1.0` (`CSeq: 2`) dont le corps
+   liste les **noms** `wfd_video_formats`, `wfd_audio_codecs`, `wfd_client_rtp_ports`,
+   `wfd_uibc_capability` → sink `200 Content-Type: text/parameters` avec ses
+   **valeurs** :
+   `wfd_video_formats: 00 00 01 01 00000040 00000000 00000000 00 0000 0000 00 none none`,
+   `wfd_audio_codecs: AAC 0000000F 00`, `wfd_client_rtp_ports: RTP/AVP/UDP;unicast <P> 0 mode=play`,
+   `wfd_uibc_capability: input_category_list=GENERIC;generic_cap_list=Keyboard, Mouse, SingleTouch;hidc_cap_list=none;port=none`,
+   `wfd_standby_resume_capability: supported`. Corps vide ou absence de
+   `wfd_client_rtp_ports` → `Sink doesn't report its choice of …` puis `onDisplayError 2`.
+3. `source -> sink` `SET_PARAMETER rtsp://localhost/wfd1.0` (`CSeq: 3`) : le source
+   renvoie les paramètres **négociés** (formats/audio/port RTP du sink renvoyés),
+   `wfd_presentation_URL: rtsp://192.168.42.10/wfd1.0/streamid=0 none` (sans port :
+   on reste sur la **même connexion TCP** 7236), sa propre `wfd_uibc_capability`
+   (`input_category_list=GENERIC,HIDC;…;port=4321`) et `Rotation: 0` → sink `200`.
+4. `sink -> source` `SETUP <wfd_presentation_URL>` avec
+   `Transport: RTP/AVP/UDP;unicast;client_port=P-P+1` → `200` (`Transport:
+   RTP/AVP/UDP;unicast;client_port=P-P+1;server_port=S-S+1`, `Session`)
+5. `sink -> source` `PLAY <wfd_presentation_URL>` → `200`, RTP/MPEG-TS vers `P`
+6. `TEARDOWN` à la fin
 
-Le sink ne renvoie pas `OPTIONS` si le source a déjà parlé (fallback M1 sortant si le
-source reste silencieux > 1 s).
+Notes : CSeq du sink à partir de **1000** (le tél utilise 1/2/3) ; pas de `Session:`
+dans les réponses M1/M2 ; le sink tolère un `SET_PARAMETER wfd_trigger_method: SETUP`
+du source avant son `SETUP`.
 
 Paramètres vus dans le binaire :
 
@@ -70,20 +75,23 @@ Transports acceptés : `RTP/AVP/UDP;unicast;client_port=%d-%d;server_port=%d-%d`
 ## 3. Implémentation PC (sink)
 
 * `src/cast-service/heycast/wfd_sink.py` — client RTSP (asyncio) + décodage :
-  répond d'abord à `OPTIONS` + `GET_PARAMETER` du source (capacités en valeurs),
-  puis `GET_PARAMETER(M3) → SET_PARAMETER(M4) → SETUP → PLAY`, puis
+  répond à `OPTIONS` + `GET_PARAMETER` du source (capacités en valeurs), attend le
+  `SET_PARAMETER` négocié du source (`wfd_presentation_URL`), puis `SETUP → PLAY`
+  sur la même connexion, puis
   `udpsrc caps=application/x-rtp,media=video,clock-rate=90000,encoding-name=MP2T`
   `! rtpmp2tdepay ! tsdemux` → branche élémentaire (`h265parse`/`h264parse` →
   `libde265dec`/`openh264dec` → `glupload ! glcolorconvert ! glimagesink`, ou
-  `fakesink` sans affichage via `media.pipeline.sink_chain`). Journalise chaque
-  échange RTSP et les paramètres M3 du source ; `--video-format`, `--audio-codecs`,
-  `--extra CLE:VALEUR` permettent d'ajuster le M4 sans redéployer.
+  `fakesink` sans affichage via `media.pipeline.sink_chain`). CSeq base 1000,
+  `--connect-timeout` pour un sink pré-armé (retry TCP, jamais de connect+close),
+  `--video-format`/`--audio-codecs` règlent les capacités annoncées en M2.
 * `src/cast-service/heycast/wfd_source.py` — faux source WFD local pour les tests
-  (parle en premier : `OPTIONS` + `GET_PARAMETER` noms, trigger SETUP, exigence des
-  modes fork en M4, RTP/MP2T d'une capture H.265).
-* `src/cast-service/heycast/selftest.py` — **14/14** : ordre exact du source réel,
-  capacités sink en valeurs, M4 avec les choix exigés, port UDP annoncé,
-  `SETUP client_port`, H.265 1272x2772 décodé.
+  (pilote tout : `OPTIONS`, `GET_PARAMETER` noms, `SET_PARAMETER` négocié + URL +
+  `Rotation: 0`, répond `454` à tout `GET_PARAMETER`/`SET_PARAMETER` du sink,
+  RTP/MP2T d'une capture H.265).
+* `src/cast-service/heycast/selftest.py` — **15/15** : ordre exact du source réel,
+  capacités sink en valeurs, pas de Session en M1/M2, CSeq ≥ 1000, aucun
+  GET_PARAMETER/SET_PARAMETER du sink, SETUP client_port = port UDP du sink,
+  H.265 1272x2772 décodé.
 
 Usage contre le vrai téléphone (dès que 7236 écoute sur le tél) :
 

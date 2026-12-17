@@ -4,10 +4,10 @@
     python3 src/cast-service/heycast/selftest.py
 
 Le faux source joue le serveur RTSP du téléphone 14.x (`rtsp://127.0.0.1:<port>/wfd1.0`,
-source qui parle en premier : OPTIONS + GET_PARAMETER noms -> capacités du sink en
-valeurs, puis sink GET_PARAMETER/SET_PARAMETER(M4)/SETUP/PLAY, RTP/MPEG-TS d'une
-capture H.265) ; `WfdSink` fait le handshake complet et décode les trames dans
-GStreamer (`tsdemux -> h265parse -> libde265dec`).
+source qui **pilote tout** : OPTIONS + GET_PARAMETER(noms) -> capacités sink en
+valeurs, puis SET_PARAMETER négocié + `wfd_presentation_URL`, et répond `454` à tout
+GET_PARAMETER/SET_PARAMETER du sink) ; `WfdSink` répond puis enchaîne SETUP + PLAY et
+décode les frames GStreamer (`tsdemux -> h265parse -> libde265dec`).
 """
 
 from __future__ import annotations
@@ -64,41 +64,41 @@ async def run(args) -> int:
         await source.stop()
 
     methods = [method for method, _url, _code in stats["exchanges"]]
-    check([m for m, _u in source.requests][:3] ==
-          ["OPTIONS", "GET_PARAMETER", "SET_PARAMETER"]
-          and len(source.requests) >= 3,
-          "le source parle en premier : OPTIONS + GET_PARAMETER(noms) + trigger SETUP",
-          str(source.requests))
-    sink_caps_values = source.sink_caps
-    check(all(k in sink_caps_values and sink_caps_values[k]
+    check(source.requests[:3] ==
+          [("OPTIONS", "*"), ("GET_PARAMETER", "wfd1.0"),
+           ("SET_PARAMETER", "wfd1.0")]
+          and all(code == 200 for code in source.request_statuses),
+          "le source pilote : OPTIONS + GET_PARAMETER(noms) + SET_PARAMETER négocié, "
+          "tous acquittés 200 par le sink",
+          f"{source.requests} {source.request_statuses}")
+    check(all(k in source.sink_caps and source.sink_caps[k]
               for k in ("wfd_video_formats", "wfd_audio_codecs",
                         "wfd_client_rtp_ports", "wfd_uibc_capability")),
           "réponse du sink au GET_PARAMETER du source = valeurs de capacités",
-          str(list(sink_caps_values)))
-    check(methods[:4] == ["GET_PARAMETER", "SET_PARAMETER", "SETUP", "PLAY"],
-          "handshake WFD complet : GET_PARAMETER(M3) -> SET_PARAMETER(M4) -> "
-          "SETUP -> PLAY (source parle en premier, sink ne renvoie pas OPTIONS)",
+          str(list(source.sink_caps)))
+    check("session" not in source.m1_headers
+          and "session" not in source.sink_caps_headers,
+          "pas de Session dans les réponses M1/M2 (session pas encore créée)",
+          f"{source.m1_headers} / {source.sink_caps_headers}")
+    check(source.sink_caps_headers.get("content-type") == "text/parameters",
+          "M2 porte Content-Type: text/parameters",
+          source.sink_caps_headers.get("content-type", ""))
+    check(source.sink_cseqs and min(source.sink_cseqs) >= 1000,
+          "CSeq du sink >= 1000 (pas de collision avec les CSeq 1/2/3 du téléphone)",
+          str(source.sink_cseqs))
+    check(not source.sink_rejected,
+          "le sink n'envoie ni GET_PARAMETER ni SET_PARAMETER (454 chez le vrai tél)",
+          str(source.sink_rejected))
+    check(methods[:2] == ["SETUP", "PLAY"],
+          "handshake sink : SETUP -> PLAY sur la wfd_presentation_URL du source",
           str(methods))
     check(all(code == 200 for _, _, code in stats["exchanges"]),
           "toutes les requêtes RTSP du sink -> 200", str(stats["exchanges"]))
-    check(stats["source_params"].get("wfd_video_formats")
-          and stats["source_params"].get("wfd_presentation_url"),
-          "le sink a lu les capacités du source (formats + presentation_URL)",
+    check(stats["source_params"].get("wfd_presentation_url", "").startswith(
+              "rtsp://") and "wfd_video_formats" in stats["source_params"]
+          and "wfd_client_rtp_ports" in stats["source_params"],
+          "le sink exploite le SET_PARAMETER du source (URL + formats + ports)",
           str(list(stats["source_params"])))
-    required = ("wfd_video_formats", "wfd_audio_codecs", "wfd_client_rtp_ports",
-                "wfd_uibc_capability", "wfd_presentation_url",
-                "wfd_trigger_method", "wfd_pc_display_mode",
-                "wfd_car_display_mode", "osc_display_mode")
-    missing = [key for key in required if key not in source.m4_params]
-    check(not missing, "M4 porte les choix exigés (dont modes fork PC/car/osc)",
-          f"manquants={missing}")
-    check(source.m4_params.get("wfd_trigger_method", "").upper() == "SETUP",
-          "M4 déclenche SETUP (wfd_trigger_method: SETUP)",
-          source.m4_params.get("wfd_trigger_method", ""))
-    check(source.m4_params.get("wfd_client_rtp_ports", "").find(
-        str(sink.video_port)) >= 0,
-          "wfd_client_rtp_ports annonce le port UDP du sink",
-          source.m4_params.get("wfd_client_rtp_ports", ""))
     check(source.client_port == sink.video_port,
           "SETUP client_port = port UDP du sink",
           f"{source.client_port} / {sink.video_port}")
