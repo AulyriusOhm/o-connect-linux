@@ -12,6 +12,7 @@
 #   OC_LAN_HOST_IP=192.168.42.1     IP du PC sur la LAN (DSP_LOCAL_IP, CAST_SERVER_IP, VIRTUAL_IP SDP)
 #   OC_LAN_PHONE_IP=192.168.42.10   IP du téléphone (cible des ANNOUNCE SDP TCP:10150)
 #   OC_LAN_LOG_DIR=/tmp/oc-lan      logs et pidfiles
+#   OC_LAN_DEVICE_TYPE=6            deviceType annoncé (DT: 6 = SYNERGY_PC, valeur du legacy validé)
 #   OC_LAN_DURATION=0               durée totale en secondes (0 = jusqu'à SIGINT/--stop)
 #   HARNESS_EXIT_MS=180000          durée d'un run Electron (la boucle de relance reprend après)
 #   OC_LAN_LOOP=1                   relance l'UI officielle quand elle sort (1) ; sinon un seul run
@@ -57,6 +58,7 @@ ANNOUNCE_INTERVAL="${OC_LAN_ANNOUNCE_INTERVAL:-10}"
 # --- env LAN hérité par dsp-service, cast-service et l'UI -------------------
 export DSP_LOCAL_IP="$HOST_IP"
 export DSP_HOST="0.0.0.0"
+export DSP_DEVICE_TYPE="${OC_LAN_DEVICE_TYPE:-6}"   # SYNERGY_PC (DT: 6), legacy sdp_responder
 export DSP_ANNOUNCE_TARGETS="$PHONE_IP"
 export DSP_ANNOUNCE_PORT="${DSP_ANNOUNCE_PORT:-10150}"
 export DSP_ANNOUNCE_INTERVAL="$ANNOUNCE_INTERVAL"
@@ -216,6 +218,7 @@ status() {
   for f in "$LOG_DIR/cast-service.log" "$LOG_DIR/harness-internal.log"; do
     [ -f "$f" ] && say "  $(basename "$f") : $(wc -l < "$f") lignes"
   done
+  [ -f "$LOG_DIR/cast-service.log" ] && tail -n 4 "$LOG_DIR/cast-service.log" | sed 's/^/    /'
   [ -f "$LOG_DIR/harness-internal.log" ] && grep -E 'WINDOW did-finish-load|UNCAUGHT|REJECTION|SPAWN.*phoneCast|SELF-EXIT' "$LOG_DIR/harness-internal.log" | tail -n 6 | sed 's/^/    /'
   return 0
 }
@@ -269,7 +272,7 @@ for argv in "$ROOT/harness/app/resources/app/harness-main.js" \
 done
 
 say "pile LAN : PC=$HOST_IP -> téléphone=$PHONE_IP (logs $LOG_DIR)"
-say "env : DSP_LOCAL_IP=$DSP_LOCAL_IP DSP_ANNOUNCE_TARGETS=$DSP_ANNOUNCE_TARGETS CAST_SERVER_IP=$CAST_SERVER_IP CAST_SIGNALING_HOST=$CAST_SIGNALING_HOST"
+say "env : DSP_LOCAL_IP=$DSP_LOCAL_IP DSP_DEVICE_TYPE=$DSP_DEVICE_TYPE DSP_ANNOUNCE_TARGETS=$DSP_ANNOUNCE_TARGETS CAST_SERVER_IP=$CAST_SERVER_IP CAST_SIGNALING_HOST=$CAST_SIGNALING_HOST"
 
 # --- 0. nettoyage des reliquats ---------------------------------------------
 pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
@@ -343,6 +346,16 @@ fi
 
 # --- 3. UI officielle 16.0.33 sous harnais Electron -------------------------
 cp -p "$ROOT/harness/harness-main.js" "$ROOT/harness/app/resources/app/harness-main.js"
+# Le lanceur phoneCast.exe du harnais écrit dans un pipe que l'UI jette : on le régénère
+# (artéfact runtime ignoré par git) avec redirection vers $LOG_DIR/cast-service.log pour
+# voir le cast-service que l'UI spawne (même contenu que harness/reset.sh + log).
+cat > "$ROOT/harness/app/app_process/cast_service/phoneCast.exe" <<SHIM
+#!/usr/bin/env bash
+# HARNESS ONLY - stand-in for the Windows Qt binary app_process/cast_service/phoneCast.exe.
+cd "\$(dirname "\$0")/../../../../src/cast-service" || exit 1
+exec python3 -m main "\$@" >> "\${OC_CAST_LOG:-$LOG_DIR/cast-service.log}" 2>&1
+SHIM
+chmod +x "$ROOT/harness/app/app_process/cast_service/phoneCast.exe"
 export HARNESS_NO_DSP=1 HARNESS_EXIT_MS="$EXIT_MS" HARNESS_LOG="$LOG_DIR/harness-internal.log"
 HARD=$(( EXIT_MS / 1000 + 40 ))
 
