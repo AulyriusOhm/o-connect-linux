@@ -69,6 +69,9 @@ class SdpResponder:
         self.local_ip = local_ip
         self.csp_port = csp_port
         self.dsp_port = SDP_PORT
+        # AD (account digest 3 octets hex) : 2fe175 valeur legacy acceptée en live ;
+        # surchargeable pour coller au digest du téléphone (DSP_ACCOUNT_DIGEST).
+        self.account_digest = os.environ.get("DSP_ACCOUNT_DIGEST", ACCOUNT_DIGEST).strip()
         self.log = log
         self.on_query = on_query
         self._server: Optional[asyncio.AbstractServer] = None
@@ -87,7 +90,7 @@ class SdpResponder:
             f"CSP: {self.csp_port}\r\n"
             f"DMS: 0\r\n"
             f"PDID: {self.device_id}\r\n"
-            f"AD: {ACCOUNT_DIGEST}\r\n"
+            f"AD: {self.account_digest}\r\n"
             f"DT: {self.device_type}\r\n"
             f"DN: {self.device_name}\r\n"
             f"VIRTUAL_IP: {self.local_ip}\r\n"
