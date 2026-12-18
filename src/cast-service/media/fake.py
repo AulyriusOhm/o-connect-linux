@@ -50,6 +50,7 @@ class FakeMediaSession(MediaSession):
     def __init__(self, *args, **kwargs) -> None:
         for option in ("loop", "stun_server", "sink", "name"):
             kwargs.pop(option, None)
+        self.window_size = kwargs.pop("window_size", None)
         self.video_only = bool(kwargs.pop("video_only", False))
         super().__init__(*args, **kwargs)
         self.calls: list[tuple] = []

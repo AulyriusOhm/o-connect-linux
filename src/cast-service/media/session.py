@@ -24,6 +24,7 @@ import asyncio
 import dataclasses
 import gc
 import logging
+import os
 import threading
 import time
 from typing import Callable, Optional
@@ -38,6 +39,16 @@ from gi.repository import GLib, Gst, GstSdp, GstWebRTC  # noqa: E402
 from . import pipeline as gst_pipeline  # noqa: E402
 from . import sdp as sdp_tools  # noqa: E402
 from .base import IceCandidate, MediaSession, MediaStats, SdpDescription  # noqa: E402
+from .window import DEFAULT_VIDEO_SIZE, MirrorWindow  # noqa: E402
+
+try:
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import GstVideo  # noqa: E402
+except (ImportError, ValueError):                          # pragma: no cover
+    GstVideo = None
+
+if os.environ.get("DISPLAY") and not os.environ.get("GST_GL_WINDOW"):
+    os.environ["GST_GL_WINDOW"] = "x11"
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +74,9 @@ class _GstRunner(threading.Thread):
         self._stopped = False
 
     def run(self) -> None:
+        if (self._session._sink in ("auto", "gl") and os.environ.get("DISPLAY")
+                and not os.environ.get("GST_GL_WINDOW")):
+            os.environ["GST_GL_WINDOW"] = "x11"
         Gst.init(None)
         self._main_context.push_thread_default()
         try:
@@ -135,6 +149,7 @@ class GstMediaSession(MediaSession):
         sink: str = "auto",
         name: str = "odmf-cast",
         video_only: bool = False,
+        window_size: tuple[int, int] | None = None,
     ) -> None:
         super().__init__(on_local_description, on_local_candidate, on_stats, on_error)
         self._loop = loop or _running_loop()
@@ -143,6 +158,10 @@ class GstMediaSession(MediaSession):
         self._name = name
         # §3.2 : cast_mode == 3 (Extended Display) n'ajoute que la vidéo.
         self._video_only = video_only
+        if window_size and window_size[0] > 0 and window_size[1] > 0:
+            self._window_size = (int(window_size[0]), int(window_size[1]))
+        else:
+            self._window_size = DEFAULT_VIDEO_SIZE
 
         self._state_lock = threading.Lock()
         self._bitrate: tuple[int, int] | None = None
@@ -174,6 +193,7 @@ class GstMediaSession(MediaSession):
         self._video_pad: Gst.Pad | None = None
         self._video_branch: gst_pipeline.Branch | None = None
         self._audio_branch: gst_pipeline.Branch | None = None
+        self._mirror_window: MirrorWindow | None = None
         self._closing = False
 
         self._runner = _GstRunner(self)
@@ -438,6 +458,7 @@ class GstMediaSession(MediaSession):
             )
             return
         branch = gst_pipeline.build_video_branch(codec, self._sink)
+        self._attach_mirror_window(branch.sink)
         gst_pipeline.attach(self._pipeline, pad, branch)
         self._video_branch = branch
         self._video_pad = pad
@@ -445,6 +466,34 @@ class GstMediaSession(MediaSession):
         decoder_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_decoded_buffer, None)
         with self._state_lock:
             self._codec = codec
+
+    def _attach_mirror_window(self, sink) -> None:
+        if sink is None or GstVideo is None or not os.environ.get("DISPLAY"):
+            return
+        factory = sink.get_factory()
+        if factory is None or factory.get_name() != "glimagesink":
+            return
+        if os.environ.get("GST_GL_WINDOW", "x11").strip().lower() != "x11":
+            log.info("fenêtre miroir ignorée : GST_GL_WINDOW=%r (backend non X11)",
+                     os.environ.get("GST_GL_WINDOW"))
+            return
+        width, height = self._window_size
+        window = MirrorWindow(width, height, log=log.info)
+        xid = window.start()
+        if xid is None:
+            log.warning("fenêtre miroir %r indisponible (%r) : fenêtre GStreamer autonome",
+                        window.title, window.error)
+            return
+        try:
+            GstVideo.VideoOverlay.set_window_handle(sink, xid)
+            GstVideo.VideoOverlay.handle_events(sink, True)
+        except Exception as exc:                       # noqa: BLE001
+            window.close()
+            log.warning("attache VideoOverlay de la fenêtre miroir échouée : %r", exc)
+            return
+        self._mirror_window = window
+        log.info("fenêtre miroir %r xid=0x%x (%dx%d, ratio %.4f, redimensionnable)",
+                 window.title, xid, width, height, width / float(height))
 
     def _on_decoded_buffer(self, pad: Gst.Pad, info, user_data=None) -> Gst.PadProbeReturn:
         with self._state_lock:
@@ -460,6 +509,8 @@ class GstMediaSession(MediaSession):
                     with self._state_lock:
                         self._width = int(width)
                         self._height = int(height)
+                    if self._mirror_window is not None:
+                        self._mirror_window.set_video_size(int(width), int(height))
         return Gst.PadProbeReturn.OK
 
     def _on_decoded_audio(self, pad: Gst.Pad, info, user_data=None) -> Gst.PadProbeReturn:

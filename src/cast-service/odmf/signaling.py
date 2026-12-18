@@ -278,12 +278,14 @@ class CastSession:
         self.success = False
         self.last_stats: Optional[MediaStats] = None
         self.remote_description: Optional[SdpDescription] = None
+        target = (server.cfg.width, server.cfg.height)
         self.media: MediaSession = server.factory(
             on_local_description=self._on_local_description,
             on_local_candidate=self._on_local_candidate,
             on_stats=self._on_stats,
             on_error=self._on_error,
             video_only=server.cfg.wants_video_only(),
+            window_size=target if target[0] > 0 and target[1] > 0 else None,
         )
         self._last_stats_log = 0.0
 

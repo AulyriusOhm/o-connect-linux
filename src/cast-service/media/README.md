@@ -11,6 +11,7 @@ quality.py    tables de débit (SetVideoResolutionAndBitrate) et de fps (GetMaxC
 sdp.py        SDP local : vidéo recvonly par défaut (audio opt-in CAST_VIDEO_ONLY=0), H265/H264 en tête, plage de débit
 pipeline.py   webrtcbin + STUN officiel, branches de réception montées dynamiquement
 session.py    GstMediaSession(MediaSession) : GStreamer isolé dans un thread GLib
+window.py     MirrorWindow : fenêtre Gtk3 « O+ Connect mirror » (ratio portrait, redimensionnable)
 selftest.py   preuve autonome : émetteur local -> GstMediaSession, sans téléphone
 ```
 
@@ -138,6 +139,17 @@ webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun
   (`vah265dec`/`vah264dec` d'abord, puis `nvh265dec`/`nvh264dec`, puis
   `vaapih265dec`/`vaapih264dec`) ; sur Fedora 44 ils ne sont pas enregistrés et
   le repli logiciel `libde265dec` / `openh264dec` s'applique.
+* Fenêtre du miroir (17.x) : `GstMediaSession` fournit au `glimagesink` un XID
+  de `MirrorWindow` (`media/window.py`, `GstVideo.VideoOverlay.set_window_handle`)
+  au lieu de laisser GstGL créer sa fenêtre « OpenGL renderer » maximisée par le
+  WM. Titre `O+ Connect mirror`, taille initiale portrait calée sur la résolution
+  vidéo (1272x2772 -> ~330x720, hauteur 720 plafonnée à 80 % de la zone de travail),
+  `WM_NORMAL_HINTS` aspect min=max (redimensionnement proportionnel par le WM),
+  taille mini 160×349, et `force-aspect-ratio=true` côté sink (jamais étirée si le
+  WM ignore l'aspect). La fenêtre naît au premier pad vidéo et est détruite à
+  `media.close()` ; si Gtk/X11 manque, le sink retombe sur sa fenêtre autonome.
+  `GST_GL_WINDOW=x11` est posé avant `Gst.init` si `DISPLAY` existe sans override
+  (le handle XID exige le backend GL X11).
 * Repli de rendu : `sink="auto"` = GL si un serveur X11/Wayland joignable existe
   (socket `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` ou `/tmp/.X11-unix/X<n>` d'après
   `DISPLAY`), sinon `fakesink` (`--sink fake` pour forcer un test sans écran).

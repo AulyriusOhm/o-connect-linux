@@ -150,6 +150,7 @@ def make_media_session(
     on_stats: Optional[Callable[[MediaStats], None]] = None,
     on_error: Optional[Callable[[str], None]] = None,
     video_only: bool = True,
+    window_size: Optional[tuple[int, int]] = None,
 ) -> MediaSession:
     """Fabrique injectée dans `odmf/signaling.py` (contrat : media/base.py).
 
@@ -167,7 +168,8 @@ def make_media_session(
                    on_stats=on_stats,
                    on_error=on_error,
                    video_only=bool(video_only),
-                   sink=MEDIA_SINK)
+                   sink=MEDIA_SINK,
+                   window_size=window_size)
 
 
 def hardware_info() -> dict:

@@ -39,6 +39,7 @@ from media import pipeline as gst_pipeline  # noqa: E402
 from media import quality, sdp as sdp_tools  # noqa: E402
 from media.base import IceCandidate, MediaStats, SdpDescription  # noqa: E402
 from media.session import GstMediaSession  # noqa: E402
+from media.window import MIRROR_TITLE, MirrorWindow, fit_size  # noqa: E402
 
 DEFAULT_WIDTH = 1272
 DEFAULT_HEIGHT = 2772
@@ -414,7 +415,25 @@ def sink_checks() -> bool:
     ok = sans == gst_pipeline.SINK_FAKE and mort == gst_pipeline.SINK_FAKE
     if os.path.exists("/tmp/.X11-unix/X0"):
         ok = ok and x11 == gst_pipeline.SINK_GL
-    return ok
+    portrait = fit_size(1272, 2772, 1536, 907)
+    fenetre_ok = (MIRROR_TITLE == "O+ Connect mirror"
+                  and portrait[0] < portrait[1]
+                  and abs(portrait[0] / portrait[1] - 1272 / 2772) < 0.002)
+    print(f"  {'OK   ' if fenetre_ok else 'ÉCHEC '} MirrorWindow portrait 1272x2772 -> "
+          f"{portrait[0]}x{portrait[1]} (titre {MIRROR_TITLE!r})")
+    display = os.environ.get("DISPLAY", "")
+    _, sep, rest = display.rpartition(":")
+    x11_socket = f"/tmp/.X11-unix/X{rest.split('.')[0]}" if sep else ""
+    if x11_socket and os.path.exists(x11_socket):
+        fenetre = MirrorWindow(1272, 2772, log=lambda _m: None)
+        xid = fenetre.start()
+        fenetre_ok = fenetre_ok and xid is not None
+        if xid is not None:
+            print(f"  OK    fenêtre X11 {MIRROR_TITLE!r} xid=0x{xid:x}")
+        else:
+            print(f"  ÉCHEC  fenêtre X11 {MIRROR_TITLE!r} : {fenetre.error!r}")
+        fenetre.close()
+    return ok and fenetre_ok
 
 
 async def amain(args) -> int:

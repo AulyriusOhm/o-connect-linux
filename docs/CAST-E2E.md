@@ -228,3 +228,47 @@ vidéo non `bundle-only`). `CAST_VIDEO_ONLY=0` réactive `m=audio` + `m=video` p
 futur téléphone qui l'accepterait (hors Extended Display et hors sortie téléphone).
 `media/selftest.py` garde la preuve du décodage OPUS dans ce mode opt-in ;
 `selftest_e2e.py` vérifie l'offre et la réponse **vidéo seule** par défaut.
+
+
+## 9. T45 — fenêtre du miroir 17.x : portrait, redimensionnable, non étirée
+
+Constat de départ : la fenêtre X nommée `Lecteur vidéo` (1130x709) n'est **pas** le
+miroir. Preuve dans `official/asar/background.js` : `m("preload_video","",null)` crée
+au démarrage de l'UI une `BrowserWindow` cachée (`show:false`, `#/prewindows`,
+`FM_VIDEO_WINDOW_TITLE` = « Lecteur vidéo ») ; `startOpenVideo` avec `ratio:null`
+fixe `p=1130`, `C=709`. Elle n'est jamais montrée par le cast. Le miroir 17.x réel
+était la fenêtre X11 autonome créée par `glimagesink` (titre `OpenGL renderer`,
+1920x1134, maximisée par le WM) : `force-aspect-ratio=true` y letterboxait le flux
+1272x2772 dans un cadre paysage immense.
+
+Correctif (`src/cast-service/media/window.py`, `media/session.py`, `config.py`,
+`odmf/signaling.py`) :
+
+* `GstMediaSession` reçoit la cible `/start_mirror` (`window_size` = `phone_width`x
+  `phone_height`, sinon repli 1272x2772) et, au premier pad vidéo, crée une
+  `MirrorWindow` Gtk3 X11 : titre exact **`O+ Connect mirror`** (ASCII, classe
+  `oplus-cast-mirror`/`O+ Connect`), taille initiale portrait (1272x2772 -> 330x720,
+  hauteur 720 plafonnée à 80 % de la zone de travail), `WM_NORMAL_HINTS` aspect
+  min=max = ratio vidéo + taille mini, redimensionnable par le WM.
+* L'XID de cette fenêtre est passé au `glimagesink` via
+  `GstVideo.VideoOverlay.set_window_handle` (+ `handle_events`) **avant** l'ajout de
+  la branche au pipeline ; `force-aspect-ratio=true` reste actif (aucune déformation
+  même si un outil force une taille hors ratio). Le ratio est recalé sur les
+  dimensions réelles de la première trame décodée si elles diffèrent de la cible.
+* `GST_GL_WINDOW=x11` est posé avant `Gst.init` quand `DISPLAY` existe sans override
+  (le handle XID exige le backend GL X11 ; `scripts/run-lan.sh` le force déjà).
+* La fenêtre est détruite à `media.close()` (`session média fermée`) ; plus de
+  fenêtre `OpenGL renderer` résiduelle. Si Gtk/X11 est indisponible, le sink garde
+  son repli autonome sans tuer la session.
+* `GstMediaSession(..., window_size=(w,h))` est optionnel ; `CastSession` transmet
+  la cible courante de `/start_mirror`, `FakeMediaSession` ignore le paramètre.
+
+Vérifié sans téléphone (capture H265 réelle) : `media/selftest.py` crée la fenêtre
+`O+ Connect mirror` (`xid=…`, 330x719, `WM_NORMAL_HINTS` aspect 30072/65536 =
+1272/2772, `WM_CLASS` `oplus-cast-mirror`/`O+ Connect`), la redimensionne via le WM
+(300x600 demandé -> 279x609, ratio conservé, enfant GstGL `OpenGL renderer` redimensionné
+avec elle), puis la détruit à la fermeture (`xwininfo` sans résidu) ; `selftest_e2e.py`
+reste 47/47 avec les mêmes événements. À valider sur la pile réelle (@lead) : lancer
+un miroir 17.x, vérifier dans `xwininfo -root -tree` la fenêtre `O+ Connect mirror`
+330x720 environ pour 1272x2772, la redimensionner à la souris (ratio conservé, image
+non étirée), puis fermer le miroir (fenêtre disparue, pas de résidu).
