@@ -746,14 +746,14 @@ async def check_kms(engine, phone, events) -> None:
           "KmsMessage snake_case (msg_cmd=pc_device_info, msg_body en chaîne)",
           json.dumps(kms_msg)[:160])
     check(kms_sync.get("remote_device_type") == 8
-          and kms_sync.get("local_device_type") == 0
+          and kms_sync.get("local_device_type") == 1
           and kms_sync.get("local_ip") == "127.0.0.1"
           and kms_sync.get("socket_port") == engine.ports["kms_pointer"]
           and kms_sync.get("version") == "1"
           and kms_sync.get("local_device_id") == ENGINE_ID.lower()
           and kms_sync.get("remote_device_id") == PHONE_ID.lower()
           and kms_sync.get("remote_device_ip") == "127.0.0.1",
-          "KmsLinkSync : rôles inversés (remote=tél, local=PC), socket_port=port pointeur",
+          "KmsLinkSync : remote=tél (type 8→PHONE), local=PC (type 1→PC_WIN), socket_port pointeur",
           json.dumps(kms_sync))
 
     # ---- canal cast (clavier) : le téléphone se connecte, envoie DEVICE_ID_SYNC
@@ -825,13 +825,14 @@ async def check_kms(engine, phone, events) -> None:
                           {"deviceid": "android_cast_phone", "supportEncrypt": 0},
                           sequence=1)
     ph1 = await kms_client_expect(ptr_reader, 1)
-    ph2 = await kms_client_expect(ptr_reader, 6)
-    ph3 = await kms_client_expect(ptr_reader, 1)
-    check(ph1["json"] == {"sync_t": "resolution", "width": 1272,
-                          "height": 2772, "density": 3.5}
-          and ph3["json"] == {"sync_t": "arrange", "count": 1, "direction": 3},
-          "pointeur : hello SYN_INFO + arrange direction=3 (MOVE_IN garde x)",
-          f"{ph1['json']} / {ph2['json']} / {ph3['json']}")
+    ph2 = await kms_client_expect(ptr_reader, 1)
+    check(ph1["flags"] == 0
+          and ph1["json"] == {"sync_t": "resolution", "width": 1272,
+                              "height": 2772, "density": 3.5}
+          and ph2["json"] == {"sync_t": "arrange", "count": 1, "direction": 3},
+          "pointeur : hello SYN_INFO résolution + arrange direction=3 "
+          "(pas de DEVICE_ID_SYNC : KmsInputManager ne traite que les events 1..5)",
+          f"{ph1['json']} / {ph2['json']}")
 
     tap_info = await engine.kms_tap(636, 1386)
     t_move_in = await kms_client_expect(ptr_reader, 2)
@@ -871,6 +872,40 @@ async def check_kms(engine, phone, events) -> None:
                   for f in sw_frames if f["json"].get("type") == 2),
           "swipe : déplacement type 0 + clic tenu + drag type 2 + relâche",
           str(sw_types))
+
+    # ---- trames entrantes tél→PC : MOVE_IN (2), CAST_APP_MESSAGE (7)
+    await kms_client_send(ptr_writer, 2, {"pctX": 0.25, "pctY": 0.75}, sequence=2)
+    ok_move_in = await wait_for(lambda: any(
+        n == "kms" and b.get("event") == "move_in"
+        and b.get("pctX") == 0.25 and b.get("pctY") == 0.75
+        for n, b in events), 2)
+    check(ok_move_in,
+          "event 2 entrant (MOVE_IN tél→PC) -> on_event('kms', move_in, pctX/pctY)")
+    await kms_client_send(cast_writer, 7, {
+        "msg_type": 0, "msg_cmd": "synergy_pc_update_cursor_position",
+        "msg_body": "12345", "msg_value": -1, "client_id": 0}, sequence=4)
+    ok_cam = await wait_for(lambda: any(
+        n == "kms" and b.get("event") == "cast_app_message"
+        and (b.get("decoded") or {}).get("msg_cmd")
+        == "synergy_pc_update_cursor_position"
+        and (b.get("decoded") or {}).get("msg_body") == "12345"
+        and (b.get("decoded") or {}).get("msg_value") == -1
+        for n, b in events), 2)
+    check(ok_cam and km.decode_cast_app_message(
+              {"msg_type": 0, "msg_cmd": "enable_key_event",
+               "msg_body": "1", "msg_value": -1, "client_id": 0})
+          == {"msg_cmd": "enable_key_event", "msg_body": "1",
+              "msg_value": -1, "client_id": 0, "msg_type": 0},
+          "event 7 entrant (CastInputService) -> cast_app_message décodé "
+          "(msg_cmd/msg_body/msg_value/client_id)")
+    motion = km.decode_inject({"type": 1, "act": 2, "pts": [
+        {"pt_id": 0, "tool_t": 1, "x": 0.5, "y": 0.4}]})
+    keydec = km.decode_inject({"type": 3, "key_c": 29, "act": 0, "meta_s": 0})
+    check(motion["kind"] == "motion" and motion["action"] == 2
+          and motion["points"][0]["x"] == 0.5
+          and keydec["kind"] == "key" and keydec["key_code"] == 29
+          and keydec["action"] == 0,
+          "decode_inject : KmsMotionEvent (pts) / KmsKeyEvent (key_c) tél→PC")
 
     # ---- état, événements et perte des liens
     state = engine.kms_state()
@@ -942,16 +977,29 @@ async def check_kms(engine, phone, events) -> None:
 
     codec = km.AesGcmCodec("session-pwd")
     test_data = codec.make_test_data()
+    check(codec.name == "aes-gcm" and not codec.validated
+          and codec.key == hashlib.sha256(b"session-pwd").digest()[:16],
+          "AesGcmCodec (MessageCrypto 17.20.11) : clé = SHA-256(mdp UTF-8)[:16], "
+          "non validé sans testData")
+    raw_td = base64.b64decode(test_data)
+    td_iv = raw_td[:12]
+    td_plain = AESGCM(codec.key).decrypt(td_iv, raw_td[12:], None)
     codec_peer = km.AesGcmCodec("session-pwd", test_data=test_data)
+    check(len(raw_td) == 12 + len(b"1234abcd") + 16 and td_plain == b"1234abcd"
+          and codec_peer.validated and codec_peer.encryption_ready
+          and not km.AesGcmCodec("autre-pwd", test_data=test_data).validated,
+          "testData = base64(IV12 || AES-128-GCM('1234abcd')) (déchiffré hors "
+          "codec par cryptography AESGCM)", f"len={len(raw_td)}")
     payload_plain = b'{"type":3,"pressed":true}'
     ct, enc_flags = codec_peer.encode(payload_plain, encrypt=True)
-    check(enc_flags == km.FLAG_ENCRYPTED and ct != payload_plain
-          and codec_peer.decode(ct, enc_flags) == payload_plain,
-          "AesGcmCodec candidat : chiffre/déchiffre le corps (flags&1)",
-          f"clair={len(payload_plain)} chiffré={len(ct)}")
-    wrong = km.AesGcmCodec("autre-pwd")
+    check(enc_flags == km.FLAG_ENCRYPTED
+          and len(ct) == 12 + len(payload_plain) + 16
+          and codec_peer.decode(ct, enc_flags) == payload_plain
+          and AESGCM(codec.key).decrypt(ct[:12], ct[12:], None) == payload_plain,
+          "AES/GCM/NoPadding : corps = IV(12) || ciphertext || tag(16), flags&1, "
+          "aucune AAD", f"clair={len(payload_plain)} chiffré={len(ct)}")
     wrong_ok = codec_peer.validate_peer_encryption(test_data)
-    wrong_test = wrong.validate_peer_encryption(test_data)
+    wrong_test = km.AesGcmCodec("autre-pwd").validate_peer_encryption(test_data)
     bad_tag = None
     try:
         codec_peer.decode(ct[:-1] + bytes([ct[-1] ^ 1]), enc_flags)
@@ -959,8 +1007,85 @@ async def check_kms(engine, phone, events) -> None:
         bad_tag = exc
     check(wrong_ok and not wrong_test and bad_tag is not None
           and km.codec_from_env({}).name == "plaintext",
-          "testData valide/invalide (testData=base64(AES-GCM('1234abcd'))), tag altéré refusé",
-          f"wrong_ok={wrong_ok}")
+          "validatePeerEncryption (déchiffrement + rechiffrement même IV), "
+          "tag altéré refusé, défaut plaintext", f"wrong_ok={wrong_ok}")
+    env_bad = None
+    try:
+        km.codec_from_env({"DSP_KMS_CRYPTO": "aes-gcm",
+                           "DSP_KMS_PASSWORD": "session-pwd"})
+    except km.KmsCryptoError as exc:
+        env_bad = exc
+    env_codec = km.codec_from_env({"DSP_KMS_CRYPTO": "aes-gcm",
+                                   "DSP_KMS_PASSWORD": "session-pwd",
+                                   "DSP_KMS_TEST_DATA": test_data})
+    check(env_bad is not None and "DSP_KMS_TEST_DATA" in str(env_bad)
+          and env_codec.name == "aes-gcm" and env_codec.validated
+          and env_codec.encryption_ready,
+          "codec_from_env : DSP_KMS_CRYPTO=aes-gcm exige testData valide "
+          "(échec explicite sinon)", str(env_bad)[:80])
+
+    # ---- session chiffrée de bout en bout (faux client KMS + serveur dédié)
+    enc_server = km.KmsInputServer(
+        host="127.0.0.1", port=0, pointer_port=0, local_ip="127.0.0.1",
+        codec=km.AesGcmCodec("session-pwd", test_data=test_data),
+        log=lambda _t: None, on_event=lambda _e, _b: None)
+    enc_ports = await enc_server.start()
+    enc_codec = km.AesGcmCodec("session-pwd", test_data=test_data)
+    e_reader, e_writer = await asyncio.open_connection(
+        "127.0.0.1", enc_ports["cast"])
+    await kms_client_send(e_writer, 6, {"deviceid": "android_cast_phone",
+                                        "supportEncrypt": 1}, sequence=1)
+    eh1 = await kms_client_expect(e_reader, 1)
+    eh2 = await kms_client_expect(e_reader, 6)
+    check(eh1["flags"] == 0 and eh2["flags"] == 0
+          and eh2["json"] == {"deviceid": "oconnect_linux",
+                              "supportEncrypt": 1},
+          "chiffrement : hello SYN_INFO + DEVICE_ID_SYNC en clair, "
+          "supportEncrypt=1 (codec validé)", str(eh2["json"]))
+    await enc_server.key("home")
+    ek_down = await kms_client_expect(e_reader, 3)
+    ek_up = await kms_client_expect(e_reader, 3)
+    dec_down = enc_codec.decode(ek_down["body"], ek_down["flags"])
+    check(ek_down["flags"] == km.FLAG_ENCRYPTED
+          and ek_up["flags"] == km.FLAG_ENCRYPTED
+          and len(ek_down["body"]) == 12 + len(dec_down) + 16
+          and json.loads(dec_down) == {"type": 3, "pressed": True,
+                                       "keyCode": 36, "platform": 2,
+                                       "modifier": 0},
+          "INJECT chiffré (flags=1) : IV(12)||AES-GCM, clair type 3 Home "
+          "keyCode 36", f"flags={ek_down['flags']} len={len(ek_down['body'])}")
+    await kms_client_send(e_writer, 4, {"heartbeat_id": 77}, sequence=2)
+    e_hb = await kms_client_expect(e_reader, 5)
+    check(e_hb["flags"] == 0 and e_hb["json"] == {"heartbeat_id": 77},
+          "heartbeat en clair même en session chiffrée (event 5, flags=0)")
+    e_writer.close()
+    ep_reader, ep_writer = await asyncio.open_connection(
+        "127.0.0.1", enc_ports["pointer"])
+    await kms_client_send(ep_writer, 6,
+                          {"deviceid": "android_cast_phone", "supportEncrypt": 1},
+                          sequence=1)
+    ep1 = await kms_client_expect(ep_reader, 1)
+    ep2 = await kms_client_expect(ep_reader, 1)
+    await enc_server.move_in(636, 1386)
+    em = await kms_client_expect(ep_reader, 2)
+    dec_m = enc_codec.decode(em["body"], em["flags"])
+    check(ep1["flags"] == 0 and ep2["flags"] == 0
+          and ep1["json"].get("sync_t") == "resolution"
+          and ep2["json"].get("sync_t") == "arrange"
+          and em["flags"] == km.FLAG_ENCRYPTED
+          and json.loads(dec_m) == {"pctX": 0.5, "pctY": 0.5},
+          "pointeur chiffré : hello clair (resolution+arrange), MOVE_IN "
+          "chiffré (flags=1)", f"flags={em['flags']}")
+    await enc_server.move_by(20, 0)
+    em2 = await kms_client_expect(ep_reader, 3)
+    dec_m2 = (json.loads(enc_codec.decode(em2["body"], em2["flags"]))
+              if em2["flags"] == km.FLAG_ENCRYPTED else {})
+    check(em2["flags"] == km.FLAG_ENCRYPTED
+          and dec_m2.get("type") == 0 and dec_m2.get("deltaX") == 10,
+          "INJECT relatif type 0 (deltaX=10) chiffré sur le canal pointeur",
+          str(dec_m2))
+    ep_writer.close()
+    await enc_server.stop()
 
 
 async def check_synergy_wss(tmpdir: str) -> None:

@@ -13,6 +13,15 @@ Deux sockets TCP distincts portent la même trame `0xAB12` (24 octets, gros-bout
 Le module est autonome (aucune dépendance à `engine/__init__.py`) : le moteur
 lui fournit `log`/`on_event`, et publie les messages d'armement sur le databus
 de la session TL à l'ouverture (`_arm_kms` dans `engine/__init__.py`).
+
+Revérifié sur l'APK réel OPSynergy 17.20.11 (docs/KMS-PROTO.md §3/§7) :
+`com.oplus.linker.pc.cast.socket.MessageCrypto` et
+`com.oplus.linker.keymouselink.socket.MessageCrypto` : clé = SHA-256(mot de
+passe UTF-8)[:16], corps = IV(12) || AES-128-GCM (tag 16, `GCMParameterSpec(128,
+iv)`, pas d'AAD), validation `testData` = base64(AES-GCM("1234abcd")), flag 0x1.
+Chiffrés en session validée : `INJECT` (3), `MOVE_IN` (2), `CAST_APP_MESSAGE`
+(7) ; heartbeat (4/5), `SYN_INFO` (1), `DEVICE_ID_SYNC` (6) et `KEEP_ALIVE`
+(100) restent en clair. `AesGcmCodec` n'est plus une hypothèse.
 """
 
 from __future__ import annotations
@@ -60,6 +69,11 @@ EVENT_NAMES = {
 
 PLATFORM_MAC = 1
 PLATFORM_WINDOWS = 2
+
+# Événements chiffrés (flags & 1) quand le codec a validé `testData` :
+# KmsInputManager.sendMsgToPeer(msg, true) pour INJECT/MOVE_IN, et
+# CastSocketInputHost.sendInputServiceJson pour CAST_APP_MESSAGE (event 7).
+ENCRYPTED_EVENTS = (EV_INJECT, EV_MOVE_IN, EV_CAST_APP_MESSAGE)
 
 # Dialecte cast (`CastHandlePcInject.handlePcInputMessage`)
 CAST_KEY = 3
@@ -216,31 +230,41 @@ class PlaintextCodec:
         return body
 
 
-def _key_from_password_sha256(password: str) -> bytes:
+def key_from_password(password: str) -> bytes:
+    """`MessageCrypto.generateKeyFromPassword` : SHA-256(UTF-8)[:16]."""
+    if not password:
+        raise KmsCryptoError("mot de passe vide : pas de clé de session")
     return hashlib.sha256(password.encode("utf-8")).digest()[:16]
 
 
-class AesGcmCodec:
-    """**Hypothèse isolée** du `MessageCrypto` (non vérifiée sur APK 17.x).
+_key_from_password_sha256 = key_from_password
 
-    Établi : clé dérivée du mot de passe de session (`randomPwd`) de 16 octets
-    (`MessageCrypto.generateKeyFromPassword(...).length == 16` dans
-    `CastSocketInputHost` / `KmsInputManager`), chiffrement AES-GCM par corps,
-    validation par `testData` base64 portant le clair constant `"1234abcd"`
-    (`SOCKET_ENCRYPTION_TEST_DATA`), bit 0 de `flags` = corps chiffré.
-    Inconnu : algorithme exact de dérivation (MD5/SHA-256 tronqué/PBKDF2) et
-    format du nonce/tag. Tant que l'APK 17.x n'est pas revérifié, ce codec reste
-    opt-in (`DSP_KMS_CRYPTO=aes-gcm-candidate`) et n'est pas activé par défaut.
+
+class AesGcmCodec:
+    """`MessageCrypto` exact de l'APK 17.20.11 (`pc.cast.socket` + `keymouselink.socket`).
+
+    Preuves (`MessageCrypto.java`, classes6 / classes2) :
+      * `generateKeyFromPassword` = `Arrays.copyOf(SHA-256(pwd UTF-8), 16)` ;
+      * `encryptBody` = IV 12 o. aléatoire || `AES/GCM/NoPadding` (tag 128 bits,
+        `GCMParameterSpec(128, iv)`, aucune AAD) ; sortie > 28 octets exigée ;
+      * `decryptBody` : IV = 12 premiers octets, corps >= 28 o. ; résultat vide
+        refusé (retourne l'original) ;
+      * `validatePeerEncryption(data, key, "1234abcd")` : succès si
+        `encryptionMatch` (rechiffrement du clair avec l'IV extrait == data) ET
+        `decryptionMatch` (déchiffrement == clair) ;
+      * `setSessionEncryptionParams(randomPwd, testData)` (cast) et
+        `extractPeerEncryptInfo` (pointeur) n'activent le chiffrement que si
+        `randomPwd` ET `testData` sont non vides et valides, sinon clair.
     """
 
-    name = "aes-gcm-candidate"
+    name = "aes-gcm"
     supports_encryption = True
 
     def __init__(self, password: str, *, test_data: str = "",
                  key_derivation: Optional[Callable[[str], bytes]] = None) -> None:
         if not password:
             raise KmsCryptoError("mot de passe vide : pas de clé de session")
-        derive = key_derivation or _key_from_password_sha256
+        derive = key_derivation or key_from_password
         key = bytes(derive(password))
         if len(key) != 16:
             raise KmsCryptoError(f"clé dérivée de {len(key)} o. (16 attendus)")
@@ -252,14 +276,24 @@ class AesGcmCodec:
     def encryption_ready(self) -> bool:
         return self.validated
 
+    def encrypt_body_with_iv(self, body: bytes, iv: bytes) -> bytes:
+        """`MessageCrypto.encryptBodyWithIV` : `iv(12) || AES-GCM(body)`."""
+        if len(iv) != 12:
+            raise KmsCryptoError(f"IV de {len(iv)} o. (12 attendus)")
+        if not body:
+            raise KmsCryptoError("corps vide : MessageCrypto ne chiffre pas 0 o.")
+        return bytes(iv) + AESGCM(self.key).encrypt(bytes(iv), body, None)
+
     def encrypt_body(self, body: bytes) -> bytes:
-        nonce = os.urandom(12)
-        return nonce + AESGCM(self.key).encrypt(nonce, body, None)
+        return self.encrypt_body_with_iv(body, os.urandom(12))
 
     def decrypt_body(self, body: bytes) -> bytes:
         if len(body) < 12 + 16:
             raise KmsCryptoError(f"corps chiffré trop court ({len(body)} o.)")
-        return AESGCM(self.key).decrypt(body[:12], body[12:], None)
+        plain = AESGCM(self.key).decrypt(body[:12], body[12:], None)
+        if not plain:
+            raise KmsCryptoError("déchiffrement vide")
+        return plain
 
     def encode(self, body: bytes, *, encrypt: bool = False) -> tuple[bytes, int]:
         if not encrypt:
@@ -283,9 +317,19 @@ class AesGcmCodec:
             self.encrypt_body(SESSION_TEST_DATA.encode("utf-8"))).decode("ascii")
 
     def validate_peer_encryption(self, test_data_b64: str) -> bool:
+        """`MessageCrypto.validatePeerEncryption(data, key, "1234abcd")`."""
         try:
             raw = base64.b64decode(test_data_b64, validate=True)
-            return self.decrypt_body(raw) == SESSION_TEST_DATA.encode("utf-8")
+        except Exception:  # noqa: BLE001
+            return False
+        if len(raw) < 28:
+            return False
+        iv, ciphertext = raw[:12], raw[12:]
+        try:
+            plain = AESGCM(self.key).decrypt(iv, ciphertext, None)
+            if plain != SESSION_TEST_DATA.encode("utf-8"):
+                return False
+            return self.encrypt_body_with_iv(plain, iv) == raw
         except Exception:  # noqa: BLE001
             return False
 
@@ -293,12 +337,18 @@ class AesGcmCodec:
 def codec_from_env(environ: Optional[dict] = None):
     env = os.environ if environ is None else environ
     mode = (env.get("DSP_KMS_CRYPTO") or "plaintext").strip().lower()
-    if mode in ("aes-gcm-candidate", "aes-gcm", "candidate"):
+    if mode in ("aes-gcm", "aes-gcm-candidate", "candidate", "verified"):
         password = env.get("DSP_KMS_PASSWORD") or ""
         test_data = env.get("DSP_KMS_TEST_DATA") or ""
         if not password:
             raise KmsCryptoError("DSP_KMS_CRYPTO demandé sans DSP_KMS_PASSWORD")
-        return AesGcmCodec(password, test_data=test_data)
+        codec = AesGcmCodec(password, test_data=test_data)
+        if not codec.validated:
+            raise KmsCryptoError(
+                "DSP_KMS_TEST_DATA absent ou invalide : attendu "
+                "base64(AES-GCM('1234abcd')) chiffré avec DSP_KMS_PASSWORD "
+                "(le téléphone exige randomPwd + testData valides)")
+        return codec
     return PlaintextCodec()
 
 
@@ -480,11 +530,22 @@ def kms_link_sync(local_ip: str, socket_port: int, local_device_id: str,
                   remote_device_id: str, *, phone_ip: str = "",
                   local_device_name: str = "oconnect_linux",
                   remote_device_name: str = "phone",
-                  random_pwd: str = "", test_data: str = "") -> dict:
-    """`KmsMsgSyncImpl.KmsLinkSync` (snake_case, `version` en chaîne)."""
+                  random_pwd: str = "", test_data: str = "",
+                  pc_device_type: int = 1,
+                  phone_device_type: int = 8) -> dict:
+    """`KmsMsgSyncImpl.KmsLinkSync` (snake_case, `version` en chaîne).
+
+    Côté téléphone (`KmsInputManager.onKmsConnected` + `convertToKmsDeviceType`) :
+    `remote_*` = le téléphone lui-même (type 8 → PHONE 1 ; son IP, son id),
+    `local_*` = le PC (type 1 = Windows/Linux → PC_WIN 10 ; 0 = Mac → PC_MAC 11 ;
+    IP/id du PC). `local_ip` doit être une IP numérique et `remote_device_id`
+    non nul, sinon `onKmsConnected` échoue. PC type 10/11 ⇒
+    `shouldBeSocketServer(peer PC) == false` ⇒ le téléphone est client TCP vers
+    `local_ip:socket_port`.
+    """
     return {
-        "remote_device_type": 8,
-        "local_device_type": 0,
+        "remote_device_type": int(phone_device_type),
+        "local_device_type": int(pc_device_type),
         "remote_device_ip": str(phone_ip),
         "local_ip": str(local_ip),
         "version": "1",
@@ -514,21 +575,57 @@ def kms_ability_payload(local_ip: str, socket_port: int, local_device_id: str,
                         remote_device_id: str, *, phone_ip: str = "",
                         local_device_name: str = "oconnect_linux",
                         remote_device_name: str = "phone",
-                        random_pwd: str = "", test_data: str = "") -> dict:
+                        random_pwd: str = "", test_data: str = "",
+                        pc_device_type: int = 1,
+                        phone_device_type: int = 8) -> dict:
     link = kms_link_sync(local_ip, socket_port, local_device_id, remote_device_id,
                          phone_ip=phone_ip, local_device_name=local_device_name,
                          remote_device_name=remote_device_name,
-                         random_pwd=random_pwd, test_data=test_data)
+                         random_pwd=random_pwd, test_data=test_data,
+                         pc_device_type=pc_device_type,
+                         phone_device_type=phone_device_type)
     return {"key": "kms_ability_sync",
             "value": json.dumps(kms_message("pc_device_info", link),
                                 separators=(",", ":"))}
 
 
 def key_events_payload(text: str) -> dict:
-    """Texte IME 17.x : `Oplus_Cast` clé `key_events` (dispatch 23, TYPE_COMMIT_TEXT)."""
+    """Texte IME 17.x : `Oplus_Cast` clé `key_events` (dispatch 23, TYPE_COMMIT_TEXT).
+
+    `CastDbsReceiver` route par la clé databus (`CastDispatchMessage`
+    `key_events` → 23), `InputServiceManager.execute(23)` poste
+    `CastMessage(23, null, msg_body, 0, 0)` sur l'EventBus ; `CastInputService`
+    `onReceiveMsg(msg_type=23)` fait `commitText(msg_body)`.
+    """
     msg = {"msg_type": 23, "msg_desc": None, "msg_body": str(text),
            "msg_value": 0, "client_id": 0, "msg_cmd": ""}
     return {"key": "key_events", "value": json.dumps(msg, separators=(",", ":"))}
+
+
+def decode_cast_app_message(payload: Any) -> dict:
+    """`CastMessage` reçu en `CAST_APP_MESSAGE` (event 7, tél→PC).
+
+    `CastInputService.sendInputCmdToPC` (17.20.11) émet sur ce canal
+    `CastMessage{msg_type:0, msg_cmd:<cmd>, msg_body:"<int en chaîne>",
+    msg_value:<displayId>, client_id:<InputServiceUtil.getClientId(displayId)>}`
+    avec `msg_cmd` ∈ `enable_key_event` (body `1`), `synergy_pc_update_cursor_
+    position` (body = position encodée), `synergy_pc_input_mode_start|stop`
+    (body `3168`).
+    """
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return {"raw": payload}
+    if not isinstance(payload, dict):
+        return {"raw": payload}
+    return {
+        "msg_cmd": str(payload.get("msg_cmd") or ""),
+        "msg_body": payload.get("msg_body"),
+        "msg_value": payload.get("msg_value", 0),
+        "client_id": payload.get("client_id", 0),
+        "msg_type": payload.get("msg_type", 0),
+    }
 
 
 # ----------------------------------------------------------------- serveur TCP
@@ -548,6 +645,7 @@ class _KmsPeer:
         self.rx = 0
         self.rx_types: list[int] = []
         self.device_id = ""
+        self.support_encrypt = 0
         self.syn_info: list[dict] = []
         self.cast_app_messages: list[Any] = []
         self.hello_sent = False
@@ -562,7 +660,7 @@ class _KmsPeer:
         codec = self.server.codec
         if encrypt is None:
             encrypt = bool(codec.encryption_ready
-                           and event_type == EV_INJECT)
+                           and event_type in ENCRYPTED_EVENTS)
         try:
             payload, flags = codec.encode(payload, encrypt=encrypt)
         except KmsCryptoError:
@@ -583,11 +681,16 @@ class _KmsPeer:
         support = 1 if self.server.codec.encryption_ready else 0
         hellos = [(EV_SYN_INFO, body_resolution(self.server.width,
                                                 self.server.height,
-                                                self.server.density)),
-                  (EV_DEVICE_ID_SYNC, body_device_id(self.server.device_id_name,
-                                                     support))]
+                                                self.server.density))]
         if self.channel == "pointer":
+            # KmsInputManager.onMessageReceived ne traite que les events 1..5 :
+            # pas de DEVICE_ID_SYNC (6) ici (le tél logue « message type error »).
             hellos.append((EV_SYN_INFO, body_arrange(3, 1)))
+        else:
+            # CastSocketInputHost : le PC répond DEVICE_ID_SYNC (6) ; l'event 1
+            # est ignoré par le host cast du tél (capture live 17.7.30).
+            hellos.append((EV_DEVICE_ID_SYNC, body_device_id(self.server.device_id_name,
+                                                             support)))
         for event_type, body in hellos:
             await self.send(event_type, body, encrypt=False)
         self.server.log(f"hello KMS {self.channel} -> {self.peer} "
@@ -796,9 +899,21 @@ class KmsInputServer:
         if event_type == EV_DEVICE_ID_SYNC:
             if isinstance(payload, dict):
                 peer.device_id = str(payload.get("deviceid") or "")
+                try:
+                    peer.support_encrypt = int(payload.get("supportEncrypt") or 0)
+                except (TypeError, ValueError):
+                    peer.support_encrypt = 0
             self._event("device_id_sync", {
                 "channel": peer.channel, "peer": peer.peer,
-                "deviceid": peer.device_id})
+                "deviceid": peer.device_id,
+                "supportEncrypt": peer.support_encrypt})
+            return
+        if event_type == EV_MOVE_IN:
+            self._event("move_in", {
+                "channel": peer.channel, "peer": peer.peer,
+                "pctX": payload.get("pctX") if isinstance(payload, dict) else None,
+                "pctY": payload.get("pctY") if isinstance(payload, dict) else None,
+                "body": payload})
             return
         if event_type == EV_SYN_INFO:
             if isinstance(payload, dict):
@@ -813,11 +928,13 @@ class KmsInputServer:
                     message = json.loads(payload)
                 except ValueError:
                     message = payload
+            decoded = decode_cast_app_message(message)
             peer.cast_app_messages = (peer.cast_app_messages + [message])[-32:]
             self.log(f"KMS CAST_APP_MESSAGE {peer.channel} {peer.peer} : {message}")
             self._event("cast_app_message", {"channel": peer.channel,
                                              "peer": peer.peer,
-                                             "message": message})
+                                             "message": message,
+                                             "decoded": decoded})
             return
         if event_type == EV_INJECT:
             decoded = payload
@@ -848,6 +965,7 @@ class KmsInputServer:
                 "tx": peer.tx if peer else 0,
                 "rx_types": list(peer.rx_types) if peer else [],
                 "device_id": peer.device_id if peer else "",
+                "support_encrypt": peer.support_encrypt if peer else 0,
             }
         out.update({"port": self.port, "pointer_port": self.pointer_port,
                     "codec": self.codec.name,
