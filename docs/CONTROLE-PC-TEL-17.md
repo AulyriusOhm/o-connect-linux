@@ -131,18 +131,22 @@ automatiquement par `DspEngine.start()` quand un display est joignable
 (`DISPLAY`) et que `DSP_MIRROR_INPUT` n'est pas à `0` (mettre
 `DSP_MIRROR_INPUT=0` pour désactiver, y compris en tests).
 
-* **Découverte** : toutes les 0.5 s, parcourt les fenêtres X11 visibles et
-  retient la plus grande dont le titre correspond à
+* **Découverte** : toutes les 0.5 s, parcourt récursivement les fenêtres X11
+  visibles et retient la plus profonde dont le titre correspond à
   `DSP_MIRROR_INPUT_TITLE` (défaut
-  `(OpenGL renderer|O\+ Connect mirror|Lecteur vidéo)`). Si T45 renomme la
-  fenêtre, il suffit de poser cette variable ; `DSP_MIRROR_INPUT_XID`
-  (`0x…` ou décimal) force un XID précis.
+  `(OpenGL renderer|O\+ Connect mirror|Lecteur vidéo)`). Sous mutter, le frame
+  (`mutter-x11-frames`) et le client Gtk portent le même titre : le capteur
+  choisit le **client** (enfant), pas le frame, pour ne pas décaler le repère
+  de la barre de titre. Si T45 renomme la fenêtre, il suffit de poser
+  `DSP_MIRROR_INPUT_TITLE` ; `DSP_MIRROR_INPUT_XID` (`0x…` ou décimal) force un
+  XID précis (celui du client Gtk, logué par T45).
 * **Sans modifier la fenêtre** : aucune modification de `glimagesink` ni de
   T45 ; le capteur interroge X11 (`XQueryPointer`, `XQueryKeymap`,
   `XGetInputFocus`, `XGetGeometry`/`XTranslateCoordinates`) et n'agit que si la
   fenêtre est visible. Il ne bloque pas le rendu vidéo.
-* **Souris** : `XQueryPointer` (60 Hz par défaut, `DSP_MIRROR_INPUT_FPS`) →
-  position relative à la fenêtre → fractions `fx/fy` → `/kms_move` ; passages
+* **Souris** : `XQueryPointer` (60 Hz par défaut, `DSP_MIRROR_INPUT_FPS`), géométrie
+  de la fenêtre relue à chaque poll (déplacement/redimensionnement suivi en
+  direct) → position relative au client → fractions `fx/fy` → `/kms_move` ; passages
   bouton gauche/droit/milieu → `/kms_click` down/up ; déplacement bouton gauche
   tenu → `drag=true` (`INJECT type 2`). La molette utilise une saisie passive
   X11 des boutons 4/5 sur la fenêtre (`dy = ±30`).
@@ -199,7 +203,9 @@ en réel ; `/kms_scroll` reste disponible pour un appel direct).
    à 3.5 sur un run 17.7.30), ou re-ancrer avec `/kms_move {"fx":0.5,"fy":0.5}`.
    Si le tactile tombe sur une arête, vérifier que l'armement KMS pointeur a
    bien envoyé `SYN_INFO arrange direction=3` (le hello pointeur T43).
-4. Si la fenêtre miroir est déplacée/redimensionnée : la capture relit sa
-   géométrie toutes les 0.5 s ; un déplacement < 0.5 s peut décaler un clic.
+4. Si la fenêtre miroir est déplacée/redimensionnée (T45 GtkWindow
+   `O+ Connect mirror`) : la capture relit sa géométrie à chaque poll (60 Hz) et
+   cible le client Gtk (pas le frame mutter) ; vérifier `[mirror-input] fenêtre
+   miroir attachée xid=0x…` = XID client logué par T45, et non le frame.
 5. Vérifier au passage la non-régression T44 (miroir vidéo seule) et T45
    (taille/ratio) — la capture ne touche pas au pipeline GStreamer.

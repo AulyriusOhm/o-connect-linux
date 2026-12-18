@@ -232,6 +232,44 @@ class X11MirrorCapture:
         self._dpy = None
 
     # ---------------------------------------------------------- fenêtre
+    def _window_title(self, window: int) -> str:
+        name = ctypes.c_char_p()
+        if not self._lib.XFetchName(self._dpy, window, ctypes.byref(name)):
+            return ""
+        if not name.value:
+            return ""
+        try:
+            return name.value.decode("utf-8", "replace")
+        finally:
+            self._lib.XFree(name)
+
+    def _collect_windows(self, window: int, depth: int,
+                         out: list[tuple[int, int, int]]) -> None:
+        """Parcourt l'arbre X11 : sous mutter, le frame et le client Gtk portent
+        le même titre ; le client est l'enfant (profondeur > frame)."""
+        if depth > 6:
+            return
+        attrs = _XWindowAttributes()
+        if self._lib.XGetWindowAttributes(self._dpy, window, ctypes.byref(attrs)):
+            if attrs.map_state == 2 and attrs.width > 0 and attrs.height > 0:
+                title = self._window_title(window)
+                if title and self.title_pattern.search(title):
+                    out.append((depth, attrs.width * attrs.height, window))
+        root_ret = ctypes.c_ulong()
+        parent = ctypes.c_ulong()
+        children = ctypes.POINTER(ctypes.c_ulong)()
+        count = ctypes.c_uint()
+        if not self._lib.XQueryTree(self._dpy, window, ctypes.byref(root_ret),
+                                    ctypes.byref(parent), ctypes.byref(children),
+                                    ctypes.byref(count)):
+            return
+        try:
+            for index in range(count.value):
+                self._collect_windows(int(children[index]), depth + 1, out)
+        finally:
+            if children:
+                self._lib.XFree(children)
+
     def _find_window(self) -> int:
         lib = self._lib
         if self._forced_window:
@@ -242,36 +280,14 @@ class X11MirrorCapture:
                     and attrs.height > 0):
                 return self._forced_window
             return 0
-        root_ret = ctypes.c_ulong()
-        parent = ctypes.c_ulong()
-        children = ctypes.POINTER(ctypes.c_ulong)()
-        count = ctypes.c_uint()
-        if not lib.XQueryTree(self._dpy, self._root, ctypes.byref(root_ret),
-                              ctypes.byref(parent), ctypes.byref(children),
-                              ctypes.byref(count)):
+        found: list[tuple[int, int, int]] = []
+        self._collect_windows(self._root, 0, found)
+        if not found:
             return 0
-        best: tuple[int, int, int] = (0, 0, 0)
-        try:
-            for index in range(count.value):
-                window = int(children[index])
-                name = ctypes.c_char_p()
-                title = ""
-                if lib.XFetchName(self._dpy, window, ctypes.byref(name)) and name.value:
-                    title = name.value.decode("utf-8", "replace")
-                    lib.XFree(name)
-                attrs = _XWindowAttributes()
-                if not lib.XGetWindowAttributes(self._dpy, window, ctypes.byref(attrs)):
-                    continue
-                if attrs.map_state != 2 or attrs.width <= 0 or attrs.height <= 0:
-                    continue
-                if title and self.title_pattern.search(title):
-                    area = attrs.width * attrs.height
-                    if area >= best[0]:
-                        best = (area, window, 0)
-        finally:
-            if children:
-                lib.XFree(children)
-        return best[1]
+        # Le client Gtk/GL (profondeur la plus grande) plutôt que le frame
+        # mutter qui le contient et porte le même titre.
+        found.sort(key=lambda item: (item[0], item[1]))
+        return found[-1][2]
 
     def _window_rect(self, window: int) -> tuple[int, int, int, int]:
         lib = self._lib
@@ -407,9 +423,17 @@ class X11MirrorCapture:
             self.on_event({"kind": "scroll", "dx": 0, "dy": delta,
                            "fx": fx, "fy": fy})
 
+    def _refresh_rect(self) -> tuple[int, int, int, int]:
+        rect = self._window_rect(self._window)
+        if rect != self._win_rect:
+            self._win_rect = rect
+            self._last_pos = None
+        return rect
+
     def _poll_window(self) -> None:
-        wx, wy, ww, wh = self._win_rect
+        wx, wy, ww, wh = self._refresh_rect()
         if ww <= 0 or wh <= 0:
+            self._release_window()
             return
         self._drain_wheel()
         x, y, mask = self._screen_pos()
