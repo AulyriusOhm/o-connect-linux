@@ -111,13 +111,14 @@ async def can_connect(port: int, timeout: float = 1.5) -> bool:
     return False
 
 
-async def ukey2_scp_probe(port: int, device_id: str) -> dict:
-    """Client SCP/UKY2 tel que le téléphone sans compte O+ (ws/c.java + ScpUKey2)."""
+async def ukey2_scp_probe(port: int, device_id: str, key_type: int = 1) -> dict:
+    """Client SCP/UKY2 (ws/c.java + ScpUKey2) ; key_type=1 sans compte O+, 2 pour
+    le téléphone 17.x avec compte O+ (bascule UKEY2 sur réponse serveur 1)."""
     from engine import ukey2 as uk
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     info: dict = {}
-    # SYNC x0 : keyType=1 (UKEY2)
-    x0 = (scp_mod.pb_bytes(1, b"PHONE") + scp_mod.pb_int(2, 1)
+    # SYNC x0 : keyType local (UKEY2=1, OOBKEY=2, BOTH=3)
+    x0 = (scp_mod.pb_bytes(1, b"PHONE") + scp_mod.pb_int(2, key_type)
           + scp_mod.pb_bytes(3, b"{}") + scp_mod.pb_int(4, 8)
           + scp_mod.pb_int(5, 0) + scp_mod.pb_bytes(6, b"000000")
           + scp_mod.pb_int(7, 1))
@@ -889,6 +890,23 @@ async def run() -> int:
     check(uk_info.get("ukey2_channel_ok"),
           "canal UKEY2 (clientKey/iv_spec[:12]) : SYNC_SECURE déchiffré",
           str(uk_info.get("ukey2_channel_err", "")))
+
+    # Téléphone 17.x avec compte O+ : SYNC keyType=OOBKEY(2) -> le PC annonce
+    # UKEY2(1), le client 17.x bascule sur ScpUKey2 (RealScpClient.handshakeInternal)
+    # puis déroule le handshake UKEY2 et le canal.
+    p17_info = await ukey2_scp_probe(engine.ports["scp"], PHONE_ID, key_type=2)
+    check(p17_info.get("sync_keytype") == 1 and p17_info.get("sync_dt") == 6,
+          "SYNC OOBKEY(2) 17.x : réponse UKEY2(1) (bascule UKEY2), deviceType=6",
+          f"keyType reçu={p17_info.get('sync_keytype')}")
+    check(p17_info.get("server_init_ok"), "17.x -> UKEY2 : SERVER_INIT")
+    check(p17_info.get("finished_ack"), "17.x -> UKEY2 : CLIENT_FINISHED -> ack type 4")
+    check(p17_info.get("ukey2_channel_ok"),
+          "17.x -> UKEY2 : canal SYNC_SECURE déchiffré",
+          str(p17_info.get("ukey2_channel_err", "")))
+    both_info = await ukey2_scp_probe(engine.ports["scp"], PHONE_ID, key_type=3)
+    check(both_info.get("sync_keytype") == 1 and both_info.get("ukey2_channel_ok"),
+          "SYNC BOTH(3) : réponse UKEY2(1), canal UKEY2 établi",
+          f"keyType reçu={both_info.get('sync_keytype')}")
 
     # ------------------------------------------------------------------- EPI
     section("EPI : OFFER, auth ksc, type 0 / Capex")

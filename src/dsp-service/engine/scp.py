@@ -409,10 +409,13 @@ class ScpResponder:
         """SYNC (ScpSyncData x0, cf. ag/x0.java) : {1:deviceName, 2:keyType,
         3:customData, 4:deviceType, 5:activeTriggerMode, 6:modelId, 7:linkType}.
 
-        Le client vérifie (ws/c.java:199-211) que keyType vaut son keyType local
-        (UKEY2=1 sans compte O+) ou BOTH(3) ; le miroir qui incrémentait le 2e
-        varint transformait UKEY2(1) en OOBKEY(2) -> erreur 2509 'key type not
-        match'. On répond donc UKEY2(1) et on annonce un PC (deviceType=6)."""
+        Négociation 17.x (RealScpClient.handshakeInternal) : le client compare le
+        keyType du serveur à son keyType local. Si le serveur annonce UKEY2(1) alors
+        que le téléphone a demandé OOBKEY(2), le client logue « key type not match，
+        change to ukey2 » et bascule sur ScpUKey2. En 17.x l'OOBKEY(2) délègue tout
+        au service NDSF du compte O+ (payloads 5/6/7 opaques, non rejouables par le
+        PC) ; avec BOTH(3) le client garde OOBKEY(2) et attend un msgType 6 pendant
+        10 s. On annonce donc toujours UKEY2(1) et un PC (deviceType=6)."""
         body = frame[12:]
         _, off = read_varint(body, 1)
         mlen, i = read_varint(body, off + 1)
@@ -420,11 +423,6 @@ class ScpResponder:
         key_type = fields.get(2, 1)
         if not isinstance(key_type, int):
             key_type = 1
-        # Répondre TOUJOURS UKEY2(1) : le client 17.x (OPSynergy/AccessoryFramework,
-        # pair/scp/c.java:b) qui a envoyé OOBKEY(2) bascule alors sur UKEY2
-        # ("key type not match, change to ukey2") ; avec BOTH(3) il garde OOBKEY et
-        # attend un OOBKEY_PROCESS qui ne vient jamais (timeout 10 s). OOBKEY 17.x est
-        # adossé au compte O+ (com.oplus.ndsf), non rejouable côté PC — cf /tmp/oobkey_map.md.
         key_type_out = 1
         phone_custom = fields.get(3, b"")
         if not isinstance(phone_custom, bytes):
@@ -446,8 +444,9 @@ class ScpResponder:
                + pb_bytes(3, custom) + pb_int(4, 6) + pb_int(5, active)
                + pb_bytes(6, self.model_id.encode()) + pb_int(7, link))
         session.state["key_type"] = key_type
-        self.log(f"SCP SYNC keyType={key_type} -> réponse UKEY2(1), "
-                 f"deviceType=6, {self.device_name}, "
+        session.state["key_type_reply"] = key_type_out
+        self.log(f"SCP SYNC keyType={key_type} -> réponse keyType={key_type_out} "
+                 f"(deviceType=6, {self.device_name}, "
                  f"customData(phone)={phone_custom.hex() or '-'} -> écho)")
         return _frame_out(frame, pb_int(1, MSG_SYNC) + pb_bytes(2, sub))
 
