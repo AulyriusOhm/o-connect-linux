@@ -15,7 +15,8 @@ comme le `.node` d'origine (module webpack 1024 → module 8 `default`).
 |---|---|
 | `index.js` | API : `subscribe*`, `unsubscribe*`, méthodes Linux réelles, Proxy de repli |
 | `events.js` | clients Unix ligne-JSON (`{event, msg}`), parsing, routage, reconnexion backoff + ré-abonnement |
-| `linux.js` | implémentations Linux (système, pactl, registre JSON, notifications natives, presse-papiers réel, agent, nmcli/iw, `/proc`, disque) |
+| `linux.js` | implémentations Linux (système, pactl, registre JSON, notifications natives, presse-papiers réel, agent, nmcli/iw, `/proc`, disque, CrossFile/oshare + adaptateur dsp IPC) |
+| `thumbnails.js` | serveur HTTP local de miniatures (`/thumbnail/<fileId>/<b64>`, `/thumbnail/?path=`) + génération JPEG + push `sendprot` au renderer |
 | `selftest.js` | faux serveurs Unix + vérifications (`node harness/shims/neon-bridge/selftest.js`) |
 
 ## Sockets d'événements
@@ -135,6 +136,83 @@ Le shim adapte pour que chaque callback officiel reçoive **ce qu'il parse** :
   (une fois par nom) et renvoie une valeur inoffensive appelable/awaitable.
   Aucune méthode ne lève : chaque implémentation est ceinturée.
 
+## Miniatures & CrossFile (T35)
+
+### Serveur HTTP local de miniatures (`thumbnails.js`)
+
+Démarré automatiquement dans le processus main Electron (bind `127.0.0.1`, port
+éphémère ; `NEON_BRIDGE_THUMBNAIL_SERVER=0` pour le désactiver), ou à la demande via
+`_startThumbnailServer()` (tests). Routes :
+
+| Requête | Effet |
+|---|---|
+| `GET /thumbnail/<fileId ou 'thum'>/<b64(path sans '/' ou complet)>` | miniatures des fichiers téléphone/aperçus vidéo (`FileIcon.vue`, `video_preview_window` : `btoa(unescape(encodeURIComponent(path.slice(1))))`) |
+| `GET /thumbnail/?path=<b64url(path)>` (+ `&width=`/`&height=`) | miniatures fichiers locaux (`fileSearchGetThumbnails`, recherche IA : `rp(path)` base64url sans padding) |
+| `HEAD` | mêmes en-têtes sans corps |
+
+Réponses : `200` (octets image, `Content-Type` réel de l'image servie, `Cache-Control:
+public, max-age=86400`, `Access-Control-Allow-Origin: *`), `400` (path manquant/base64
+invalide), `404` JSON `{error}` (fichier absent, type non média, vidéo sans vignette),
+`405` (méthode autre que GET/HEAD).
+
+- **Images** : vignette JPEG générée par `magick`/`convert`, `ffmpeg` ou
+  `gst-launch-1.0` (`decodebin ! videoscale ! jpegenc ! multifilesink max-files=1`,
+  cache `os.tmpdir()/neon-bridge-thumbs` surchargeable `NEON_BRIDGE_THUMBNAIL_DIR`) ;
+  sans outil de conversion, le fichier d'origine est servi avec son vrai type MIME.
+- **Vidéos** : première image extraite par `ffmpeg`, `ffmpegthumbnailer` ou
+  `gst-launch-1.0` ; sans outil ou échec ⇒ `404` propre.
+- **Port poussé au renderer** : `ipc_renderer_event` `{event:"sendprot", data:<port>}`
+  (`webContents.send`, sans `callbackId`) — c'est exactement `httpserverType.SENDPROT`
+  attendu par `App.vue` du renderer 16.0.33 qui fait `toast/update {key:"prop",
+  value:port}` + `localStorage.setItem("thumbnail_server_port", port)`. Le hook
+  ré-émet à chaque `web-contents-created` / `did-finish-load`, après
+  `app.whenReady()` (+1500 ms) et répond à `ipc_main_event {name:"ipc_event_init",
+  data:"sendprot"}` (enregistrement `C.A.on("sendprot")` côté renderer) en renvoyant
+  le port au `event.sender`. En complément,
+  `localPort` est fusionné dans `<userData>/config.json` (clé lue par `FileIcon.vue`
+  via `electron-store`, `NEON_BRIDGE_LOCALPORT_STORE=0` pour désactiver) ; le serveur
+  officiel `LOCAL_THUMBNAIL` (module 1547/1552) reste fonctionnel car
+  `fileSearchGetThumbnails` est implémenté.
+
+### API CrossFile / oshare
+
+Adaptateur HTTP sur socket Unix dsp (`DSP_IPC_SOCKET` ou `NEON_BRIDGE_DSP_IPC`,
+défaut `/tmp/oplus-dsp-ipc`), corps JSON en POST, réponses `{status, data, msg}` :
+
+| Méthode(s) neon-bridge | Adaptateur |
+|---|---|
+| `searchRemoteFiles`/`searchRemoteFolders`/`searchRemoteRecentFiles`/`searchRecentDirectoris`/`searchFilesByName`/`fileSearch` | `POST $NEON_BRIDGE_FILE_LIST_ROUTE` (défaut `/file_transfer_list`, T33) avec `{x, y, cast_width, cast_height, file_type, session_code, left_num, timeout}` → `files[]` mappés `{id, fileId, name, path, filePath, fileUri, size, fileSize, md5, isDirectory:false, …}` ; `keyWord`/`keyword`/`searchValue` filtre le nom ; callback `cb(JSON.stringify(list))` si fourni, sinon Promise |
+| `oshareUpload(taskId, transferParamsJson, progressCb, resultCb)` | `POST $NEON_BRIDGE_FILE_SEND_ROUTE` (défaut `/file_transfer_send`, 2001) avec `files[]` `TransferFileInfo` (stat local pour `fileSize`), `file_server_ip`/`file_server_port` (`NEON_BRIDGE_FILE_SERVER_IP/PORT`), `file_type`, `session_code` ; `progressCb(taskId, 100)` + `resultCb(taskId, 'TASK_SUCCESS'|'TASK_FAILED', msg)` |
+| `oshareDownload(taskId, …)` | tél→PC (1004/ICDF) non câblé côté dsp-service : `progressCb(taskId, 0)` puis `resultCb(taskId, 'TASK_FAILED', 'téléchargement tél→PC (1004/ICDF) non câblé côté dsp-service')` |
+| `oshareRegisterReceive(onProgress, onResult)` | mémorise les callbacks et s'abonne à l'événement dsp `synergy_file_transfer_callback` : `cmd 1004` → `onProgress(<fileName>, 100)` + `onResult(<fileName>, 'TASK_SUCCESS', '')` par fichier ; `1003`/`1005` → `onResult(sessionCode, 'TASK_FAILED', reason)` |
+| `oshareCancelTask`/`oshareCancelFileTask` | `onResult(taskId, 'TASK_FAILED', 'cancelled')` si callback enregistré, `true` |
+| `oshareConfig`/`oshareSetDebugLog`/`oshareInitSocket` | mémorisés (config, niveau, drapeau), `true` |
+| `fileSearchGetThumbnails`/`searchThumbnails`/`searchBigthumbnails` | vignettes locales `[{filePath, thumbnailPath, width, height, mime}]` (Promise ou `cb(JSON.stringify(...))`) ; utilisé par le serveur officiel `LOCAL_THUMBNAIL` (module 1552) et la recherche IA |
+| `oshareGetThumbnail(filePath, width, type)` | Promise `data:image/(png|jpeg);base64,…` (miniature) ou `""` |
+| `fileSearchInit`/`fileSearchUnInit`/`releaseRemoteFileSearchSession` | drapeau local / `true` |
+| `filedetails(path)` | `{path, exists, size, isDirectory:false, lastModifiedDate}` (stat local) |
+| `fileHighlighting(paths)` | journalisé, `true` |
+| `copyFilesToClipboard`/`copyFilesToCustomClipboard`/`copyLocalFilesToClipboard` | `text/uri-list` (`file://` URI) via `xclip -selection clipboard -t text/uri-list` ou `wl-copy --type text/uri-list` (dry-run journalisé), `true`/`false` |
+| `fileManagerAddDragListening`/`fileManagerRemoveDragListening`/`startAllTypeDragListen`/`stopAllTypeDragListen`/`setProgrammaticDragCallback` | callbacks mémorisés (pas de drag natif Electron sous Linux), `true` |
+| `fileManagerImageCorrectFormatter` | identité |
+| `fileMovement` | valeur typée `{moved:false, supported:false, error:'fileMovement hors périmètre Linux (opération dossier téléphone)'}` (ou `cb(JSON)`), ne lève pas |
+| `StartCopyFile`/`StartFileDragOut`/`CancelFileDragOut`/`DragFileFromMobile`/`CancleFilePaste`/`CreateSystemLocalDrag`/`startDrag`/`dragLocalRollback`/`dragPeerToLocal` | hors périmètre Windows : `cb(JSON {"supported":false,"state":"FAILED","message":"<nom> hors périmètre Linux (glisser-déposer / copie native Windows)"})` si callback, sinon `false` |
+| `DragOutFileDownloadFinish`/`CopyFIleDowndloadFinish` | `true` |
+| `createFileProviderManager`/`fileProviderManagerSignalEnumerator*`/`fileProviderCheckExtensionAuthorization`/`showExtensionSystemSettingsPage`/`installMountedAppWithAdminAuthorization` | `false` (File Provider Windows hors périmètre) |
+
+Plus aucun Proxy muet pour ces API : chaque appel renvoie une valeur typée
+(objet/JSON/false) documentée ci-dessus.
+
+### Agent lié au dsp-service
+
+`getAgentState()` renvoie `"connected"` si `connectAgent()` a été appelé **ou** si le
+dsp-service répond sur son socket (`GET $NEON_BRIDGE_DSP_PING_ROUTE`, défaut `/ping`,
+sonde asynchrone mise en cache 1 s, timeout 800 ms), sinon `"disconnected"`.
+`registerAgentCallback(onConnect, onDisconnect, onMsg)` mémorise les callbacks et
+rejoue `onConnect(agentDevice || 'dsp-service')` si déjà connecté ; chaque transition
+de la sonde dsp appelle `onConnect('dsp-service')` / `onDisconnect('dsp-service')`
+(si aucun agent explicite).
+
 ## Variables d'environnement utiles
 
 | Variable | Effet |
@@ -148,17 +226,34 @@ Le shim adapte pour que chaque callback officiel reçoive **ce qu'il parse** :
 | `NEON_BRIDGE_CLIPBOARD_SOURCE` | champ `source` du `ClipboardBean` (défaut `windows`) |
 | `NEON_BRIDGE_CLIPBOARD_POLL_MS` | période de polling X11 (défaut 250) |
 | `NEON_BRIDGE_WL_PASTE_BIN` / `NEON_BRIDGE_WL_COPY_BIN` / `NEON_BRIDGE_XCLIP_BIN` / `NEON_BRIDGE_XSEL_BIN` | chemins des outils presse-papiers |
+| `DSP_IPC_SOCKET` / `NEON_BRIDGE_DSP_IPC` | socket HTTP dsp (défaut `/tmp/oplus-dsp-ipc`) |
+| `NEON_BRIDGE_FILE_LIST_ROUTE` / `NEON_BRIDGE_FILE_SEND_ROUTE` / `NEON_BRIDGE_DSP_PING_ROUTE` | noms de routes dsp paramétrables (défauts `/file_transfer_list`, `/file_transfer_send`, `/ping`) |
+| `NEON_BRIDGE_FILE_SERVER_IP` / `NEON_BRIDGE_FILE_SERVER_PORT` | serveur fichier PC annoncé dans 2001 par `oshareUpload` (sinon `TASK_FAILED` explicite) |
+| `NEON_BRIDGE_THUMBNAIL_SERVER` | `0` pour ne pas démarrer le serveur HTTP de miniatures en Electron main |
+| `NEON_BRIDGE_THUMBNAIL_DIR` | cache des vignettes JPEG (défaut `os.tmpdir()/neon-bridge-thumbs`) |
+| `NEON_BRIDGE_LOCALPORT_STORE` | `0` pour ne pas écrire `localPort` dans `<userData>/config.json` |
+| `NEON_BRIDGE_CONVERT_BIN` / `NEON_BRIDGE_FFMPEG_BIN` / `NEON_BRIDGE_FFTHUMBNAILER_BIN` / `NEON_BRIDGE_GST_BIN` | binaires de vignettes forcés |
 
 ## Vérification
 
 ```console
-node harness/shims/neon-bridge/selftest.js   # SELFTEST OK (147 vérifications, 147 ok)
+node harness/shims/neon-bridge/selftest.js   # SELFTEST OK (215 vérifications, 215 ok)
 ```
 
 Le selftest s'exécute en `NEON_BRIDGE_DRY_RUN=1` (aucun serveur X/Wayland/D-Bus
 réel requis). Un toast réel non intrusif (gdbus) + fermeture immédiate a aussi
-été vérifié manuellement sur la session GNOME Wayland ; les parcours restant à
-valider avec l'UI 16.0.33 réelle : réception d'un vrai `SYNERGY_NOTIFICATION_ADD`
-tél→PC, action utilisateur sur un toast (bouton/corps → `ActionInvoked`),
-notification d'appel entrant + réponse SMS, synchronisation presse-papiers dans
-les deux sens avec le téléphone.
+été vérifié manuellement sur la session GNOME Wayland. Le selftest T35 couvre :
+serveur miniatures (GET `/thumbnail/thum/<b64>`, `/thumbnail/<fileId>/<b64>`,
+`/thumbnail/?path=<b64url>`, HEAD, 404/400/405, `fileSearchGetThumbnails`,
+`searchThumbnails` cb, `oshareGetThumbnail` data URL), payload `sendprot` et push
+`ipc_renderer_event` + réponse `ipc_event_init` (faux Electron), faux serveur dsp IPC unix (`/ping`,
+`/file_transfer_list`, `/file_transfer_send`) : `searchRemoteFiles`/`fileSearch`,
+route paramétrable, `oshareUpload` 2001 + TASK_SUCCESS/TASK_FAILED, événement dsp
+1004 → `oshareRegisterReceive`, `getAgentState` connecté/déconnecté selon dsp +
+callbacks, classement typé des API hors périmètre.
+
+Reste à valider avec l'UI 16.0.33 réelle et le téléphone : réception effective par
+le renderer du `sendprot` (vignettes non remplacées par l'icône par défaut,
+`localPort` lu par `FileIcon.vue`), vignettes de vrais fichiers téléphone
+(nécessite le téléchargement du fichier côté PC), toast/action/notifications,
+presse-papiers bidirectionnel, et push 2001 avec un serveur fichier PC réel.

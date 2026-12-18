@@ -143,6 +143,7 @@ function guarded(name, fn) {
 }
 
 const hub = new events.EventHub();
+try { linux._setHub(hub); } catch (_) {}
 const implemented = new Map();
 
 function put(name, fn) {

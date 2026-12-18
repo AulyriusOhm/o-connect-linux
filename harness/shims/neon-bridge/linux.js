@@ -1,9 +1,11 @@
 'use strict';
 
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const thumbnails = require('./thumbnails');
 
 function safeLog(line) {
   try {
@@ -11,10 +13,10 @@ function safeLog(line) {
   } catch (_) {}
 }
 
-function safeCall(cb, value) {
+function safeCall(cb, ...args) {
   if (typeof cb !== 'function') return;
   try {
-    const r = cb(value);
+    const r = cb(...args);
     if (r && typeof r.then === 'function') {
       try {
         r.then(undefined, (err) => safeLog(`callback rejected: ${(err && err.stack) || err}`));
@@ -25,8 +27,8 @@ function safeCall(cb, value) {
   }
 }
 
-function schedule(cb, value) {
-  setImmediate(() => safeCall(cb, value));
+function schedule(cb, ...args) {
+  setImmediate(() => safeCall(cb, ...args));
 }
 
 function runSync(cmd, args, timeout) {
@@ -1213,6 +1215,97 @@ function notificationActiveKeys() {
 
 const noopTrue = () => true;
 
+// ------------------------------------------------------------ accès dsp IPC
+const DSP_IPC_DEFAULT = '/tmp/oplus-dsp-ipc';
+
+function dspIpcSocket() {
+  const v = process.env.NEON_BRIDGE_DSP_IPC || process.env.DSP_IPC_SOCKET;
+  return typeof v === 'string' && v.trim() ? v.trim() : DSP_IPC_DEFAULT;
+}
+
+function dspRoute(envKey, fallback) {
+  const v = process.env[envKey];
+  return typeof v === 'string' && v.trim() ? v.trim() : fallback;
+}
+
+function dspRequest(route, params, opts = {}) {
+  const socketPath = opts.socketPath || dspIpcSocket();
+  const timeout = typeof opts.timeout === 'number' && opts.timeout > 0 ? opts.timeout : 2500;
+  const method = (opts.method || (params === undefined ? 'GET' : 'POST')).toUpperCase();
+  let body = '';
+  if (method !== 'GET' && method !== 'HEAD' && params !== undefined) {
+    try {
+      body = typeof params === 'string' ? params : JSON.stringify(params);
+    } catch (_) {
+      body = '';
+    }
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    if (!socketPath) {
+      finish({ ok: false, error: 'socket dsp absent', route });
+      return;
+    }
+    let req;
+    try {
+      req = http.request({
+        socketPath,
+        path: route,
+        method,
+        headers: Object.assign(
+          { Accept: 'application/json' },
+          body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {},
+        ),
+      });
+    } catch (err) {
+      finish({ ok: false, error: String(err && err.message ? err.message : err), route });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { req.destroy(); } catch (_) {}
+      finish({ ok: false, error: `timeout ${timeout}ms`, route });
+    }, timeout);
+    if (typeof timer.unref === 'function') timer.unref();
+    req.on('response', (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        clearTimeout(timer);
+        const text = Buffer.concat(chunks).toString('utf8');
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch (_) {}
+        const httpStatus = res.statusCode || 0;
+        const status = parsed && typeof parsed === 'object' && 'status' in parsed ? parsed.status : httpStatus;
+        const ok = httpStatus >= 200 && httpStatus < 300 && parsed && typeof parsed === 'object'
+          && (status === 200 || status === 0);
+        finish({
+          ok,
+          httpStatus,
+          status,
+          route,
+          data: parsed && typeof parsed === 'object' ? parsed.data : undefined,
+          msg: parsed && typeof parsed === 'object' ? parsed.msg || '' : text.slice(0, 200),
+        });
+      });
+    });
+    req.on('error', (err) => {
+      clearTimeout(timer);
+      finish({ ok: false, error: String(err && err.code ? err.code : (err && err.message ? err.message : err)), route });
+    });
+    req.on('timeout', () => {
+      try { req.destroy(); } catch (_) {}
+      finish({ ok: false, error: `timeout ${timeout}ms`, route });
+    });
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
 let agentCreated = false;
 let agentConnected = false;
 let agentDevice = '';
@@ -1220,8 +1313,57 @@ let agentChannel = null;
 let agentAddress = '';
 const agentCbs = { onConnect: null, onDisconnect: null, onMsg: null };
 
+let dspAlive = false;
+let dspLastProbe = 0;
+let dspProbeInFlight = null;
+const DSP_PROBE_TTL_MS = 1000;
+
+function setDspAlive(value) {
+  const was = dspAlive;
+  dspAlive = !!value;
+  dspLastProbe = Date.now();
+  if (was === dspAlive) return;
+  if (dspAlive) {
+    const id = agentDevice || 'dsp-service';
+    safeLog(`agent connecté (dsp-service joignable, device=${id})`);
+    if (typeof agentCbs.onConnect === 'function') schedule(agentCbs.onConnect, id);
+  } else if (!agentConnected) {
+    const id = agentDevice || 'dsp-service';
+    safeLog('agent déconnecté (dsp-service injoignable)');
+    if (typeof agentCbs.onDisconnect === 'function') schedule(agentCbs.onDisconnect, id);
+  }
+}
+
+function probeDsp(force) {
+  const now = Date.now();
+  if (!force && dspProbeInFlight) return dspProbeInFlight;
+  if (!force && now - dspLastProbe < DSP_PROBE_TTL_MS) return Promise.resolve(dspAlive);
+  if (dspProbeInFlight) return dspProbeInFlight;
+  const route = dspRoute('NEON_BRIDGE_DSP_PING_ROUTE', '/ping');
+  dspProbeInFlight = dspRequest(route, undefined, { method: 'GET', timeout: 800 })
+    .then((res) => {
+      dspProbeInFlight = null;
+      setDspAlive(!!res.ok);
+      return dspAlive;
+    })
+    .catch(() => {
+      dspProbeInFlight = null;
+      setDspAlive(false);
+      return dspAlive;
+    });
+  return dspProbeInFlight;
+}
+
+function maybeProbeDsp() {
+  if (dspProbeInFlight) return;
+  if (Date.now() - dspLastProbe < DSP_PROBE_TTL_MS) return;
+  probeDsp(false);
+}
+
 function getAgentState() {
-  return agentConnected ? 'connected' : 'disconnected';
+  if (agentConnected) return 'connected';
+  maybeProbeDsp();
+  return dspAlive ? 'connected' : 'disconnected';
 }
 
 function registerAgentCallback(onConnect, onDisconnect, onMsg) {
@@ -1230,6 +1372,10 @@ function registerAgentCallback(onConnect, onDisconnect, onMsg) {
   if (typeof onMsg === 'function') agentCbs.onMsg = onMsg;
   if (agentConnected && typeof agentCbs.onConnect === 'function') {
     schedule(agentCbs.onConnect, agentDevice);
+  } else if (dspAlive && typeof agentCbs.onConnect === 'function') {
+    schedule(agentCbs.onConnect, agentDevice || 'dsp-service');
+  } else {
+    maybeProbeDsp();
   }
   return true;
 }
@@ -1619,14 +1765,559 @@ function setFileTimestamps() {
 function shutdown() {
   stopDbusMonitor();
   stopClipboardListening();
+  stopLocalThumbnailServer();
   notifications.clear();
   notificationAliases.clear();
   notificationGlobalCb = null;
+  dspAlive = false;
+  dspLastProbe = 0;
+  dspProbeInFlight = null;
   return true;
 }
 
 function getOpenAppsByPath() {
   return [];
+}
+
+// ----------------------------------------- miniatures & CrossFile (T35)
+let localThumbServer = null;
+
+function startLocalThumbnailServer(opts = {}) {
+  if (localThumbServer) return Promise.resolve(localThumbServer);
+  const port = Number.isInteger(opts.port) ? opts.port : 0;
+  return thumbnails.startThumbnailServer({ host: '127.0.0.1', port, log: safeLog })
+    .then((info) => {
+      localThumbServer = info;
+      return info;
+    });
+}
+
+function stopLocalThumbnailServer() {
+  const current = localThumbServer;
+  localThumbServer = null;
+  if (!current) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    try {
+      current.server.close(() => resolve(true));
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+function thumbnailServerPort() {
+  return localThumbServer ? localThumbServer.port : 0;
+}
+
+function normalizeParams(params) {
+  if (typeof params === 'string') {
+    const text = params.trim();
+    if (!text) return {};
+    try {
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+  return params && typeof params === 'object' ? params : {};
+}
+
+function fileSearchGetThumbnails(params, cb) {
+  const list = thumbnails.fileSearchGetThumbnailsImpl(normalizeParams(params), safeLog);
+  if (typeof cb === 'function') {
+    schedule(cb, JSON.stringify(list));
+    return true;
+  }
+  return Promise.resolve(list);
+}
+
+function searchThumbnails(params, cb) {
+  return fileSearchGetThumbnails(params, cb);
+}
+
+function searchBigthumbnails(params, cb) {
+  return fileSearchGetThumbnails(params, cb);
+}
+
+let fileSearchReady = false;
+function fileSearchInit() {
+  fileSearchReady = true;
+  return true;
+}
+
+function fileSearchUnInit() {
+  fileSearchReady = false;
+  return true;
+}
+
+function toOshareFile(entry) {
+  const name = String(entry.fileName || entry.name || '');
+  const uri = String(entry.fileUri || entry.file_uri || entry.path || '');
+  const size = Number(entry.fileSize || entry.size || 0) || 0;
+  return {
+    id: name,
+    fileId: name,
+    name,
+    path: uri || name,
+    filePath: uri || name,
+    fileUri: uri,
+    size,
+    fileSize: size,
+    md5: String(entry.file_md5 || entry.md5 || ''),
+    isDirectory: false,
+    fileType: '',
+    lastModifiedDate: 0,
+    modificationDate: 0,
+    creationDate: 0,
+    lastOpenedDate: 0,
+  };
+}
+
+function listPhoneFiles(params) {
+  const p = normalizeParams(params);
+  const pick = (...keys) => {
+    for (const k of keys) {
+      if (p[k] !== undefined && p[k] !== null) return p[k];
+    }
+    return undefined;
+  };
+  const body = {
+    x: pick('x', 'point_x') !== undefined ? pick('x', 'point_x') : 0,
+    y: pick('y', 'point_y') !== undefined ? pick('y', 'point_y') : 0,
+    cast_width: pick('cast_width', 'castwidth') !== undefined ? pick('cast_width', 'castwidth') : 1272,
+    cast_height: pick('cast_height', 'castheight') !== undefined ? pick('cast_height', 'castheight') : 2772,
+    file_type: String(pick('file_type', 'fileType') || ''),
+    session_code: String(pick('session_code', 'sessionCode') || ''),
+    left_num: pick('left_num', 'leftnum', 'pageNo') !== undefined ? pick('left_num', 'leftnum', 'pageNo') : 0,
+    timeout: 2.0,
+  };
+  const route = dspRoute('NEON_BRIDGE_FILE_LIST_ROUTE', '/file_transfer_list');
+  return dspRequest(route, body, { timeout: 4500 }).then((res) => {
+    if (!res.ok || !res.data || typeof res.data !== 'object') return [];
+    const files = res.data.files;
+    const list = Array.isArray(files) ? files.map(toOshareFile) : [];
+    const keyword = String(pick('keyWord', 'keyword', 'searchValue') || '').trim().toLowerCase();
+    if (keyword) return list.filter((f) => (f.name || '').toLowerCase().includes(keyword));
+    return list;
+  }).catch(() => []);
+}
+
+function phoneFilesWithCallback(params, cb) {
+  const pending = listPhoneFiles(params);
+  if (typeof cb === 'function') {
+    pending.then((list) => schedule(cb, JSON.stringify(list)));
+    return true;
+  }
+  return pending;
+}
+
+function searchRemoteFiles(params, cb) {
+  return phoneFilesWithCallback(params, cb);
+}
+
+function searchRemoteFolders(params, cb) {
+  return phoneFilesWithCallback(params, cb);
+}
+
+function searchRemoteRecentFiles(params, cb) {
+  return phoneFilesWithCallback(params, cb);
+}
+
+function searchRecentDirectoris(params, cb) {
+  return phoneFilesWithCallback(params, cb);
+}
+
+function searchFilesByName(params, cb) {
+  return phoneFilesWithCallback(params, cb);
+}
+
+function fileSearch(params, cb) {
+  return phoneFilesWithCallback(params, cb);
+}
+
+function releaseRemoteFileSearchSession() {
+  return true;
+}
+
+function filedetails(filePath) {
+  const raw = typeof filePath === 'string'
+    ? filePath
+    : (filePath && (filePath.path || filePath.filePath)) || '';
+  const info = thumbnails.statFile(raw);
+  if (!info) return { path: String(raw || ''), exists: false, size: 0, isDirectory: false, lastModifiedDate: 0 };
+  return { path: info.path, exists: true, size: info.size, isDirectory: false, lastModifiedDate: Math.round(info.mtimeMs) };
+}
+
+function fileHighlighting(paths) {
+  let count = 0;
+  if (typeof paths === 'string') {
+    try {
+      const parsed = JSON.parse(paths);
+      count = Array.isArray(parsed) ? parsed.length : 1;
+    } catch (_) {
+      count = 1;
+    }
+  } else if (Array.isArray(paths)) {
+    count = paths.length;
+  } else if (paths) {
+    count = 1;
+  }
+  safeLog(`fileHighlighting (${count} chemin(s))`);
+  return true;
+}
+
+function fileMovement(...args) {
+  const result = { moved: false, supported: false, error: 'fileMovement hors périmètre Linux (opération dossier téléphone)' };
+  const cb = args.find((a) => typeof a === 'function');
+  if (cb) {
+    schedule(cb, JSON.stringify(result));
+    return true;
+  }
+  return result;
+}
+
+function localPathFromArg(filePath) {
+  const text = String(filePath || '');
+  if (text.startsWith('file://')) {
+    try { return decodeURIComponent(text.slice('file://'.length)); } catch (_) { return text.slice(7); }
+  }
+  return text;
+}
+
+function thumbnailDataUrl(filePath, width) {
+  const p = localPathFromArg(filePath);
+  const side = Math.max(16, Math.min(2048, parseInt(width, 10) || 200));
+  const info = thumbnails.thumbnailFor(p, { width: side, height: side, log: safeLog });
+  if (!info) return '';
+  try {
+    const data = fs.readFileSync(info.thumbnailPath);
+    return `data:${info.mime || 'image/jpeg'};base64,${data.toString('base64')}`;
+  } catch (_) {
+    return '';
+  }
+}
+
+function oshareGetThumbnail(filePath, width) {
+  let result = '';
+  try { result = thumbnailDataUrl(filePath, width); } catch (err) { safeLog(`oshareGetThumbnail: ${err && err.message}`); }
+  return Promise.resolve(result);
+}
+
+const oshare = {
+  configured: false,
+  config: null,
+  debugLevel: '',
+  socketInit: false,
+  receive: { progress: null, result: null },
+  receiveSubscribed: false,
+  hub: null,
+};
+
+function setHub(hub) {
+  oshare.hub = hub || null;
+}
+
+function onDspFileTransfer(raw) {
+  let entry = raw;
+  if (typeof raw === 'string') {
+    try { entry = JSON.parse(raw); } catch (_) { return; }
+  }
+  if (!entry || typeof entry !== 'object') return;
+  const cmd = Number(entry.cmd);
+  const files = Array.isArray(entry.files) ? entry.files : [];
+  const body = entry.body && typeof entry.body === 'object' ? entry.body : {};
+  if (cmd === 1004 && files.length) {
+    for (const f of files) {
+      const id = String((f && (f.fileName || f.fileId)) || body.sessionCode || '');
+      if (typeof oshare.receive.progress === 'function') schedule(oshare.receive.progress, id, 100);
+      if (typeof oshare.receive.result === 'function') schedule(oshare.receive.result, id, 'TASK_SUCCESS', '');
+    }
+  } else if (cmd === 1003 || cmd === 1005) {
+    const id = String(body.sessionCode || entry.sessionCode || '');
+    if (typeof oshare.receive.result === 'function') {
+      schedule(oshare.receive.result, id, 'TASK_FAILED', String(body.reason || entry.reason || ''));
+    }
+  }
+}
+
+function oshareConfig(deviceName, senderId, _caCert, _clientCert, storePath) {
+  oshare.configured = true;
+  oshare.config = {
+    deviceName: String(deviceName || ''),
+    senderId: String(senderId || ''),
+    storePath: String(storePath || ''),
+  };
+  safeLog(`oshareConfig device=${oshare.config.deviceName} store=${oshare.config.storePath}`);
+  return true;
+}
+
+function oshareSetDebugLog(level) {
+  oshare.debugLevel = String(level || '');
+  return true;
+}
+
+function oshareInitSocket() {
+  oshare.socketInit = true;
+  return true;
+}
+
+function oshareRegisterReceive(onProgress, onResult) {
+  if (typeof onProgress === 'function') oshare.receive.progress = onProgress;
+  if (typeof onResult === 'function') oshare.receive.result = onResult;
+  if (oshare.hub && !oshare.receiveSubscribed) {
+    try {
+      oshare.receiveSubscribed = oshare.hub.subscribe('dsp', 'synergy_file_transfer_callback', (v) => {
+        try { onDspFileTransfer(v); } catch (_) {}
+      });
+    } catch (_) {}
+  }
+  return true;
+}
+
+function parseTransferParams(raw) {
+  let p = raw;
+  if (typeof p === 'string') {
+    const text = p.trim();
+    if (text.startsWith('[') || text.startsWith('{')) {
+      try { p = JSON.parse(text); } catch (_) { p = null; }
+    } else if (text) {
+      p = text.split(';').map((url) => ({ url }));
+    } else {
+      p = [];
+    }
+  }
+  if (p && typeof p === 'object' && !Array.isArray(p)) p = [p];
+  return Array.isArray(p) ? p.filter((e) => e && typeof e === 'object') : [];
+}
+
+function transferFileInfoFromParam(entry) {
+  const local = localPathFromArg(entry.url || entry.path || '');
+  let size = Number(entry.size || entry.fileSize || 0) || 0;
+  if (local) {
+    try {
+      const st = fs.statSync(local);
+      if (st.isFile()) size = st.size;
+    } catch (_) {}
+  }
+  return {
+    fileName: String(entry.fileName || entry.name || path.basename(local || '')),
+    fileSize: size,
+    file_md5: String(entry.md5 || entry.file_md5 || ''),
+    fileUri: String(entry.fileUri || entry.url || entry.path || local),
+    img_base64: '',
+  };
+}
+
+function oshareUpload(taskId, transferParams, progressCb, resultCb) {
+  const id = String(taskId == null ? '' : taskId);
+  const entries = parseTransferParams(transferParams);
+  const progress = typeof progressCb === 'function' ? progressCb : null;
+  const result = typeof resultCb === 'function' ? resultCb : null;
+  if (!entries.length) {
+    if (result) schedule(result, id, 'TASK_FAILED', 'transfer_params vide');
+    return true;
+  }
+  const files = entries.map(transferFileInfoFromParam);
+  const hasVideo = files.some((f) => thumbnails.kindOf(f.fileName) === 'video');
+  const hasImage = files.some((f) => thumbnails.kindOf(f.fileName) === 'image');
+  const fileType = hasVideo ? 'video' : (hasImage ? 'image' : '');
+  const ip = String(process.env.NEON_BRIDGE_FILE_SERVER_IP || '').trim();
+  const port = parseInt(process.env.NEON_BRIDGE_FILE_SERVER_PORT || '0', 10) || 0;
+  if (!ip || port <= 0) {
+    safeLog('oshareUpload: serveur fichier PC non configuré (NEON_BRIDGE_FILE_SERVER_IP/PORT)');
+    if (result) schedule(result, id, 'TASK_FAILED', 'serveur fichier PC non configuré');
+    return true;
+  }
+  const route = dspRoute('NEON_BRIDGE_FILE_SEND_ROUTE', '/file_transfer_send');
+  const body = {
+    files,
+    file_server_ip: ip,
+    file_server_port: port,
+    file_type: fileType,
+    session_code: id,
+    reason: '',
+  };
+  dspRequest(route, body, { timeout: 5000 }).then((res) => {
+    if (res.ok) {
+      if (progress) schedule(progress, id, 100, '');
+      if (result) schedule(result, id, 'TASK_SUCCESS', '');
+    } else {
+      if (result) schedule(result, id, 'TASK_FAILED', String(res.msg || res.error || 'envoi refusé'));
+    }
+  }).catch((err) => {
+    if (result) schedule(result, id, 'TASK_FAILED', String((err && err.message) || err));
+  });
+  return true;
+}
+
+function oshareDownload(taskId, _transferParams, progressCb, resultCb, _downloadPath) {
+  const id = String(taskId == null ? '' : taskId);
+  if (typeof progressCb === 'function') schedule(progressCb, id, 0, '');
+  if (typeof resultCb === 'function') {
+    schedule(resultCb, id, 'TASK_FAILED', 'téléchargement tél→PC (1004/ICDF) non câblé côté dsp-service');
+  }
+  safeLog('oshareDownload: demande tél→PC non câblée (en attente des événements 1004 du canal B)');
+  return true;
+}
+
+function oshareCancelTask(params) {
+  const p = normalizeParams(params);
+  const list = Array.isArray(p) ? p : (Array.isArray(p.tasks) ? p.tasks : [p]);
+  for (const item of list) {
+    const id = String((item && (item.taskId || item.fileId)) || '');
+    if (id && typeof oshare.receive.result === 'function') {
+      schedule(oshare.receive.result, id, 'TASK_FAILED', 'cancelled');
+    }
+  }
+  return true;
+}
+
+function oshareCancelFileTask(params) {
+  const p = normalizeParams(params);
+  const id = String((p && (p.taskId || p.fileId)) || '');
+  if (id && typeof oshare.receive.result === 'function') {
+    schedule(oshare.receive.result, id, 'TASK_FAILED', 'cancelled');
+  }
+  return true;
+}
+
+function uriListForFiles(filesArg) {
+  let list = filesArg;
+  if (typeof list === 'string') {
+    const text = list.trim();
+    if (text.startsWith('[') || text.startsWith('{')) {
+      try { list = JSON.parse(text); } catch (_) { list = text.split(';'); }
+    } else {
+      list = text ? text.split(';') : [];
+    }
+  }
+  if (list && typeof list === 'object' && !Array.isArray(list)) list = [list];
+  if (!Array.isArray(list)) return '';
+  const uris = [];
+  for (const item of list) {
+    const raw = typeof item === 'string' ? item : (item && (item.filePath || item.path || item.url)) || '';
+    if (!raw) continue;
+    const abs = localPathFromArg(String(raw));
+    if (!abs) continue;
+    try {
+      const { pathToFileURL } = require('url');
+      uris.push(pathToFileURL(abs).href);
+    } catch (_) {
+      uris.push('file://' + encodeURI(abs));
+    }
+  }
+  return uris.length ? uris.join('\r\n') + '\r\n' : '';
+}
+
+function writeClipboardUriList(filesArg) {
+  const payload = uriListForFiles(filesArg);
+  if (!payload) return false;
+  try {
+    const xclip = envBin('NEON_BRIDGE_XCLIP_BIN', 'xclip');
+    const wlCopy = envBin('NEON_BRIDGE_WL_COPY_BIN', 'wl-copy');
+    const candidates = clipboardBackend() === 'wayland'
+      ? [[wlCopy, ['--type', 'text/uri-list']], [xclip, ['-selection', 'clipboard', '-t', 'text/uri-list']]]
+      : [[xclip, ['-selection', 'clipboard', '-t', 'text/uri-list']], [wlCopy, ['--type', 'text/uri-list']]];
+    if (dryRunEnabled()) {
+      const [cmd, args] = candidates[0];
+      dryRunLog(cmd, args, { stdinBytes: Buffer.byteLength(payload, 'utf8') });
+      return true;
+    }
+    const [cmd, args] = candidates[0];
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    } catch (_) {
+      return false;
+    }
+    let failed = false;
+    child.on('error', () => { failed = true; });
+    try {
+      if (child.stdin) {
+        child.stdin.on('error', () => {});
+        child.stdin.end(payload);
+      }
+    } catch (_) {}
+    try { child.unref(); } catch (_) {}
+    return !failed;
+  } catch (_) {
+    return false;
+  }
+}
+
+function copyFilesToClipboard(filesArg) {
+  return writeClipboardUriList(filesArg);
+}
+
+function copyFilesToCustomClipboard(filesArg) {
+  return writeClipboardUriList(filesArg);
+}
+
+function copyLocalFilesToClipboard(filesArg) {
+  return writeClipboardUriList(filesArg);
+}
+
+const dragListeners = { internal: null, file: null, all: null, programmatic: null };
+
+function fileManagerAddDragListening(onInternal, onFile) {
+  if (typeof onInternal === 'function') dragListeners.internal = onInternal;
+  if (typeof onFile === 'function') dragListeners.file = onFile;
+  return true;
+}
+
+function fileManagerRemoveDragListening() {
+  dragListeners.internal = null;
+  dragListeners.file = null;
+  return true;
+}
+
+function startAllTypeDragListen(cb) {
+  if (typeof cb === 'function') dragListeners.all = cb;
+  return true;
+}
+
+function stopAllTypeDragListen() {
+  dragListeners.all = null;
+  return true;
+}
+
+function setProgrammaticDragCallback(cb) {
+  if (typeof cb === 'function') dragListeners.programmatic = cb;
+  return true;
+}
+
+function nativeDragUnsupported(name, args) {
+  const cb = args.find((a) => typeof a === 'function');
+  const result = {
+    supported: false,
+    state: 'FAILED',
+    message: `${name} hors périmètre Linux (glisser-déposer / copie native Windows)`,
+  };
+  if (cb) {
+    schedule(cb, JSON.stringify(result));
+    return true;
+  }
+  return false;
+}
+
+function fileProviderUnsupported() {
+  return false;
+}
+
+function fileManagerImageCorrectFormatter(value) {
+  return value;
+}
+
+function initElectronThumbnailRuntime() {
+  if (process.env.NEON_BRIDGE_THUMBNAIL_SERVER === '0') return;
+  if (!process.versions || !process.versions.electron) return;
+  if (process.type && process.type !== 'browser') return;
+  startLocalThumbnailServer().then((info) => {
+    thumbnails.hookRendererPush(info.port, { log: safeLog });
+  }).catch((err) => {
+    safeLog(`serveur miniatures non démarré: ${err && err.message}`);
+  });
 }
 
 const methods = {
@@ -1698,6 +2389,57 @@ const methods = {
   getOpenAppsByPath,
   openFileBySpecificApp: () => false,
   removeTrayListener: noopTrue,
+  // T35 : miniatures locales + CrossFile / oshare
+  fileSearchGetThumbnails,
+  searchThumbnails,
+  searchBigthumbnails,
+  fileSearchInit,
+  fileSearchUnInit,
+  fileSearch,
+  searchRemoteFiles,
+  searchRemoteFolders,
+  searchRemoteRecentFiles,
+  searchRecentDirectoris,
+  searchFilesByName,
+  releaseRemoteFileSearchSession,
+  filedetails,
+  fileHighlighting,
+  fileMovement,
+  oshareConfig,
+  oshareSetDebugLog,
+  oshareInitSocket,
+  oshareRegisterReceive,
+  oshareUpload,
+  oshareDownload,
+  oshareGetThumbnail,
+  oshareCancelTask,
+  oshareCancelFileTask,
+  copyFilesToClipboard,
+  copyFilesToCustomClipboard,
+  copyLocalFilesToClipboard,
+  fileManagerAddDragListening,
+  fileManagerRemoveDragListening,
+  fileManagerImageCorrectFormatter,
+  startAllTypeDragListen,
+  stopAllTypeDragListen,
+  setProgrammaticDragCallback,
+  StartCopyFile: (...args) => nativeDragUnsupported('StartCopyFile', args),
+  StartFileDragOut: (...args) => nativeDragUnsupported('StartFileDragOut', args),
+  CancelFileDragOut: (...args) => nativeDragUnsupported('CancelFileDragOut', args),
+  DragFileFromMobile: (...args) => nativeDragUnsupported('DragFileFromMobile', args),
+  DragOutFileDownloadFinish: () => true,
+  CopyFIleDowndloadFinish: () => true,
+  CancleFilePaste: (...args) => nativeDragUnsupported('CancleFilePaste', args),
+  CreateSystemLocalDrag: (...args) => nativeDragUnsupported('CreateSystemLocalDrag', args),
+  startDrag: (...args) => nativeDragUnsupported('startDrag', args),
+  dragLocalRollback: (...args) => nativeDragUnsupported('dragLocalRollback', args),
+  dragPeerToLocal: (...args) => nativeDragUnsupported('dragPeerToLocal', args),
+  createFileProviderManager: fileProviderUnsupported,
+  fileProviderManagerSignalEnumerator: fileProviderUnsupported,
+  fileProviderManagerSignalEnumeratorForFile: fileProviderUnsupported,
+  fileProviderCheckExtensionAuthorization: fileProviderUnsupported,
+  showExtensionSystemSettingsPage: fileProviderUnsupported,
+  installMountedAppWithAdminAuthorization: fileProviderUnsupported,
 };
 
 module.exports = {
@@ -1713,4 +2455,18 @@ module.exports = {
   _findProcessesByName: findProcessesByName,
   _getVolumeFreeSpace: getVolumeFreeSpace,
   _getSystemPowerInfo: getSystemPowerInfo,
+  _setHub: setHub,
+  _dspRequest: dspRequest,
+  _dspIpcSocket: dspIpcSocket,
+  _probeDsp: (force) => probeDsp(force !== false),
+  _dspAlive: () => dspAlive,
+  _oshare: () => oshare,
+  _startThumbnailServer: startLocalThumbnailServer,
+  _stopThumbnailServer: stopLocalThumbnailServer,
+  _thumbnailPort: thumbnailServerPort,
+  _thumbnails: thumbnails,
+  _onDspFileTransfer: onDspFileTransfer,
+  _uriListForFiles: uriListForFiles,
 };
+
+initElectronThumbnailRuntime();

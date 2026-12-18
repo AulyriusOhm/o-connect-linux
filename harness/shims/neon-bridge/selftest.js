@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
@@ -22,8 +23,17 @@ const dryLogPath = path.join(tmpBase, 'dryrun.log');
 process.env.NEON_BRIDGE_DRY_RUN_LOG = dryLogPath;
 process.env.NEON_BRIDGE_CLIPBOARD_POLL_MS = '20';
 
+const dspIpcSock = path.join(tmpBase, 'dsp-ipc.sock');
+process.env.DSP_IPC_SOCKET = dspIpcSock;
+delete process.env.NEON_BRIDGE_DSP_IPC;
+delete process.env.NEON_BRIDGE_FILE_LIST_ROUTE;
+delete process.env.NEON_BRIDGE_FILE_SEND_ROUTE;
+delete process.env.NEON_BRIDGE_FILE_SERVER_IP;
+delete process.env.NEON_BRIDGE_FILE_SERVER_PORT;
+
 const bridge = require('./index');
 const linuxShim = require('./linux');
+const thumbnails = require('./thumbnails');
 
 function clearDryLog() {
   try { fs.writeFileSync(dryLogPath, ''); } catch (_) {}
@@ -157,6 +167,88 @@ class TestServer {
       setTimeout(finish, 150);
     });
   }
+}
+
+class TestDspIpc {
+  constructor(socketPath) {
+    this.path = socketPath;
+    this.server = null;
+    this.requests = [];
+    this.handlers = {};
+  }
+
+  listen() {
+    return new Promise((resolve, reject) => {
+      try { fs.mkdirSync(path.dirname(this.path), { recursive: true }); } catch (_) {}
+      try { fs.unlinkSync(this.path); } catch (_) {}
+      const srv = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let body = null;
+          if (text) {
+            try { body = JSON.parse(text); } catch (_) { body = text; }
+          }
+          const entry = { method: req.method, url: req.url, body };
+          this.requests.push(entry);
+          const handler = this.handlers[req.url] || this.handlers['*'];
+          const payload = typeof handler === 'function'
+            ? handler(entry)
+            : (handler || { status: 404, data: {}, msg: 'route inconnue' });
+          const out = JSON.stringify(payload);
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(out) });
+          res.end(out);
+        });
+      });
+      srv.once('error', reject);
+      srv.listen(this.path, () => {
+        this.server = srv;
+        resolve();
+      });
+    });
+  }
+
+  close() {
+    return new Promise((resolve) => {
+      const srv = this.server;
+      this.server = null;
+      if (!srv) {
+        resolve();
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        try { fs.unlinkSync(this.path); } catch (_) {}
+        resolve();
+      };
+      try { srv.close(finish); } catch (_) { finish(); }
+      setTimeout(finish, 150);
+    });
+  }
+}
+
+function httpRequestLocal(port, urlPath, method = 'GET') {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks),
+      }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function b64url(str) {
+  return Buffer.from(str, 'utf8').toString('base64')
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 async function main() {
@@ -715,6 +807,255 @@ async function main() {
     check(bridge.unsubscribeEx('ex_callback') === true && bridge.unsubscribeRc('remote_control_callback') === true && bridge.unsubscribeRcUi('privacy_screen_callback') === true,
       'unsubscribe* correspondants');
     check(bridge.subscribe('', null) === false && bridge.subscribeCast('cast_callback', null) === false, 'arguments invalides -> false sans lever');
+  }
+
+  console.log('\n== serveur HTTP local de miniatures (T35)');
+  let imgPath = '';
+  {
+    const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    imgPath = path.join(tmpBase, 'photo.png');
+    fs.mkdirSync(tmpBase, { recursive: true });
+    fs.writeFileSync(imgPath, pngBytes);
+    const videoPath = path.join(tmpBase, 'clip.mp4');
+    fs.writeFileSync(videoPath, Buffer.from('not-a-real-video'));
+    const txtPath = path.join(tmpBase, 'notes.txt');
+    fs.writeFileSync(txtPath, 'hello');
+
+    const info = await linuxShim._startThumbnailServer();
+    check(info && info.port > 0 && info.host === '127.0.0.1', 'serveur miniatures lié 127.0.0.1 port éphémère', info && info.port);
+    check(linuxShim._thumbnailPort() === info.port, 'port du serveur miniatures exposé');
+    check(thumbnails.decodeBase64Path(Buffer.from('home/u/test.png', 'utf8').toString('base64')) === 'home/u/test.png',
+      'decodeBase64Path: base64 standard du renderer');
+    check(thumbnails.decodeBase64Path(b64url('/home/u/test.png')) === '/home/u/test.png',
+      'decodeBase64Path: base64url (?path=)');
+
+    const b64NoLead = Buffer.from(imgPath.slice(1), 'utf8').toString('base64');
+    const r1 = await httpRequestLocal(info.port, `/thumbnail/thum/${b64NoLead}`);
+    check(r1.status === 200 && r1.body.equals(pngBytes) && /^image\/png/.test(r1.headers['content-type'] || ''),
+      'GET /thumbnail/thum/<b64(path sans /)> -> 200 + octets image', `${r1.status} ${r1.headers['content-type']}`);
+    const r1b = await httpRequestLocal(info.port, `/thumbnail/file-42/${b64NoLead}`);
+    check(r1b.status === 200 && r1b.body.equals(pngBytes), 'GET /thumbnail/<fileId>/<b64> -> 200 (fileId ignoré)', r1b.status);
+    const r2 = await httpRequestLocal(info.port, `/thumbnail/?path=${b64url(imgPath)}`);
+    check(r2.status === 200 && r2.body.equals(pngBytes), 'GET /thumbnail/?path=<b64url> -> 200', r2.status);
+    const r2b = await httpRequestLocal(info.port, `/thumbnail/?path=${b64url(imgPath)}&width=64&height=64`);
+    check(r2b.status === 200 && r2b.body.equals(pngBytes), 'GET /thumbnail/?path=…&width=64&height=64 -> 200', r2b.status);
+    const rHead = await httpRequestLocal(info.port, `/thumbnail/?path=${b64url(imgPath)}`, 'HEAD');
+    check(rHead.status === 200 && rHead.body.length === 0, 'HEAD /thumbnail/?path= -> 200 sans corps', rHead.status);
+    const rMiss = await httpRequestLocal(info.port, `/thumbnail/?path=${b64url(path.join(tmpBase, 'absent.png'))}`);
+    let missJson = null;
+    try { missJson = JSON.parse(rMiss.body.toString('utf8')); } catch (_) {}
+    check(rMiss.status === 404 && missJson && missJson.error, 'fichier absent -> 404 JSON propre', rMiss.status);
+    const rVid = await httpRequestLocal(info.port, `/thumbnail/thum/${Buffer.from(videoPath.slice(1), 'utf8').toString('base64')}`);
+    check(rVid.status === 404, 'vidéo sans vignette (dry-run) -> 404 propre', rVid.status);
+    const rTxt = await httpRequestLocal(info.port, `/thumbnail/?path=${b64url(txtPath)}`);
+    check(rTxt.status === 404, 'type non média -> 404', rTxt.status);
+    const rBad = await httpRequestLocal(info.port, '/thumbnail/?path=%%%');
+    check(rBad.status === 400, 'path base64 invalide -> 400', rBad.status);
+    const rPost = await httpRequestLocal(info.port, '/thumbnail/?path=' + b64url(imgPath), 'POST');
+    check(rPost.status === 405, 'méthode POST refusée -> 405', rPost.status);
+    const rOther = await httpRequestLocal(info.port, '/autre');
+    check(rOther.status === 404, 'route inconnue -> 404', rOther.status);
+
+    const list = await bridge.fileSearchGetThumbnails({ filePaths: [imgPath, path.join(tmpBase, 'absent.png')], width: 48, height: 48 });
+    check(Array.isArray(list) && list.length === 2 && list[0].filePath === imgPath
+      && typeof list[0].thumbnailPath === 'string' && list[0].thumbnailPath.length > 0
+      && list[1].thumbnailPath === '',
+      'fileSearchGetThumbnails: entrée image -> thumbnailPath, absente -> vide', JSON.stringify(list).slice(0, 140));
+    let searchThumbCb = null;
+    const searchThumbRet = bridge.searchThumbnails(JSON.stringify({ filePaths: [imgPath], width: 32, height: 32 }), (raw) => { searchThumbCb = raw; });
+    check(searchThumbRet === true, 'searchThumbnails(paramsJson, cb) -> true');
+    await waitFor(() => searchThumbCb !== null, 2000, 'searchThumbnails callback');
+    const stParsed = JSON.parse(searchThumbCb);
+    check(Array.isArray(stParsed) && stParsed[0].filePath === imgPath && stParsed[0].thumbnailPath, 'searchThumbnails cb: JSON [{filePath, thumbnailPath}]', searchThumbCb.slice(0, 120));
+    check(bridge.fileSearchInit() === true && bridge.fileSearchUnInit() === true, 'fileSearchInit()/fileSearchUnInit() -> true');
+    const dataUrl = await bridge.oshareGetThumbnail(imgPath, 32, 'image');
+    check(typeof dataUrl === 'string' && /^data:image\/(png|jpeg);base64,/.test(dataUrl), 'oshareGetThumbnail -> data URL base64', dataUrl.slice(0, 32));
+    check((await bridge.oshareGetThumbnail(path.join(tmpBase, 'absent.png'), 32)) === '', 'oshareGetThumbnail absent -> ""');
+
+    const payload = thumbnails.sendprotPayload(info.port);
+    check(payload.event === 'sendprot' && payload.data === info.port, 'événement renderer attendu : {event:"sendprot", data:<port>}', JSON.stringify(payload));
+    const fakeSent = [];
+    const fakeWc = {
+      isDestroyed: () => false,
+      send: (channel, message) => fakeSent.push([channel, message]),
+      once: () => {},
+      on: () => {},
+    };
+    const ipcMainHandlers = [];
+    const fakeElectron = {
+      webContents: { getAllWebContents: () => [fakeWc] },
+      ipcMain: { on: (channel, cb) => ipcMainHandlers.push([channel, cb]) },
+    };
+    thumbnails.hookRendererPush(info.port, { electron: fakeElectron });
+    check(fakeSent.some(([ch, msg]) => ch === 'ipc_renderer_event' && msg.event === 'sendprot' && msg.data === info.port),
+      'push renderer: ipc_renderer_event {event:sendprot, data:port} (lu par C.A.on(SENDPROT))',
+      JSON.stringify(fakeSent[0] || null));
+    check(thumbnails.sentPorts.includes(info.port), 'port sendprot mémorisé (diagnostic)');
+    check(ipcMainHandlers.length === 1 && ipcMainHandlers[0][0] === 'ipc_main_event',
+      'hook ipcMain: écoute ipc_main_event (init renderer)', JSON.stringify(ipcMainHandlers.map(([c]) => c)));
+    const handler = ipcMainHandlers[0] && ipcMainHandlers[0][1];
+    fakeSent.length = 0;
+    if (handler) handler({ sender: fakeWc }, { name: 'ipc_event_init', data: 'sendprot' });
+    check(fakeSent.length === 1 && fakeSent[0][0] === 'ipc_renderer_event'
+      && fakeSent[0][1].event === 'sendprot' && fakeSent[0][1].data === info.port,
+      'ipc_event_init {data:"sendprot"} du renderer -> réponse sendprot au sender', JSON.stringify(fakeSent[0] || null));
+    fakeSent.length = 0;
+    if (handler) handler({ sender: fakeWc }, { name: 'ipc_event_init', data: 'autre' });
+    check(fakeSent.length === 0, 'ipc_event_init autre événement -> ignoré');
+    thumbnails.hookRendererPush(info.port, { electron: fakeElectron });
+    check(ipcMainHandlers.length === 1, 'hookRendererPush idempotent (un seul écouteur ipcMain)');
+    await linuxShim._stopThumbnailServer();
+    check(linuxShim._thumbnailPort() === 0, 'serveur miniatures arrêté proprement');
+  }
+
+  console.log('\n== adaptateur dsp IPC (socket Unix) + agent dsp (T35)');
+  {
+    const ipc = new TestDspIpc(dspIpcSock);
+    ipc.handlers['/ping'] = { status: 200, data: '{"pid":1,"versioncode":170200011}', msg: '' };
+    ipc.handlers['/file_transfer_list'] = {
+      status: 200,
+      data: {
+        cmd: 1002, cmd_name: 'SEND_FILE_PREVIEW_TO_PC_DONE', fileType: 'image', fileNum: 1,
+        leftnum: 0, point_x: 0, point_y: 0, castwidth: 1272, castheight: 2772,
+        fileServerIp: '', fileServerPort: 0, sessionCode: '', reason: '',
+        files: [{ fileName: 'cat.jpg', fileSize: 4321, file_md5: 'deadbeef', fileUri: 'content://cat', img_base64: '' }],
+      },
+      msg: '',
+    };
+    ipc.handlers['/file_transfer_send'] = {
+      status: 200,
+      data: { cmd: 2001, cmd_name: 'SEND_FILE_TO_PHONE', fileServerIp: '127.0.0.1', fileServerPort: 7236, files: [] },
+      msg: '',
+    };
+    await ipc.listen();
+
+    const dspCallbacks = [];
+    bridge.registerAgentCallback((id) => dspCallbacks.push(['connect', id]), (id) => dspCallbacks.push(['disconnect', id]), () => {});
+    const alive = await linuxShim._probeDsp();
+    check(alive === true && linuxShim._dspAlive() === true, 'probe dsp /ping (socket unix) -> vivant');
+    check(bridge.getAgentState() === 'connected', 'getAgentState() -> "connected" quand dsp-service répond sur son socket');
+    await waitFor(() => dspCallbacks.some(([k, id]) => k === 'connect' && id === 'dsp-service'), 2000, 'onConnect dsp-service');
+    check(dspCallbacks.some(([k, id]) => k === 'connect' && id === 'dsp-service'), 'registerAgentCallback: onConnect appelé à la détection dsp', JSON.stringify(dspCallbacks));
+    const lateCallbacks = [];
+    dspCallbacks.length = 0;
+    bridge.registerAgentCallback((id) => { lateCallbacks.push(id); dspCallbacks.push(['replay', id]); },
+      (id) => dspCallbacks.push(['disconnect', id]), () => {});
+    await waitFor(() => lateCallbacks.length >= 1, 2000, 'rejeu onConnect dsp');
+    check(lateCallbacks[0] === 'dsp-service' && dspCallbacks.length === 1, 'registerAgentCallback rejoue onConnect quand dsp vivant', JSON.stringify(lateCallbacks));
+
+    let filesCb = null;
+    check(bridge.searchRemoteFiles(JSON.stringify({ folderPath: '/', shouldWatch: false }), (raw) => { filesCb = raw; }) === true,
+      'searchRemoteFiles(paramsJson, cb) -> true (adaptateur dsp)');
+    await waitFor(() => filesCb !== null, 2500, 'searchRemoteFiles callback');
+    const filesList = JSON.parse(filesCb);
+    check(Array.isArray(filesList) && filesList.length === 1 && filesList[0].name === 'cat.jpg'
+      && filesList[0].fileId === 'cat.jpg' && filesList[0].path === 'content://cat'
+      && filesList[0].size === 4321 && filesList[0].isDirectory === false,
+      'searchRemoteFiles -> liste fichiers tél mappée ({name, path, size, fileId})', filesCb.slice(0, 160));
+    const listReq = ipc.requests.filter((r) => r.url === '/file_transfer_list').pop();
+    check(listReq && listReq.method === 'POST' && listReq.body && listReq.body.x === 0 && listReq.body.y === 0
+      && listReq.body.cast_width === 1272 && listReq.body.cast_height === 2772 && listReq.body.file_type === '',
+      'requête /file_transfer_list : body {x, y, cast_width, cast_height, file_type}', JSON.stringify(listReq && listReq.body));
+
+    const found = await bridge.fileSearch({ keyWord: 'cat' });
+    check(Array.isArray(found) && found.length === 1 && found[0].name === 'cat.jpg', 'fileSearch({keyWord}) -> filtre le nom', JSON.stringify(found));
+    const noneFound = await bridge.fileSearch({ keyWord: 'zzz-absent' });
+    check(Array.isArray(noneFound) && noneFound.length === 0, 'fileSearch keyWord sans résultat -> []');
+
+    ipc.handlers['/custom_list'] = { status: 200, data: { cmd: 1002, fileType: 'video', files: [{ fileName: 'custom.mp4', fileSize: 10, fileUri: '/x/custom.mp4' }] }, msg: '' };
+    process.env.NEON_BRIDGE_FILE_LIST_ROUTE = '/custom_list';
+    const custom = await bridge.fileSearch({});
+    check(Array.isArray(custom) && custom.length === 1 && custom[0].name === 'custom.mp4'
+      && ipc.requests.some((r) => r.url === '/custom_list'),
+      'NEON_BRIDGE_FILE_LIST_ROUTE paramètre la route (défaut /file_transfer_list)', JSON.stringify(custom));
+    delete process.env.NEON_BRIDGE_FILE_LIST_ROUTE;
+
+    process.env.NEON_BRIDGE_FILE_SERVER_IP = '127.0.0.1';
+    process.env.NEON_BRIDGE_FILE_SERVER_PORT = '7236';
+    const progresses = [];
+    const states = [];
+    const uploadDone = once(3000, 'oshareUpload result');
+    check(bridge.oshareUpload('task-1', JSON.stringify([{ fileId: 'f1', url: imgPath }]),
+      (id, p) => progresses.push([id, p]),
+      (id, st, msg) => uploadDone.push([id, st, msg])) === true, 'oshareUpload(task, params, progressCb, resultCb) -> true');
+    const upRes = await uploadDone.promise;
+    check(upRes[0] === 'task-1' && upRes[1] === 'TASK_SUCCESS' && progresses.some(([id, p]) => id === 'task-1' && p === 100),
+      'oshareUpload -> progress 100 + TASK_SUCCESS', JSON.stringify(upRes));
+    const sendReq = ipc.requests.filter((r) => r.url === '/file_transfer_send').pop();
+    check(sendReq && sendReq.body && sendReq.body.file_server_ip === '127.0.0.1'
+      && sendReq.body.file_server_port === 7236 && sendReq.body.session_code === 'task-1'
+      && sendReq.body.file_type === 'image'
+      && Array.isArray(sendReq.body.files) && sendReq.body.files[0].fileName === path.basename(imgPath)
+      && sendReq.body.files[0].fileSize === fs.statSync(imgPath).size,
+      'oshareUpload -> POST /file_transfer_send (2001 : files, ip/port, session, fileType)', JSON.stringify(sendReq && sendReq.body).slice(0, 180));
+    delete process.env.NEON_BRIDGE_FILE_SERVER_IP;
+    delete process.env.NEON_BRIDGE_FILE_SERVER_PORT;
+    const failUp = once(3000, 'oshareUpload sans serveur fichier');
+    bridge.oshareUpload('task-2', JSON.stringify([{ url: imgPath }]), () => {}, (id, st, msg) => failUp.push([id, st, msg]));
+    const failRes = await failUp.promise;
+    check(failRes[0] === 'task-2' && failRes[1] === 'TASK_FAILED' && /serveur fichier/.test(failRes[2]),
+      'oshareUpload sans NEON_BRIDGE_FILE_SERVER_* -> TASK_FAILED explicite', JSON.stringify(failRes));
+    const downRes = await new Promise((resolve) => {
+      bridge.oshareDownload('task-3', JSON.stringify([{ url: '/x' }]), () => {}, (id, st, msg) => resolve([id, st, msg]));
+    });
+    check(downRes[0] === 'task-3' && downRes[1] === 'TASK_FAILED' && /non câblé/.test(downRes[2]),
+      'oshareDownload (tél→PC 1004) -> TASK_FAILED typé documenté', JSON.stringify(downRes));
+
+    check(bridge.oshareConfig('DeepPurple', 'SID-1', '', '', '/tmp/store') === true
+      && linuxShim._oshare().configured === true && linuxShim._oshare().config.deviceName === 'DeepPurple',
+      'oshareConfig -> config mémorisée');
+    check(bridge.oshareSetDebugLog('debug') === true && linuxShim._oshare().debugLevel === 'debug', 'oshareSetDebugLog -> true');
+    check(bridge.oshareInitSocket() === true && linuxShim._oshare().socketInit === true, 'oshareInitSocket -> true');
+    const recvEvents = [];
+    check(bridge.oshareRegisterReceive((id, p) => recvEvents.push(['progress', id, p]), (id, st, msg) => recvEvents.push(['result', id, st, msg])) === true,
+      'oshareRegisterReceive(progress, result) -> true');
+    dsp.broadcast({
+      event: 'synergy_file_transfer_callback',
+      msg: JSON.stringify({ event: 'filetransfer', direction: 'in', cmd: 1004, cmd_name: 'SEND_FILE_TO_PC', files: [{ fileName: 'fromphone.jpg' }], body: { sessionCode: 's1' } }),
+    });
+    await waitFor(() => recvEvents.some((e) => e[0] === 'result' && e[1] === 'fromphone.jpg' && e[2] === 'TASK_SUCCESS'), 2500, 'oshare receive 1004');
+    check(recvEvents.some((e) => e[0] === 'progress' && e[1] === 'fromphone.jpg' && e[2] === 100)
+      && recvEvents.some((e) => e[0] === 'result' && e[1] === 'fromphone.jpg' && e[2] === 'TASK_SUCCESS'),
+      'événement dsp 1004 -> oshare receive (progress 100 + TASK_SUCCESS)', JSON.stringify(recvEvents));
+    check(bridge.oshareCancelTask(JSON.stringify([{ taskId: 'task-1', fileId: 'f1', taskType: 1 }])) === true, 'oshareCancelTask -> true');
+    check(bridge.oshareCancelFileTask(JSON.stringify({ taskId: 'task-2', fileId: 'f2' })) === true, 'oshareCancelFileTask -> true');
+
+    const details = bridge.filedetails(imgPath);
+    check(details && details.exists === true && details.size === fs.statSync(imgPath).size && details.isDirectory === false,
+      'filedetails(fichier existant) -> {exists:true, size}', JSON.stringify(details));
+    check(bridge.filedetails('/no/such/file.bin').exists === false, 'filedetails(absent) -> exists:false');
+    check(bridge.fileHighlighting(JSON.stringify([imgPath])) === true, 'fileHighlighting -> true');
+    const moveRes = bridge.fileMovement('/a', '/b');
+    check(moveRes && moveRes.moved === false && moveRes.supported === false, 'fileMovement -> valeur typée {moved:false, supported:false}', JSON.stringify(moveRes));
+    check(bridge.releaseRemoteFileSearchSession() === true, 'releaseRemoteFileSearchSession -> true');
+
+    clearDryLog();
+    check(bridge.copyFilesToClipboard(JSON.stringify([imgPath])) === true, 'copyFilesToClipboard(fichiers) -> true');
+    const clipLog = readDryLog().find((e) => path.basename(e.cmd) === 'xclip' && e.args.includes('text/uri-list'));
+    check(!!clipLog && clipLog.args.includes('-selection') && clipLog.stdinBytes > 0, 'copyFilesToClipboard: xclip -t text/uri-list (file:// URI)', JSON.stringify(clipLog));
+    check(linuxShim._uriListForFiles([imgPath]).startsWith('file://'), 'uriListForFiles: URI file://', linuxShim._uriListForFiles([imgPath]));
+    check(bridge.copyFilesToCustomClipboard(JSON.stringify([imgPath])) === true && bridge.copyLocalFilesToClipboard(JSON.stringify([imgPath])) === true,
+      'copyFilesToCustomClipboard/copyLocalFilesToClipboard -> true');
+
+    check(bridge.fileManagerAddDragListening(() => {}, () => {}) === true && bridge.fileManagerRemoveDragListening() === true,
+      'fileManagerAddDragListening/fileManagerRemoveDragListening -> true');
+    check(bridge.startAllTypeDragListen(() => {}) === true && bridge.stopAllTypeDragListen() === true && bridge.setProgrammaticDragCallback(() => {}) === true,
+      'startAllTypeDragListen/stopAllTypeDragListen/setProgrammaticDragCallback -> true');
+    const dragCb = [];
+    check(bridge.StartCopyFile(JSON.stringify([{ filePath: imgPath }]), (raw) => dragCb.push(raw)) === true, 'StartCopyFile(payload, cb) -> true (typé, hors périmètre)');
+    await waitFor(() => dragCb.length >= 1, 2000, 'StartCopyFile cb');
+    const dragJson = JSON.parse(dragCb[0]);
+    check(dragJson.supported === false && dragJson.state === 'FAILED', 'StartCopyFile cb: JSON typé {supported:false, state:FAILED}', dragCb[0]);
+    check(bridge.StartFileDragOut('[]') === false && bridge.startDrag('[]') === false, 'StartFileDragOut/startDrag -> false (pas de proxy muet)');
+    check(bridge.createFileProviderManager() === false && bridge.fileProviderManagerSignalEnumerator() === false
+      && bridge.fileProviderCheckExtensionAuthorization() === false,
+      'File Provider Windows -> false typé (hors périmètre)');
+
+    await ipc.close();
+    const down = await linuxShim._probeDsp();
+    check(down === false && bridge.getAgentState() === 'disconnected', 'dsp IPC fermé -> getAgentState() "disconnected"');
+    await waitFor(() => dspCallbacks.some(([k, id]) => k === 'disconnect' && id === 'dsp-service'), 2000, 'onDisconnect dsp-service');
+    check(dspCallbacks.some(([k, id]) => k === 'disconnect' && id === 'dsp-service'), 'registerAgentCallback: onDisconnect appelé à la perte du dsp', JSON.stringify(dspCallbacks));
   }
 
   check(unhandled.length === 0, 'aucune unhandledRejection', unhandled.map(String).join('; '));

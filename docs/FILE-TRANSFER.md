@@ -130,6 +130,78 @@ remontée `synergy_file_transfer_callback` vers l'abonné IPC.
 - 1004/3001 réels (réception de fichiers + ouverture PC) et push 2001 avec le
   serveur fichier HTTP PC (`sendprot`) branché côté shim (T29/T30).
 
+## Côté shim neon-bridge (T35)
+
+`harness/shims/neon-bridge/thumbnails.js` + `linux.js` ; détail des API et variables
+dans `harness/shims/neon-bridge/README.md`.
+
+### Serveur HTTP local de miniatures
+
+Démarré dans le main Electron (bind `127.0.0.1`, port éphémère ; `NEON_BRIDGE_THUMBNAIL_SERVER=0`
+pour couper) :
+
+- `GET /thumbnail/<fileId|'thum'>/<b64(path)>` — format des vignettes téléphone/aperçu
+  vidéo (`FileIcon.vue`, `video_preview_window`) ; `fileId` ignoré, chemin décodé
+  (base64 standard ou base64url, `/` initial optionnel).
+- `GET /thumbnail/?path=<b64url(path)>` (+ `width`, `height`) — format des vignettes
+  locales (`fileSearchGetThumbnails`, recherche IA).
+- `200` octets image (JPEG généré par ImageMagick/ffmpeg/`gst-launch-1.0` et mis en
+  cache ; image servie telle quelle si aucun outil), `400` path invalide, `404` JSON
+  propre (absent / non média / vidéo sans vignette), `405` méthode.
+- **Port poussé au renderer** : `ipc_renderer_event` `{event:"sendprot", data:<port>}`
+  (exactement `httpserverType.SENDPROT` de `App.vue` → `toast.prop` +
+  `localStorage.thumbnail_server_port`) ; ré-émis à chaque `did-finish-load`, après
+  `app.whenReady()` et en réponse à `ipc_main_event {name:"ipc_event_init",
+  data:"sendprot"}` (souscription `C.A.on("sendprot")` du renderer). En complément
+  `localPort` est fusionné dans `<userData>/config.json` (lu par `FileIcon.vue` via
+  `electron-store`, fallback si le push n'arrive pas).
+- `fileSearchGetThumbnails`/`searchThumbnails`/`searchBigthumbnails` implémentés pour
+  le serveur officiel `LOCAL_THUMBNAIL` (module 1547/1552) : `[{filePath, thumbnailPath}]`.
+
+### Adaptateur CrossFile/oshare → dsp-service
+
+Client HTTP sur socket Unix (`DSP_IPC_SOCKET`, défaut `/tmp/oplus-dsp-ipc`), POST JSON,
+réponses `{status, data, msg}`. Routes paramétrables :
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `NEON_BRIDGE_FILE_LIST_ROUTE` | `/file_transfer_list` (T33) | liste fichiers tél (1001→1002) pour `searchRemoteFiles`/`searchFilesByName`/`fileSearch`… |
+| `NEON_BRIDGE_FILE_SEND_ROUTE` | `/file_transfer_send` (T33) | push PC→tél 2001 pour `oshareUpload` (`NEON_BRIDGE_FILE_SERVER_IP/PORT` requis, sinon `TASK_FAILED` explicite) |
+| `NEON_BRIDGE_DSP_PING_ROUTE` | `/ping` | sonde `getAgentState()` (vivant = `"connected"`) |
+
+- `oshareRegisterReceive(progress, result)` : abonnement à l'événement dsp
+  `synergy_file_transfer_callback` ; `cmd 1004` entrant → `progress(fileName, 100)` +
+  `result(fileName, 'TASK_SUCCESS', '')` ; `1003`/`1005` → `TASK_FAILED`.
+- `oshareDownload` (tél→PC 1004/ICDF) : pas de route dsp dédiée → `TASK_FAILED` typé
+  documenté, en attendant la réception 1004.
+- Miniatures locales : `oshareGetThumbnail` (data URL), `fileSearchGetThumbnails`,
+  `searchThumbnails`, `searchBigthumbnails`.
+- Presse-papiers fichiers : `copyFilesToClipboard*` écrit `text/uri-list` (xclip/wl-copy
+  côté écriture : `xclip -t text/uri-list` ou `wl-copy --type text/uri-list`).
+- Hors périmètre Linux (drag & drop natif Windows, File Provider, `fileMovement`) :
+  valeurs typées `{supported:false, state:'FAILED', message}` (ou `cb(JSON)`) / `false`
+  au lieu d'un Proxy muet.
+- **Point d'accroche** : les routes `/file_transfer_list` et `/file_transfer_send`
+  existent dans master (T33) ; si elles changent, seules les variables ci-dessus sont
+  à ajuster (aucun code à modifier).
+
+### Tests
+
+`node harness/shims/neon-bridge/selftest.js` → **215/215** (dont faux serveur dsp IPC
+unix, serveur miniatures HTTP réel sur port éphémère, payload `sendprot`, agent
+connecté/déconnecté selon la sonde dsp).
+
+### Reste à valider en réel (tél rebranché et UI 16.0.33 réelle)
+
+- Réception du `sendprot` par le renderer et lecture de `localPort` (vignettes non
+  remplacées par l'icône par défaut) ; `localPort` écrit en best-effort dans
+  `config.json` (course possible avec le serveur officiel module 1547 qui reste
+  fonctionnel via `fileSearchGetThumbnails`).
+- Vignettes de fichiers téléphone réels (nécessite que le fichier soit rapatrié
+  localement ou servi par un canal dédié) ; vidéo sans outil ffmpeg/gstreamer → 404.
+- `oshareUpload` avec un vrai serveur fichier PC (`NEON_BRIDGE_FILE_SERVER_IP/PORT` +
+  GET des fichiers annoncés) et 2001 jusqu'au téléphone.
+
 ## Selftest
 
 `cd src/dsp-service && python3 selftest_filetransfer.py` simule un téléphone
