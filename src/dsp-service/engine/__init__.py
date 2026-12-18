@@ -273,6 +273,7 @@ class DspEngine:
             log=lambda text: self.log(f"[epi] {text}"),
             on_databus=self._on_phone_databus,
             on_cast_trigger=self._trigger_cast,
+            on_kms_trigger=self._on_kms_sub_retrigger,
             on_session_closed=self._on_session_closed,
             on_session_ready=self._on_session_ready,
             on_peer=self._on_peer)
@@ -1527,24 +1528,47 @@ class DspEngine:
                 return
             pointer_port = self._kms.pointer_port
             if pointer_port:
-                remote_id = (session.device_id or session.peer_id or "").lower()
-                payload = kms.kms_ability_payload(
-                    self.local_ip, pointer_port, self.device_id, remote_id,
-                    phone_ip=session.peer_ip,
-                    local_device_name=self.device_name,
-                    remote_device_name=session.device_name or "phone",
-                    random_pwd=random_pwd, test_data=test_data)
-                session.send_dbs("Oplus_KeyMouseLink", payload, ids=[])
-                session.log(
-                    f"DBS SEND KMS-POINTER key=kms_ability_sync "
-                    f"msg_cmd=pc_device_info socket_port={pointer_port} "
-                    f"-> {session.peer_id}")
+                self._send_kms_pointer(session)
             self._emit("kms", {"event": "armed", "cast_port": port,
                                "pointer_port": pointer_port,
                                "device_id": (session.device_id or "").upper(),
                                "display_id": display_id})
         except (OSError, kms.KmsCryptoError) as exc:
             session.log(f"KMS armement échoué : {exc!r}")
+
+    def _send_kms_pointer(self, session: epi.EpiSession) -> None:
+        pointer_port = self._kms.pointer_port
+        if not pointer_port:
+            return
+        random_pwd = ""
+        test_data = ""
+        if getattr(self._kms.codec, "validated", False):
+            random_pwd = os.environ.get("DSP_KMS_PASSWORD", "")
+            test_data = os.environ.get("DSP_KMS_TEST_DATA", "")
+        remote_id = (session.device_id or session.peer_id or "").lower()
+        payload = kms.kms_ability_payload(
+            self.local_ip, pointer_port, self.device_id, remote_id,
+            phone_ip=session.peer_ip,
+            local_device_name=self.device_name,
+            remote_device_name=session.device_name or "phone",
+            random_pwd=random_pwd, test_data=test_data)
+        session.send_dbs("Oplus_KeyMouseLink", payload, ids=[])
+        session.log(
+            f"DBS SEND KMS-POINTER key=kms_ability_sync "
+            f"msg_cmd=pc_device_info socket_port={pointer_port} "
+            f"-> {session.peer_id}")
+
+    def _on_kms_sub_retrigger(self, session: epi.EpiSession, reason: str) -> None:
+        """Abonnement `Oplus_KeyMouseLink` annoncé : ré-émettre `kms_ability_sync`
+        si le socket pointeur n'est pas connecté (l'armement peut précéder
+        l'abonnement du téléphone et être perdu)."""
+        if not self._kms.enabled or session.closed or self._kms.connected("pointer"):
+            return
+        session.log(f"KMS pointer non connecté ({reason}) : renvoi kms_ability_sync")
+        try:
+            self._send_kms_pointer(session)
+        except (OSError, kms.KmsCryptoError) as exc:
+            session.log(f"KMS pointer renvoi échoué : {exc!r}")
 
     def _on_session_ready(self, session: epi.EpiSession) -> None:
         """Session TL/databus prête : `connect_callback` `onConnected` pour l'UI 16.0.33.

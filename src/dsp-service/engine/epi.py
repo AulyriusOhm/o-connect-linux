@@ -41,6 +41,7 @@ TOPIC_LINKER = "Oplus_LinkerConnect"
 TOPIC_LINKER_PAD = "Oplus_LinkerToPadConnect"
 TOPIC_PAD = "Oplus_PadConnect"
 TOPIC_CAST = "Oplus_Cast"
+TOPIC_KEYMOUSE = "Oplus_KeyMouseLink"
 TOPIC_MATERIAL = "MaterialFlowTopic"
 TOPIC_PC_ONE_SPACE = "PcOneSpaceTopic"
 TOPIC_CAST_MATERIAL = "Oplus_HeySynergy_PadConnect_CastMaterial"
@@ -141,6 +142,7 @@ class EpiSession:
         self.cast = cast_mod.CastState()
         self.autostart_done = False
         self.cast_sub_retriggered = False
+        self.kms_sub_retriggered = False
         self.connect_notified = False
         self.connect_data: Optional[dict] = None
         self.switch_status_sent: Optional[str] = None
@@ -240,6 +242,7 @@ class EpiServer:
                  log: Callable[[str], None],
                  on_databus: Optional[Callable] = None,
                  on_cast_trigger: Optional[Callable] = None,
+                 on_kms_trigger: Optional[Callable] = None,
                  on_session_closed: Optional[Callable] = None,
                  on_session_ready: Optional[Callable] = None,
                  on_peer: Optional[Callable] = None,
@@ -254,6 +257,7 @@ class EpiServer:
         self.log = log
         self.on_databus = on_databus
         self.on_cast_trigger = on_cast_trigger
+        self.on_kms_trigger = on_kms_trigger
         self.on_session_closed = on_session_closed
         self.on_session_ready = on_session_ready
         self.on_peer = on_peer
@@ -622,6 +626,11 @@ class EpiServer:
                     and self.on_cast_trigger is not None):
                 session.cast_sub_retriggered = True
                 self.on_cast_trigger(session, "abonnement Oplus_Cast")
+            if (TOPIC_KEYMOUSE in session.phone_sub
+                    and not session.kms_sub_retriggered
+                    and self.on_kms_trigger is not None):
+                session.kms_sub_retriggered = True
+                self.on_kms_trigger(session, "abonnement Oplus_KeyMouseLink")
             return
         if isinstance(body, dict) and body.get("key") is not None:
             topic = ((outer.get("dbs_msg_topic") or {}).get("dbs_topic_name") or "")
