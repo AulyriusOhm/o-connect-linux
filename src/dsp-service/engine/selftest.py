@@ -968,6 +968,14 @@ async def check_kms(engine, phone, events) -> None:
           "mirror_input : géométrie fenêtre->téléphone, boutons X11, keysyms, "
           "arêtes clavier", f"fx={fx} px={px}")
 
+    await engine._handle_mirror_event({"kind": "text", "text": "ab"})
+    fe = [await kms_client_expect(cast_reader, 3) for _ in range(4)]
+    seen_e = [(f["json"].get("keyCode"), f["json"].get("pressed"))
+              for f in fe]
+    check(seen_e == [(65, True), (65, False), (66, True), (66, False)],
+          "mirror-input texte : touches VK (INJECT type 3) prioritaires sur key_events",
+          str(seen_e))
+
     # ---- trames entrantes tél→PC : MOVE_IN (2), CAST_APP_MESSAGE (7)
     await kms_client_send(ptr_writer, 2, {"pctX": 0.25, "pctY": 0.75}, sequence=2)
     ok_move_in = await wait_for(lambda: any(

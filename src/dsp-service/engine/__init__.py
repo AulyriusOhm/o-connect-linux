@@ -468,9 +468,9 @@ class DspEngine:
                 if not text:
                     return
                 try:
-                    await self.kms_input_text(text, mode="commit")
-                except kms.KmsNotConnected:
                     await self.kms_input_text(text, mode="keys")
+                except kms.KmsDialectError:
+                    await self.kms_input_text(text, mode="commit")
             elif kind == "key":
                 await self.kms_key(event.get("name"), pressed=event.get("pressed"))
             else:

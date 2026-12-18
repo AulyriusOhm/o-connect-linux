@@ -220,3 +220,33 @@ est sérialisé en chaîne JSON (format natif) depuis T47.
    miroir attachée xid=0x…` = XID client logué par T45, et non le frame.
 5. Vérifier au passage la non-régression T44 (miroir vidéo seule) et T45
    (taille/ratio) — la capture ne touche pas au pipeline GStreamer.
+
+---
+
+## 7. Validation réelle du 2026-12-18 (CPH2791, tél non pliant) — clavier OK, pointeur verrouillé tél
+
+- **Clavier PC→tél opérationnel dans la fenêtre miroir** : taper au clavier
+  (souris dans `O+ Connect mirror`, fenêtre focus) écrit sur le téléphone :
+  « qcd » puis `BackSpace` → « qc » dans la barre de recherche, via
+  `INJECT type 3` (VK) sur le socket KMS **cast** (36931) → `CastHandlePcInject`
+  → `injectKey via uinput` → `KEYLOG` (`KEY_1`…). Les touches nommées
+  (`backspace`, `enter`, `tab`, flèches…) passent par le même canal
+  (`kms.key`).
+  - **Capture clavier** : `X11MirrorCapture` ne lit `XQueryKeymap` que si la
+    souris est **dans** la fenêtre (`inside`) **et** que la fenêtre a le focus X
+    (`_is_focused`) — cliquer dans la fenêtre pour lui donner le focus puis
+    taper ; garder le curseur dessus.
+  - **Ordre des modes** : le worker mirror-input essaie désormais `keys` (VK,
+    `INJECT type 3`) d'abord et ne retombe sur `key_events` (IME commitText)
+    que pour les caractères non encodables (`é`). Mesuré : `key_events` sur
+    `Oplus_Cast` reçoit `recipients=1` mais n'écrit rien sur ce tél ; les
+    touches VK écrivent (uinput).
+- **Pointeur (souris/tactile) verrouillé côté tél (non corrigeable PC)** :
+  `isLocalDeviceSupportKMShare()` false sur CPH2791 non pliant
+  (`hasFeature("oplus.hardware.type.fold")` false) → aucun socket pointeur
+  (36932) ; `move`/`click`/`scroll` dans le miroir sont ignorés silencieusement
+  (`KmsNotConnected`), `/kms_tap`/`/kms_key` pointeur → 501. Clavier/texte
+  reste OK par le cast.
+- **T47 (payload databus)** confirmé en réel : `CastDbsReceiver` logue
+  `payload "{\"key\":\"cast_ability_sync\",\"value\":\"…\"}"` (chaîne JSON) et
+  aucune `JsonSyntaxException` depuis.
