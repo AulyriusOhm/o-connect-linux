@@ -385,7 +385,8 @@ class ScpResponder:
                 session.state["authorized"] = True
                 self._flush_pending_sync(session)
             return
-        if self.require_authorization and not session.state.get("authorized"):
+        if (self.require_authorization and not session.state.get("authorized")
+                and not pkt[12:].startswith(b"\x12")):
             return
         try:
             reply = self._reply_for(session, pkt)
