@@ -2,18 +2,27 @@
 
 Porté de `oconnect/protocol/sdp_responder.py` legacy. Seule adaptation : l'entête
 `CSP` annonce le port SCP réellement écouté (le legacy annonçait 10151, port mort,
-cf. docs/ETAT-CAST.md §« Restes »), et SDP n'a plus de boucle ANNOUNCE vers une IP
-de téléphone en dur (cible éventuelle par `DSP_ANNOUNCE_TARGETS`).
+cf. docs/ETAT-CAST.md §« Restes »).
 
-Depuis `docs/REVERSE-LAN-16.md` §1.2/§1.6 : le téléphone découvre aussi le PC par
-**UDP multicast `239.255.255.250:10150`** (`LanDiscover.asyncPeriodicQuery` →
-`AndroidMultiLanClient`), sans cible en cache ; le serveur TCP seul ne suffit pas
-sur une LAN neuve. La même classe écoute donc les QUERY en UDP (groupe multicast
-rejoint sur chaque interface IPv4) et répond ANNOUNCE à l'émetteur. Réglages :
-`DSP_SDP_UDP` (`auto` défaut : actif hors loopback ; `1` force, `0` coupe),
+Découverte 17.x (`docs/SDP-17.md`, AccessoryFramework 17.101.13 + libcpkit.so) :
+  * UDP : le téléphone émet ses QUERY en multicast `239.255.255.250:10150` depuis
+    son socket de scan bindé `:10151` ; on répond **unicast** à l'IP source, au
+    port `DSP` du QUERY (10151) ou, à défaut, au port source. On n'envoie jamais
+    d'ANNOUNCE au `:10150` du téléphone (= son adverteur, qui rejette ANNOUNCE).
+  * TCP serveur : `AndroidTcpProbeClient` se connecte à PC:10150 et lit un
+    ANNOUNCE **sans envoyer de requête** ; on écrit donc l'ANNOUNCE dès l'accept.
+    Un QUERY entrant (legacy 14/16 ou `AndroidTcpProbeClient` qui écrit) reçoit
+    aussi l'ANNOUNCE déjà envoyé.
+  * TCP client : `query_once()` envoie un QUERY à `téléphone:10150` et lit
+    l'ANNOUNCE (sonde `/probe_devices`). On ne pousse plus d'ANNOUNCE non sollicité
+    vers le téléphone (rejeté par `discovery_result_processor`).
+
+Réglages : `DSP_SDP_UDP` (`auto` défaut : actif hors loopback ; `1` force, `0` coupe),
 `DSP_SDP_MCAST_GROUP` (239.255.255.250), `DSP_SDP_UDP_PORT` (= port SDP),
-`DSP_SDP_UDP_REPLY` (`unicast` défaut | `multicast` | `both`),
-`DSP_SDP_PUBLISH_INTERVAL` (>0 : ANNOUNCE multicast périodique, secondes).
+`DSP_SDP_UDP_REPLY` (`unicast` défaut | `multicast` | `both`, ces deux derniers
+réservés au legacy), `DSP_SDP_PUBLISH_INTERVAL` (ANNOUNCE multicast périodique,
+legacy), `DSP_SDP_UNSOLICITED_ANNOUNCE=1` (compat 14/16 : autorise les ANNOUNCE
+poussés/multicast ; désactivé par défaut car 17.x les rejette).
 """
 
 from __future__ import annotations
@@ -33,6 +42,12 @@ SDP_PORT = 10150
 ACCOUNT_DIGEST = "2fe175"
 MCAST_GROUP = "239.255.255.250"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def unsolicited_allowed() -> bool:
+    """ANNOUNCE poussés/multicast : compat 14/16 explicite, rejetés par 17.x."""
+    return os.environ.get("DSP_SDP_UNSOLICITED_ANNOUNCE", "0").strip().lower() in (
+        "1", "true", "yes", "on")
 
 
 def local_ipv4_interfaces() -> list[tuple[str, str]]:
@@ -94,6 +109,19 @@ class SdpResponder:
             f"DT: {self.device_type}\r\n"
             f"DN: {self.device_name}\r\n"
             f"VIRTUAL_IP: {self.local_ip}\r\n"
+            f"\r\n"
+        ).encode()
+
+    def query(self) -> bytes:
+        return (
+            f"QUERY * HTTP/1.1\r\n"
+            f'MAN: "sdp/1"\r\n'
+            f"NS: scp.device\r\n"
+            f"DSP: {self.dsp_port}\r\n"
+            f"PDID: {self.device_id}\r\n"
+            f"AD: {self.account_digest}\r\n"
+            f"DT: {self.device_type}\r\n"
+            f"DN: {self.device_name}\r\n"
             f"\r\n"
         ).encode()
 
@@ -168,7 +196,13 @@ class SdpResponder:
         except ValueError:
             interval = 0.0
         if interval > 0:
-            self._publish_task = asyncio.ensure_future(self._publish_loop(interval))
+            if unsolicited_allowed():
+                self._publish_task = asyncio.ensure_future(
+                    self._publish_loop(interval))
+            else:
+                self.log("SDP ANNOUNCE multicast périodique ignoré : 17.x rejette "
+                         "les ANNOUNCE non sollicités (DSP_SDP_UNSOLICITED_ANNOUNCE=1 "
+                         "pour le legacy 14/16)")
 
     def _udp_ready(self) -> None:
         sock = self._udp_sock
@@ -252,11 +286,15 @@ class SdpResponder:
         if sock is None:
             return None
         mode = os.environ.get("DSP_SDP_UDP_REPLY", "unicast").strip().lower()
+        if mode != "unicast" and not unsolicited_allowed():
+            self.log(f"SDP ANNOUNCE UDP mode {mode!r} ignoré : 17.x rejette les "
+                     "ANNOUNCE non sollicités (DSP_SDP_UNSOLICITED_ANNOUNCE=1 pour "
+                     "le legacy 14/16)")
+            mode = "unicast"
         targets: list[tuple[str, int]] = []
         if mode in ("unicast", "both"):
-            ports = [p for p in (dsp_port, addr[1], self._udp_port) if p]
-            for port in ports:
-                if (addr[0], port) not in targets:
+            for port in (dsp_port, addr[1]):
+                if port and (addr[0], port) not in targets:
                     targets.append((addr[0], port))
         if mode in ("multicast", "both"):
             targets.append((self._udp_group, self._udp_port))
@@ -280,7 +318,11 @@ class SdpResponder:
             pass
 
     def announce_multicast(self) -> bool:
-        """Émet un ANNOUNCE sur le groupe multicast SDP (advert PC)."""
+        """Émet un ANNOUNCE sur le groupe multicast SDP (legacy 14/16 seulement)."""
+        if not unsolicited_allowed():
+            self.log("SDP ANNOUNCE multicast ignoré : 17.x rejette les ANNOUNCE "
+                     "non sollicités (DSP_SDP_UNSOLICITED_ANNOUNCE=1 pour le legacy)")
+            return False
         sock = self._udp_sock
         if sock is None:
             return False
@@ -313,19 +355,21 @@ class SdpResponder:
                       writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername") or ("?", 0)
         try:
+            writer.write(self.announce())
+            await writer.drain()
+            self.log(f"SDP TCP de {peer[0]} -> ANNOUNCE ({self.device_name})")
+            self._notify_query(peer[0])
             try:
-                data = await asyncio.wait_for(reader.read(8192), 8)
+                data = await asyncio.wait_for(reader.read(8192), 1.0)
             except (asyncio.TimeoutError, OSError):
                 data = b""
             if data.startswith(b"QUERY"):
-                writer.write(self.announce())
-                await writer.drain()
-                self.log(f"SDP QUERY de {peer[0]} -> ANNOUNCE ({self.device_name})")
-                self._notify_query(peer[0])
+                pass
             elif data.startswith(b"SENSELESS"):
                 self.log(f"SDP SENSELESS de {peer[0]}")
             elif data:
-                self.log(f"SDP requête inconnue de {peer[0]} ({len(data)} o.)")
+                self.log(f"SDP requête TCP de {peer[0]} non traitée "
+                         f"({len(data)} o.) head={data[:48]!r}")
         except OSError:
             pass
         finally:
@@ -334,8 +378,51 @@ class SdpResponder:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def query_once(self, host: str, port: int = SDP_PORT,
+                         timeout: float = 3.0) -> Optional[bytes]:
+        """Sonde TCP 17.x : envoie QUERY à `host:port`, lit l'ANNOUNCE."""
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port), timeout)
+        except (OSError, asyncio.TimeoutError) as exc:
+            self.log(f"SDP QUERY TCP vers {host}:{port} échec : {exc!r}")
+            return None
+        try:
+            writer.write(self.query())
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(8192), timeout)
+        except (OSError, asyncio.TimeoutError) as exc:
+            self.log(f"SDP QUERY TCP vers {host}:{port} échec : {exc!r}")
+            return None
+        finally:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if not data.startswith(b"ANNOUNCE"):
+            self.log(f"SDP QUERY TCP vers {host}:{port} : réponse inattendue "
+                     f"({len(data)} o.) head={data[:48]!r}")
+            return None
+        self.log(f"SDP QUERY TCP vers {host}:{port} -> ANNOUNCE ({len(data)} o.)")
+        return data
+
+    @staticmethod
+    def parse_announce(data: bytes) -> dict:
+        fields = {}
+        for key in ("NS", "DSP", "CSP", "DMS", "PDID", "AD", "DT", "DN",
+                    "VIRTUAL_IP"):
+            value = SdpResponder._header_text(data, key)
+            if value:
+                fields[key] = value
+        return fields
+
     async def announce_once(self, host: str, port: int = SDP_PORT) -> bool:
-        """Pousse un ANNOUNCE vers `host:port` (fire-and-forget, comme le legacy)."""
+        """Pousse un ANNOUNCE vers `host:port` (legacy 14/16 uniquement)."""
+        if not unsolicited_allowed():
+            self.log(f"SDP ANNOUNCE vers {host}:{port} ignoré : 17.x rejette "
+                     "les ANNOUNCE non sollicités (DSP_SDP_UNSOLICITED_ANNOUNCE=1 "
+                     "pour le legacy 14/16)")
+            return False
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port), 3)

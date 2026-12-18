@@ -98,6 +98,7 @@ Points tranchés pour le portage Linux (à connaître du socle `dsp-ipc`) :
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import subprocess
@@ -132,6 +133,21 @@ def _filehttp_public_ip(local_ip: str, override: str) -> str:
     if local and local not in ("0.0.0.0", "::"):
         return local
     return "127.0.0.1"
+
+
+def _same_local_subnet(ip: str, local_ip: str) -> bool:
+    try:
+        target = ipaddress.ip_address((ip or "").strip())
+        local = ipaddress.ip_address((local_ip or "").strip())
+    except ValueError:
+        return False
+    if target.version != local.version:
+        return False
+    prefix = 24 if target.version == 4 else 64
+    try:
+        return target in ipaddress.ip_network(f"{local}/{prefix}", strict=False)
+    except ValueError:
+        return False
 
 
 def _norm_device_id(device_id: str) -> str:
@@ -217,6 +233,7 @@ class DspEngine:
         self._devices: dict[str, dict] = {}
         self._announce_task: Optional[asyncio.Task] = None
         self._discovery_task: Optional[asyncio.Task] = None
+        self._sdp_skipped_targets: set[str] = set()
         self.senseless_discovery = False
         self.senseless_toggle = 0
         self.last_connection_request: dict = {}
@@ -310,10 +327,15 @@ class DspEngine:
                  f"fichiers http://{self._filehttp.public_ip}:"
                  f"{file_http_port if file_http_port else '-'} "
                  f"(device_id={self.device_id}, nom={self.device_name})")
-        targets = [t.strip() for t in os.environ.get("DSP_ANNOUNCE_TARGETS", "").split(",")
-                   if t.strip()]
-        if targets:
+        targets = self._local_sdp_targets(
+            [t.strip() for t in os.environ.get("DSP_ANNOUNCE_TARGETS", "").split(",")
+             if t.strip()], "DSP_ANNOUNCE_TARGETS ")
+        if targets and sdp.unsolicited_allowed():
             self._announce_task = asyncio.ensure_future(self._announce_loop(targets))
+        elif targets:
+            self.log("SDP 17.x : ANNOUNCE TCP non sollicité désactivé "
+                     "(DSP_ANNOUNCE_TARGETS ignoré ; DSP_SDP_UNSOLICITED_ANNOUNCE=1 "
+                     "pour le legacy 14/16)")
 
     async def stop(self) -> None:
         if self._synergy_trigger_task is not None:
@@ -755,7 +777,26 @@ class DspEngine:
         except ValueError:
             return 10150
 
+    def _local_sdp_targets(self, ips: list[str], context: str = "") -> list[str]:
+        kept: list[str] = []
+        skipped: list[str] = []
+        for ip in ips:
+            if _same_local_subnet(ip, self.local_ip):
+                if ip not in kept:
+                    kept.append(ip)
+            elif ip not in skipped:
+                skipped.append(ip)
+        new_skipped = [ip for ip in skipped if ip not in self._sdp_skipped_targets]
+        if new_skipped:
+            self._sdp_skipped_targets.update(new_skipped)
+            self.log(f"{context}cible(s) SDP hors sous-réseau local "
+                     f"{self.local_ip} ignorée(s) : {', '.join(new_skipped)}")
+        return kept
+
     async def _announce_loop(self, targets: list[str]) -> None:
+        if not sdp.unsolicited_allowed():
+            self.log("SDP 17.x : ANNOUNCE TCP non sollicité ignoré")
+            return
         port = self._announce_port()
         interval = float(os.environ.get("DSP_ANNOUNCE_INTERVAL", "20"))
         try:
@@ -767,6 +808,8 @@ class DspEngine:
             return
 
     async def _announce_discovery_once(self) -> int:
+        if not sdp.unsolicited_allowed():
+            return 0
         sent = 1 if self._sdp.announce_multicast() else 0
         targets = [t.strip().split(":")[0]
                    for t in os.environ.get("DSP_ANNOUNCE_TARGETS", "").split(",")
@@ -776,7 +819,7 @@ class DspEngine:
             if ip and ip not in targets:
                 targets.append(ip)
         port = self._announce_port()
-        for ip in targets:
+        for ip in self._local_sdp_targets(targets, "discovery_query: "):
             if await self._sdp.announce_once(ip, port):
                 sent += 1
         return sent
@@ -790,7 +833,7 @@ class DspEngine:
             return
 
     async def discovery_query(self, interval) -> dict:
-        """`/discovery_query {is}` : `is > 0` relance les ANNOUNCE SDP, `0` arrête."""
+        """`/discovery_query {is}` : 17.x réactif ; `is=0` arrête le mode legacy."""
         if self._discovery_task is not None:
             self._discovery_task.cancel()
             self._discovery_task = None
@@ -801,10 +844,17 @@ class DspEngine:
         if seconds <= 0:
             self.log("discovery_query: arrêt de la sonde SDP")
             return {"discovering": False}
+        if not sdp.unsolicited_allowed():
+            self.log("discovery_query: 17.x réactif (réponse aux QUERY UDP/TCP ; "
+                     "aucun ANNOUNCE non sollicité)")
+            return {"discovering": True, "interval": max(1, seconds),
+                    "mode": "passive"}
         self._discovery_task = asyncio.ensure_future(
             self._discovery_loop(max(1, seconds)))
-        self.log(f"discovery_query: sonde SDP/ANNOUNCE relancée (intervalle {seconds} s)")
-        return {"discovering": True, "interval": max(1, seconds)}
+        self.log(f"discovery_query: sonde SDP/ANNOUNCE legacy relancée "
+                 f"(intervalle {seconds} s)")
+        return {"discovering": True, "interval": max(1, seconds),
+                "mode": "legacy"}
 
     def enable_senseless_discovery(self, enable: bool) -> bool:
         self.senseless_discovery = bool(enable)
@@ -820,7 +870,7 @@ class DspEngine:
         return self.senseless_toggle
 
     async def probe_devices(self, devices) -> int:
-        """`/probe_devices [device]` : ANNOUNCE SDP ciblé vers chaque IP connue."""
+        """`/probe_devices [device]` : QUERY SDP TCP vers chaque IP connue (17.x)."""
         if isinstance(devices, dict):
             devices = devices.get("devices") if isinstance(
                 devices.get("devices"), list) else [devices]
@@ -840,18 +890,22 @@ class DspEngine:
                 continue
             if ip and ip not in ips:
                 ips.append(ip)
+        ips = self._local_sdp_targets(ips, "probe_devices: ")
         if not ips:
             return 0
         results = await asyncio.gather(
-            *(self._sdp.announce_once(ip, port) for ip in ips),
+            *(self._sdp.query_once(ip, port) for ip in ips),
             return_exceptions=True)
         sent = 0
         for ip, result in zip(ips, results):
-            ok = result is True
-            self.log(f"probe_devices: ANNOUNCE SDP vers {ip}:{port} "
-                     f"-> {'envoyé' if ok else 'échec'}")
+            ok = isinstance(result, (bytes, bytearray)) and result.startswith(b"ANNOUNCE")
             if ok:
+                info = self._sdp.parse_announce(bytes(result))
+                self.log(f"probe_devices: {ip}:{port} -> ANNOUNCE "
+                         f"PDID={info.get('PDID', '?')} DN={info.get('DN', '')!r}")
                 sent += 1
+            else:
+                self.log(f"probe_devices: {ip}:{port} -> pas de réponse ANNOUNCE")
         return sent
 
     async def request_connection(self, params: dict) -> dict:
@@ -865,12 +919,11 @@ class DspEngine:
         device_id = str(params.get("device_id") or "").strip().upper()
         address = str(params.get("device_address") or params.get("ip") or "")
         ip = address.split(":")[0]
-        if ip:
+        if ip and _same_local_subnet(ip, self.local_ip):
             port = self._announce_port()
-            try:
-                await asyncio.wait_for(self._sdp.announce_once(ip, port), 0.5)
-            except asyncio.TimeoutError:
-                pass
+            await self._sdp.query_once(ip, port, timeout=0.5)
+        elif ip:
+            self._local_sdp_targets([ip], "request_connection: ")
         self.log(f"request_connection device={device_id or '?'} "
                  f"connect_type={params.get('connect_type')!r} : "
                  f"PC passif (le téléphone initie SCP/EPI)")

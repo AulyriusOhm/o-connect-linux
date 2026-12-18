@@ -572,7 +572,10 @@ def setup_env(tmpdir: str) -> None:
                  "DSP_KMS_DISPLAY_ID", "DSP_PC_START_MIRROR",
                  "DSP_FILE_HTTP", "DSP_FILE_HTTP_PORT", "DSP_FILE_HTTP_HOST",
                  "DSP_FILE_HTTP_PUBLIC_IP", "DSP_FILE_RECV_DIR",
-                 "DSP_FILE_AUTO_DONE", "DSP_FILE_MAX_UPLOAD"):
+                 "DSP_FILE_AUTO_DONE", "DSP_FILE_MAX_UPLOAD",
+                 "DSP_SDP_UNSOLICITED_ANNOUNCE", "DSP_ANNOUNCE_TARGETS",
+                 "DSP_ANNOUNCE_PORT", "DSP_SDP_UDP_REPLY",
+                 "DSP_SDP_PUBLISH_INTERVAL"):
         os.environ.pop(name, None)
     os.environ.update({
         "DSP_HOST": "127.0.0.1",
@@ -2006,7 +2009,7 @@ async def run() -> int:
     phone = FakePhone()
 
     # ------------------------------------------------------------------- SDP
-    section("SDP : QUERY -> ANNOUNCE")
+    section("SDP : 17.x réactif QUERY/accept -> ANNOUNCE")
     reader, writer = await asyncio.open_connection("127.0.0.1", engine.ports["sdp"])
     writer.write(b'QUERY * HTTP/1.1\r\nMAN: "sdp/1"\r\n\r\n')
     await writer.drain()
@@ -2020,9 +2023,18 @@ async def run() -> int:
     check(f"CSP: {engine.ports['scp']}" in announce
           and f"DSP: {engine.ports['sdp']}" in announce,
           "ANNOUNCE : CSP = port SCP réel, DSP = port SDP réel")
+    reader17, writer17 = await asyncio.open_connection(
+        "127.0.0.1", engine.ports["sdp"])
+    data17 = await asyncio.wait_for(reader17.read(8192), 3)
+    writer17.close()
+    text17 = data17.decode("utf-8", "replace")
+    check(text17.startswith("ANNOUNCE * HTTP/1.1")
+          and f"PDID: {ENGINE_ID}" in text17 and "DT: 6" in text17,
+          "SDP TCP 17.x : ANNOUNCE immédiat sans QUERY (AndroidTcpProbeClient)")
 
-    # SDP sur UDP (docs/REVERSE-LAN-16.md §1.2/§1.6) : le téléphone émet ses QUERY en
-    # multicast 239.255.255.250:10150 -> même réponse ANNOUNCE.
+    # SDP sur UDP (docs/REVERSE-LAN-16.md §1.2/§1.6, docs/SDP-17.md) : le téléphone
+    # émet ses QUERY en multicast 239.255.255.250:10150 depuis :10151 -> réponse
+    # unicast vers l'IP source, port DSP/source, jamais vers l'adverteur :10150.
     udp_port = engine._sdp.udp_port
     check(bool(udp_port), "SDP UDP lié (multicast 239.255.255.250)")
     if udp_port:
@@ -2044,6 +2056,25 @@ async def run() -> int:
         check(udp_text.startswith("ANNOUNCE * HTTP/1.1")
               and f"PDID: {ENGINE_ID}" in udp_text and "DT: 6" in udp_text,
               "SDP UDP : QUERY -> ANNOUNCE (PDID/DT)")
+        udp_sent: list = []
+
+        class _FakeUdpSock:
+            def sendto(self, payload, target):
+                udp_sent.append((payload, target))
+                return len(payload)
+
+        saved_udp_sock = engine._sdp._udp_sock
+        engine._sdp._udp_sock = _FakeUdpSock()
+        try:
+            targets = engine._sdp._udp_reply(("192.168.1.18", 10151), 10151)
+        finally:
+            engine._sdp._udp_sock = saved_udp_sock
+        check(targets == [("192.168.1.18", 10151)]
+              and [t[1] for t in udp_sent] == [("192.168.1.18", 10151)],
+              "SDP UDP reply : unicast source/DSP 10151 dédupliqué, jamais :10150",
+              str(targets))
+        check(engine._sdp.announce_multicast() is False,
+              "SDP ANNOUNCE multicast bloqué par défaut (17.x rejette non sollicité)")
 
     # ------------------------------------------------------------------- SCP
     section("SCP : handshake, signature, canal chiffré, SYNC_SECURE")
@@ -2583,10 +2614,19 @@ async def run() -> int:
           json.dumps(conn2[:1]))
 
     received: list[bytes] = []
+    phone_announce = (
+        b'ANNOUNCE * HTTP/1.1\r\nMAN: "sdp/1"\r\nNS: scp.device\r\n'
+        b"DSP: 10151\r\nCSP: 10152\r\nDMS: 0\r\nPDID: A1B2C3D4E5F6\r\n"
+        b"AD: 2fe175\r\nDT: 8\r\nDN: OPPO Test\r\n"
+        b"VIRTUAL_IP: 127.0.0.1\r\n\r\n")
 
     async def _sdp_sink(reader, writer):
         try:
-            received.append(await asyncio.wait_for(reader.read(4096), 2))
+            query = await asyncio.wait_for(reader.read(4096), 2)
+            received.append(query)
+            if query.startswith(b"QUERY"):
+                writer.write(phone_announce)
+                await writer.drain()
         finally:
             writer.close()
 
@@ -2596,20 +2636,61 @@ async def run() -> int:
     os.environ["DSP_ANNOUNCE_PORT"] = str(sink_port)
     sent = await engine2.probe_devices([{"ip": "127.0.0.1", "deviceName": "x"}])
     got_probe = await wait_for(lambda: len(received) >= 1, 2)
+    first_query = received[0] if received else b""
     check(sent == 1 and got_probe
-          and received[0].startswith(b"ANNOUNCE * HTTP/1.1")
-          and f"PDID: {ENGINE_ID}".encode() in received[0]
-          and b"DT: 6" in received[0],
-          "probe_devices : ANNOUNCE SDP ciblé vers l'IP connue",
-          str(received[:1])[:120])
+          and first_query.startswith(b"QUERY * HTTP/1.1")
+          and b'MAN: "sdp/1"' in first_query and b"NS: scp.device" in first_query
+          and f"PDID: {ENGINE_ID}".encode() in first_query
+          and b"DT: 6" in first_query,
+          "probe_devices : QUERY SDP TCP (17.x) vers l'IP connue -> ANNOUNCE lu",
+          str(received[:1])[:160])
     check(await engine2.probe_devices([]) == 0,
           "probe_devices liste vide -> 0")
+    before = len(received)
+    started_probe = time.monotonic()
+    stale = await engine2.probe_devices(
+        [{"ip": "192.168.42.10"}, {"ip": "192.168.42.16"}])
+    stale_elapsed = time.monotonic() - started_probe
+    check(stale == 0 and stale_elapsed < 0.5 and len(received) == before,
+          "probe_devices : IP hors sous-réseau (192.168.42.10/.5.16) ignorées "
+          "sans timeout ni trafic", f"{stale_elapsed:.3f}s")
+    mixed = await engine2.probe_devices(
+        [{"ip": "192.168.42.10"}, {"ip": "127.0.0.1"}])
+    mixed_query = await wait_for(lambda: len(received) > before, 2)
+    check(mixed == 1 and mixed_query and received[-1].startswith(b"QUERY"),
+          "probe_devices : mélange cible périmée + IP locale -> 1 QUERY émis")
     if old_announce_port is None:
         os.environ.pop("DSP_ANNOUNCE_PORT", None)
     else:
         os.environ["DSP_ANNOUNCE_PORT"] = old_announce_port
     sink_server.close()
     await sink_server.wait_closed()
+
+    legacy_received: list[bytes] = []
+
+    async def _legacy_sink(reader, writer):
+        try:
+            legacy_received.append(
+                await asyncio.wait_for(reader.read(4096), 2))
+        finally:
+            writer.close()
+
+    legacy_server = await asyncio.start_server(_legacy_sink, "127.0.0.1", 0)
+    legacy_port = legacy_server.sockets[0].getsockname()[1]
+    blocked_legacy = await engine2._sdp.announce_once("127.0.0.1", legacy_port)
+    check(blocked_legacy is False and not legacy_received,
+          "announce_once : ANNOUNCE poussé bloqué par défaut (17.x)")
+    os.environ["DSP_SDP_UNSOLICITED_ANNOUNCE"] = "1"
+    try:
+        pushed = await engine2._sdp.announce_once("127.0.0.1", legacy_port)
+        got_legacy = await wait_for(lambda: len(legacy_received) >= 1, 2)
+        check(pushed is True and got_legacy
+              and legacy_received[0].startswith(b"ANNOUNCE * HTTP/1.1"),
+              "announce_once : compat 14/16 avec DSP_SDP_UNSOLICITED_ANNOUNCE=1")
+    finally:
+        os.environ.pop("DSP_SDP_UNSOLICITED_ANNOUNCE", None)
+        legacy_server.close()
+        await legacy_server.wait_closed()
 
     orig_mcast = engine2._sdp.announce_multicast
     orig_once = engine2._sdp.announce_once
@@ -2624,17 +2705,31 @@ async def run() -> int:
 
     engine2._sdp.announce_multicast = _fake_mcast
     engine2._sdp.announce_once = _fake_once
-    res_on = await engine2.discovery_query(2)
-    started = await wait_for(lambda: mcast_calls["n"] >= 1, 2)
-    check(res_on.get("discovering") is True and res_on.get("interval") == 2
-          and started,
-          "discovery_query is>0 : sonde SDP/ANNOUNCE relancée (multicast)")
-    res_off = await engine2.discovery_query(0)
+    res_passive = await engine2.discovery_query(2)
+    check(res_passive.get("discovering") is True
+          and res_passive.get("interval") == 2
+          and res_passive.get("mode") == "passive"
+          and engine2._discovery_task is None
+          and mcast_calls["n"] == 0,
+          "discovery_query is>0 : 17.x passif (aucun ANNOUNCE non sollicité)")
+    check((await engine2.discovery_query(0)).get("discovering") is False,
+          "discovery_query is=0 : passif, rien à arrêter")
+    os.environ["DSP_SDP_UNSOLICITED_ANNOUNCE"] = "1"
+    try:
+        res_on = await engine2.discovery_query(2)
+        started = await wait_for(lambda: mcast_calls["n"] >= 1, 2)
+        check(res_on.get("discovering") is True and res_on.get("interval") == 2
+              and res_on.get("mode") == "legacy" and started,
+              "discovery_query is>0 legacy : sonde ANNOUNCE relancée "
+              "(multicast, DSP_SDP_UNSOLICITED_ANNOUNCE=1)")
+    finally:
+        res_off = await engine2.discovery_query(0)
+        os.environ.pop("DSP_SDP_UNSOLICITED_ANNOUNCE", None)
+        engine2._sdp.announce_multicast = orig_mcast
+        engine2._sdp.announce_once = orig_once
     check(res_off.get("discovering") is False
           and engine2._discovery_task is None,
-          "discovery_query is=0 : sonde SDP arrêtée")
-    engine2._sdp.announce_multicast = orig_mcast
-    engine2._sdp.announce_once = orig_once
+          "discovery_query is=0 legacy : sonde SDP arrêtée")
     check(engine2.enable_senseless_discovery(True) is True
           and engine2.senseless_discovery is True,
           "enable_senseless_discovery : état moteur")
