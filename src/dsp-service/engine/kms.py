@@ -990,17 +990,18 @@ class KmsInputServer:
         return code
 
     async def key(self, keycode, *, display_id: Optional[int] = None,
-                  modifier: int = 0, pressed: Optional[bool] = None) -> int:
+                  modifier: int = 0, pressed: Optional[bool] = None,
+                  platform: int = PLATFORM_WINDOWS) -> int:
         """Touche (appui + relâchement si `pressed` est absent)."""
         code = vk_code(keycode)
         if pressed is None:
             await self.send_key(code, True, display_id=display_id,
-                                modifier=modifier)
+                                modifier=modifier, platform=platform)
             await self.send_key(code, False, display_id=display_id,
-                                modifier=modifier)
+                                modifier=modifier, platform=platform)
         else:
             await self.send_key(code, bool(pressed), display_id=display_id,
-                                modifier=modifier)
+                                modifier=modifier, platform=platform)
         return code
 
     async def text(self, text: str, gap: float = 0.0, *,
@@ -1021,6 +1022,27 @@ class KmsInputServer:
     def _clamp_y(self, y: float) -> float:
         return min(max(float(y), EDGE_MARGIN), self.height - EDGE_MARGIN)
 
+    def point_px(self, *, x=None, y=None, fx=None, fy=None) -> tuple[float, float]:
+        """Point en pixels du repère téléphone (`fx`/`fy` normalisés 0..1 ou `x`/`y`)."""
+        if fx is not None or fy is not None:
+            if fx is None or fy is None:
+                raise KmsDialectError("fx et fy doivent être fournis ensemble")
+            try:
+                px, py = float(fx) * self.width, float(fy) * self.height
+            except (TypeError, ValueError):
+                raise KmsDialectError(f"fractions invalides: fx={fx!r} fy={fy!r}") from None
+        else:
+            if x is None or y is None:
+                raise KmsDialectError("coordonnées requises : x/y ou fx/fy")
+            try:
+                px, py = float(x), float(y)
+            except (TypeError, ValueError):
+                raise KmsDialectError(f"pixels invalides: x={x!r} y={y!r}") from None
+        return self._clamp_x(px), self._clamp_y(py)
+
+    def cursor(self) -> Optional[tuple[float, float]]:
+        return self._cursor
+
     async def move_in(self, x: float, y: float) -> tuple[float, float]:
         fx = min(max(float(x) / self.width, 0.0), 1.0)
         fy = min(max(float(y) / self.height, 0.0), 1.0)
@@ -1035,23 +1057,26 @@ class KmsInputServer:
             await asyncio.sleep(wait)
         self._last_move = time.monotonic()
 
-    async def move_by(self, dx: float, dy: float) -> Optional[dict]:
+    async def move_by(self, dx: float, dy: float, *,
+                      drag: bool = False) -> Optional[dict]:
         ddx = int(round(float(dx) / self.gain))
         ddy = int(round(float(dy) / self.gain))
         if not ddx and not ddy:
             return None
         await self._pace()
-        body = body_mouse_move(ddx, ddy)
+        body = (body_mouse_drag(ddx, ddy) if drag
+                else body_mouse_move(ddx, ddy))
         await self._require("pointer").send(EV_INJECT, body)
         return body
 
-    async def move_to(self, x: float, y: float) -> tuple[float, float]:
+    async def move_to(self, x: float, y: float, *,
+                      drag: bool = False) -> tuple[float, float]:
         x, y = self._clamp_x(x), self._clamp_y(y)
         if self._cursor is None:
             await self.move_in(x, y)
         dx, dy = x - self._cursor[0], y - self._cursor[1]
         if dx or dy:
-            await self.move_by(dx, dy)
+            await self.move_by(dx, dy, drag=drag)
             self._cursor = (x, y)
         return self._cursor
 
@@ -1067,6 +1092,64 @@ class KmsInputServer:
         await peer.send(EV_INJECT, body_click(0, True))
         await peer.send(EV_INJECT, body_click(0, False))
         return {"x": cursor[0], "y": cursor[1], "display_id": self.display_id}
+
+    async def button(self, button_type: int = 0, pressed: bool = True) -> dict:
+        """Bouton de souris tenu/relâché (`INJECT type 1`, 0=gauche 1=droit 2=milieu)."""
+        button_type = int(button_type)
+        if button_type not in (0, 1, 2):
+            raise KmsDialectError(f"bouton souris invalide: {button_type}")
+        body = body_click(button_type, bool(pressed))
+        await self._require("pointer").send(EV_INJECT, body)
+        return body
+
+    async def click(self, *, x=None, y=None, fx=None, fy=None,
+                    button_type: int = 0, pressed: Optional[bool] = None) -> dict:
+        """Clic (appui+relâchement) ou appui/relâchement tenu, avec curseur placé si point fourni."""
+        cursor = self.cursor()
+        if any(value is not None for value in (x, y, fx, fy)):
+            px, py = self.point_px(x=x, y=y, fx=fx, fy=fy)
+            cursor = await self.move_to(px, py)
+        if pressed is None:
+            await self.button(button_type, True)
+            await self.button(button_type, False)
+            state = "click"
+        else:
+            await self.button(button_type, bool(pressed))
+            state = "down" if pressed else "up"
+        return {"x": cursor[0] if cursor else None,
+                "y": cursor[1] if cursor else None,
+                "button": int(button_type), "action": state}
+
+    async def long_press(self, *, x=None, y=None, fx=None, fy=None,
+                         duration_ms: int = 800, button_type: int = 0) -> dict:
+        """Appui long : curseur placé, bouton tenu `duration_ms`, relâchement."""
+        px, py = self.point_px(x=x, y=y, fx=fx, fy=fy)
+        cursor = await self.move_to(px, py)
+        await self.button(button_type, True)
+        try:
+            await asyncio.sleep(max(0, int(duration_ms)) / 1000.0)
+        finally:
+            await self.button(button_type, False)
+        return {"x": cursor[0], "y": cursor[1], "ms": int(duration_ms)}
+
+    async def drag(self, x1=None, y1=None, x2=None, y2=None, *,
+                   fx1=None, fy1=None, fx2=None, fy2=None,
+                   duration_ms: int = 600, hold_ms: int = 0,
+                   button_type: int = 0, steps: Optional[int] = None) -> dict:
+        """Glisser bouton tenu entre deux points (pixels ou fractions)."""
+        px1, py1 = self.point_px(x=x1, y=y1, fx=fx1, fy=fy1)
+        px2, py2 = self.point_px(x=x2, y=y2, fx=fx2, fy=fy2)
+        steps = int(steps) if steps else max(1, int(duration_ms / 16))
+        await self.move_to(px1, py1)
+        await self.button(button_type, True)
+        try:
+            if hold_ms:
+                await asyncio.sleep(max(0, int(hold_ms)) / 1000.0)
+            await self._drag_path(px1, py1, px2, py2, duration_ms, steps)
+        finally:
+            await self.button(button_type, False)
+        return {"from": [px1, py1], "to": [px2, py2],
+                "ms": int(duration_ms), "hold_ms": int(hold_ms)}
 
     async def _drag_path(self, x1: float, y1: float, x2: float, y2: float,
                          duration_ms: int, steps: int) -> None:

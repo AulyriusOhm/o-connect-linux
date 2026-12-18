@@ -45,6 +45,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+os.environ["DSP_MIRROR_INPUT"] = "0"
 
 from engine import CastConfigError, DspEngine                      # noqa: E402
 from engine import cast as cast_mod, scp as scp_mod, tl as tl_mod  # noqa: E402
@@ -885,6 +886,77 @@ async def check_kms(engine, phone, events) -> None:
                   for f in sw_frames if f["json"].get("type") == 2),
           "swipe : déplacement type 0 + clic tenu + drag type 2 + relâche",
           str(sw_types))
+
+    # ---- T46 : API contrôle étendue (clic, longpress, drag, texte, miroir)
+    from engine import mirror_input as mi
+    click_down = await engine.kms_click(button_type=2, pressed=True)
+    c_down = await kms_client_expect(ptr_reader, 3)
+    click_up = await engine.kms_click(button_type=2, pressed=False)
+    c_up = await kms_client_expect(ptr_reader, 3)
+    check(click_down["action"] == "down" and click_up["action"] == "up"
+          and c_down["json"] == {"type": 1, "buttonType": 2, "pressed": True}
+          and c_up["json"] == {"type": 1, "buttonType": 2, "pressed": False},
+          "kms_click button 2 pressed true/false -> INJECT type 1 down/up",
+          f"{c_down['json']} / {c_up['json']}")
+
+    lp = await engine.kms_long_press(x=600, y=800, duration_ms=10)
+    lp_down = await kms_client_expect(ptr_reader, 3)
+    lp_up = await kms_client_expect(ptr_reader, 3)
+    check(lp.get("ms") == 10 and lp.get("x") == 600 and lp.get("y") == 800
+          and lp_down["json"] == {"type": 1, "buttonType": 0, "pressed": True}
+          and lp_up["json"] == {"type": 1, "buttonType": 0, "pressed": False},
+          "kms_long_press(x=600,y=800,ms=10) -> clic gauche tenu puis relâché",
+          str(lp))
+
+    drag = await engine.kms_drag(x1=600, y1=800, x2=700, y2=800,
+                                 duration_ms=16, steps=1)
+    dr_down = await kms_client_expect(ptr_reader, 3)
+    dr_move = await kms_client_expect(ptr_reader, 3)
+    dr_up = await kms_client_expect(ptr_reader, 3)
+    check(drag.get("from") == [600.0, 800.0] and drag.get("to") == [700.0, 800.0]
+          and dr_down["json"].get("type") == 1 and dr_down["json"].get("pressed") is True
+          and dr_move["json"].get("type") == 2
+          and int(dr_move["json"].get("deltaX", 0)) > 0
+          and dr_up["json"].get("type") == 1 and dr_up["json"].get("pressed") is False,
+          "kms_drag -> click down + INJECT type 2 (drag) + click up",
+          f"{dr_down['json']} {dr_move['json']} {dr_up['json']}")
+
+    mv_rel = await engine.kms_move(dx=20, dy=0)
+    mr = await kms_client_expect(ptr_reader, 3)
+    mv_drag = await engine.kms_move(dx=20, dy=0, drag=True)
+    md = await kms_client_expect(ptr_reader, 3)
+    check(mv_rel["delta"]["type"] == 0 and mv_rel["delta"]["deltaX"] == 10
+          and mv_drag["delta"]["type"] == 2 and mv_drag["delta"]["deltaX"] == 10,
+          "kms_move relatif type 0 (fond) et type 2 (drag=True)",
+          f"{mv_rel['delta']} / {mv_drag['delta']}")
+
+    auto_commit = await engine.kms_input_text("café", mode="auto")
+    ok_ac = await wait_for(lambda: any(
+        topic == "Oplus_Cast" and payload.get("key") == "key_events"
+        and json.loads(payload.get("value") or "{}").get("msg_body") == "café"
+        for topic, payload, _ in phone.databus), 2)
+    check(auto_commit.get("mode") == "commit" and auto_commit.get("recipients") == 1
+          and ok_ac,
+          "kms_input_text('café') : non encodable VK -> IME key_events commitText",
+          str(auto_commit))
+
+    mapper = mi.MirrorInputMapper(1272, 2772)
+    fx, fy = mapper.fraction(200, 400, 1000, 2000)
+    px, py = mapper.point(200, 400, 1000, 2000)
+    check(abs(fx - 0.2) < 1e-9 and abs(fy - 0.2) < 1e-9
+          and abs(px - 254.4) < 1e-6 and abs(py - 554.4) < 1e-6
+          and mapper.buttons_from_mask((1 << 8) | (1 << 10)) == (True, False, True)
+          and mi.keysym_event(0x61) == ("text", "a")
+          and mi.keysym_event(0x41) == ("text", "A")
+          and mi.keysym_event(0xFF0D) == ("key", "enter")
+          and mi.keysym_event(0xFF51) == ("key", "left")
+          and mi.keysym_event(0xFFE1) == ("mod", "shift")
+          and mi.keysym_event(0x1008FF12) is None
+          and mapper.key_edges(bytes([0x01, 0x02]) + bytes(30),
+                               bytes([0x03, 0x01]) + bytes(30))
+          == [(1, True), (8, True), (9, False)],
+          "mirror_input : géométrie fenêtre->téléphone, boutons X11, keysyms, "
+          "arêtes clavier", f"fx={fx} px={px}")
 
     # ---- trames entrantes tél→PC : MOVE_IN (2), CAST_APP_MESSAGE (7)
     await kms_client_send(ptr_writer, 2, {"pctX": 0.25, "pctY": 0.75}, sequence=2)

@@ -1,0 +1,205 @@
+# Contrôle PC → téléphone 17.x depuis la fenêtre miroir (T46)
+
+Statut : **implémenté et testé hors téléphone** (branche
+`plasma/swarm-kms-t28-sw-kms-t28`). Aucun adb ni pile réelle lancés par l'agent ;
+la validation réelle reste à faire avec le téléphone branché (procédure §6).
+
+Périmètre : `src/dsp-service/engine/kms.py` (API de contrôle),
+`src/dsp-service/engine/mirror_input.py` (capture X11 de la fenêtre miroir),
+`src/dsp-service/engine/__init__.py` (câblage + ordonnancement),
+`src/dsp-service/ipc/routes.py` + `src/dsp-service/main.py` (12 routes IPC),
+`src/dsp-service/selftest.py` et `engine/selftest.py` (preuves).
+Aucune route ni événement existant supprimé ; `EVENTS` reste à 13 entrées.
+
+---
+
+## 1. Reverse du canal PC → tél 17.x (rappel vérifié OPSynergy 17.20.11)
+
+Les preuves détaillées sont dans `docs/KMS-PROTO.md` (§1–§7) ; ce qu'il faut
+retenir pour le contrôle depuis le miroir :
+
+* **Deux sockets TCP**, même trame `0xAB12` (24 octets, gros-boutiste), le PC
+  écoute et le téléphone est **client** :
+  * **cast / clavier** (`port 36931`, armé par `Oplus_Cast`/`input_service`
+    `CastMessage 61`) : `CastSocketInputHost` →
+    `CastHandlePcInject.handlePcInputMessage` n'accepte que `type` **3 / 7 / 8**
+    (touches VK, modificateur Mac, caps Mac). **Pas de tactile** ici.
+  * **pointeur KMS** (`port 36932`, armé par `Oplus_KeyMouseLink`/
+    `kms_ability_sync` `KmsLinkSync`) : `KmsInputManager` →
+    `KmsHandlePcInject` accepte `INJECT type` **0/1/2/3/4/5/7/8/9** et l'événement
+    **2 `MOVE_IN_REQ`** (`{"pctX":…,"pctY":…}` en fractions 0..1). C'est le seul
+    canal tactile : tap, glisser, appui long, molette, pincement, 3 doigts.
+* **Coordonnées** : `MOVE_IN` est en fractions de l'écran téléphone
+  (`1272×2772` par défaut, `density 3.5`) ; `adjustMoveInPosition` épingle
+  l'axe perpendiculaire à l'arête après le `SYN_INFO arrange direction=3`
+  (`y = 13`), le reste du trajet se fait en relatif (`type 0`, `delta = px /
+  gain`). `gain` mesuré ~2.0 en live (`DSP_KMS_MOUSE_GAIN`, surchargeable).
+* **Clic** : `INJECT type 1 {"buttonType":0|1|2,"pressed":true|false}`
+  (0 gauche, 1 droit, 2 milieu). Un tap = `MOVE_IN` + relatif `type 0` + down/up.
+  Un glisser tenu utilise `type 2` (`MOUSE_DRAG`) entre down et up.
+* **Clavier** : `INJECT type 3 {"type":3,"keyCode":<VK Windows>,"platform":2,
+  "pressed":true|false,"modifier":0}` (le canal cast accepte en plus
+  `displayId`). Touches Android pures (`recents`/3 doigts) via `type 9`.
+* **Texte** : deux chemins selon le contenu :
+  * ASCII encodable VK : touches `INJECT type 3` (comme le clavier physique) ;
+  * texte libre / accents / IME : databus `Oplus_Cast` clé `key_events`
+    (`CastMessage` `msg_type=23`, `msg_body=<texte>`) →
+    `InputServiceManager.execute(23)` → `CastInputService.commitText`.
+* **Chiffrement** : optionnel, validé par `randomPwd` + `testData` dans
+  l'armement ; `INJECT`, `MOVE_IN`, `CAST_APP_MESSAGE` passent alors avec
+  `flags & 1` (AES-128-GCM, clé SHA-256(pwd)[:16], IV 12 préfixé, tag 16).
+
+Le produit officiel Windows pilote depuis **sa fenêtre de cast native** (pas
+depuis le renderer Electron : la vue `/screen` 16.0.33 est un panneau de
+contrôle sans `<video>`). Côté Linux, la fenêtre miroir 17.x est la fenêtre X11
+créée par `glimagesink` (`OpenGL renderer`) ; T45 peut la remplacer par un
+conteneur Gtk (`O+ Connect mirror`) ou réutiliser `Lecteur vidéo`.
+
+---
+
+## 2. API moteur ajoutée (`KmsInputServer` / `DspEngine`)
+
+`KmsInputServer` (inchangé sur les trames existantes) expose en plus :
+
+| méthode | effet |
+|---|---|
+| `point_px(x,y,fx,fy)` | convertit pixels ou fractions 0..1 en pixels téléphone clampés |
+| `button(button_type, pressed)` | `INJECT type 1` down/up |
+| `click(x/y/fx/fy, button_type, pressed=None)` | place le curseur si un point est fourni, puis clic complet ou appui/relâchement tenu |
+| `long_press(x/y/fx/fy, duration_ms, button_type)` | curseur + bouton tenu + relâche |
+| `drag(x1,y1,x2,y2, duration_ms, hold_ms, button_type, steps)` | curseur + bouton tenu + `type 2` + relâche |
+| `move_by(dx,dy, drag=False)` | relatif `type 0`, ou `type 2` si `drag=True` |
+| `move_to(x,y, drag=False)` | ancre `MOVE_IN` si besoin puis relatif |
+
+`DspEngine` expose : `kms_point`, `kms_move`, `kms_click`, `kms_tap`,
+`kms_swipe`, `kms_scroll`, `kms_drag`, `kms_long_press`, `kms_pinch`,
+`kms_three_finger`, `kms_key`, `kms_input_text(text, mode="auto"|"keys"|"commit")`.
+
+`kms_input_text` :
+* `keys` : `INJECT type 3` (échoue en `KmsDialectError` si un caractère sort du
+  jeu VK) ;
+* `commit` : publie `Oplus_Cast`/`key_events` (dispatch 23 ; exige une session
+  databus ouverte, sinon `KmsNotConnected`) ;
+* `auto` : `keys` si tout le texte est encodable VK et qu'un canal KMS est
+  connecté, sinon `commit`.
+
+---
+
+## 3. Routes IPC dsp-service (`/tmp/oplus-dsp-ipc`)
+
+Toutes les routes acceptent `POST` JSON ou `GET ?scope=1&params=<base64(JSON)>`
+(comme les autres routes dspipc) et répondent `{status, data, msg}`.
+Erreurs : `400` paramètres/dialecte (`KmsDialectError`), `501` canal KMS non
+connecté (`KmsNotConnected`) ou moteur sans KMS, `404` route inconnue.
+
+| route | params | effet / réponse |
+|---|---|---|
+| `GET /kms_status` | — | état `KmsInputServer.state()` : `cast`/`pointer` (connected, peer, rx, tx, rx_types…), `port`, `pointer_port`, `codec`, `cursor`, `gain`, `display_id`, `events` |
+| `POST /kms_move` | `{"fx":0.5,"fy":0.5}` ou `{"x":636,"y":1386}`, ou `{"dx":20,"dy":-10}` (+ `"drag":true`) | place le curseur (absolu) ou déplacement relatif (`type 0`, ou `type 2` si `drag`) ; réponse `{x,y,cursor}` ou `{cursor,delta}` |
+| `POST /kms_click` | `{"fx":0.5,"fy":0.5,"button":0,"pressed":true}` ; `pressed` omis = clic complet ; `button` 0/1/2 | clic / appui / relâchement ; réponse `{x,y,button,action}` |
+| `POST /kms_tap` | `{"fx":…,"fy":…}` ou `{"x":…,"y":…}` (+ `"display_id"`) | tap complet (ancre + clic gauche) ; réponse `{x,y,display_id}` |
+| `POST /kms_swipe` | `{"fx1":…,"fy1":…,"fx2":…,"fy2":…,"ms":250}` ou pixels `x1/y1/x2/y2` | glisser tenu entre deux points ; réponse `{from,to,ms}` |
+| `POST /kms_scroll` | `{"dx":0,"dy":-30,"continuous":false,"scrollPhase":2,"momentumPhase":0}` | molette `INJECT type 5` (dy négatif = descend) |
+| `POST /kms_drag` | `{"fx1":…,"fy1":…,"fx2":…,"fy2":…,"ms":600,"hold_ms":400,"button":0}` | glisser bouton tenu avec maintien initial |
+| `POST /kms_long_press` | `{"fx":…,"fy":…,"ms":800,"button":0}` | appui long |
+| `POST /kms_pinch` | `{"magnification":1.5,"steps":5,"fx":0.5,"fy":0.5,"gap_ms":80}` | pincement 2 doigts `type 4` (place le curseur d'abord si point fourni) |
+| `POST /kms_three_finger` | `{"action":"home"\|"recents"\|"back","ms":200}` | geste 3 doigts `type 9` |
+| `POST /kms_key` | `{"name":"enter"}` / `{"key":"back"}` / `{"keycode":"0x24"}` (+ `"pressed"`, `"modifier"`, `"display_id"`, `"platform"`) | `INJECT type 3` ; `pressed` omis = down+up ; `recents`/`app_switch` → geste 3 doigts `recents` ; réponse `{key,keyCode,pressed}` |
+| `POST /kms_text` | `{"text":"bonjour","mode":"auto"\|"keys"\|"commit","gap":0,"device_id":null}` | texte : `mode` voir §2 ; réponse `{text,mode,keys}` ou `{text,mode,recipients}` |
+
+Exemples :
+
+```bash
+IPC=/tmp/oplus-dsp-ipc
+curl -s --unix-socket "$IPC" http://localhost/kms_status | jq '{cast:.data.cast.connected,pointer:.data.pointer.connected}'
+curl -s --unix-socket "$IPC" -XPOST http://localhost/kms_click -d '{"fx":0.5,"fy":0.5}'
+curl -s --unix-socket "$IPC" -XPOST http://localhost/kms_swipe -d '{"fx1":0.5,"fy1":0.9,"fx2":0.5,"fy2":0.3,"ms":250}'
+curl -s --unix-socket "$IPC" -XPOST http://localhost/kms_key   -d '{"name":"back"}'
+curl -s --unix-socket "$IPC" -XPOST http://localhost/kms_text  -d '{"text":"bonjour"}'
+```
+
+Ces routes appellent le même `KmsInputServer` que l'armement T28 : elles ne
+ré-arment pas les sockets et ne ré-émettent jamais `cast_ability_sync`/`input_service`
+(correctif B15 respecté).
+
+---
+
+## 4. Capture des événements de la fenêtre miroir
+
+`src/dsp-service/engine/mirror_input.py` ajoute `X11MirrorCapture`, démarré
+automatiquement par `DspEngine.start()` quand un display est joignable
+(`DISPLAY`) et que `DSP_MIRROR_INPUT` n'est pas à `0` (mettre
+`DSP_MIRROR_INPUT=0` pour désactiver, y compris en tests).
+
+* **Découverte** : toutes les 0.5 s, parcourt les fenêtres X11 visibles et
+  retient la plus grande dont le titre correspond à
+  `DSP_MIRROR_INPUT_TITLE` (défaut
+  `(OpenGL renderer|O\+ Connect mirror|Lecteur vidéo)`). Si T45 renomme la
+  fenêtre, il suffit de poser cette variable ; `DSP_MIRROR_INPUT_XID`
+  (`0x…` ou décimal) force un XID précis.
+* **Sans modifier la fenêtre** : aucune modification de `glimagesink` ni de
+  T45 ; le capteur interroge X11 (`XQueryPointer`, `XQueryKeymap`,
+  `XGetInputFocus`, `XGetGeometry`/`XTranslateCoordinates`) et n'agit que si la
+  fenêtre est visible. Il ne bloque pas le rendu vidéo.
+* **Souris** : `XQueryPointer` (60 Hz par défaut, `DSP_MIRROR_INPUT_FPS`) →
+  position relative à la fenêtre → fractions `fx/fy` → `/kms_move` ; passages
+  bouton gauche/droit/milieu → `/kms_click` down/up ; déplacement bouton gauche
+  tenu → `drag=true` (`INJECT type 2`). La molette utilise une saisie passive
+  X11 des boutons 4/5 sur la fenêtre (`dy = ±30`).
+* **Clavier** : uniquement quand la fenêtre miroir (ou un enfant) a le focus
+  X11 ; les changements de `XQueryKeymap` sont différenciés en appuis/relâches ;
+  `XkbKeycodeToKeysym` (niveau Shift) donne soit un caractère (`a`, `A`, `é`…)
+  → `/kms_text` en mode `commit` (fidèle à la casse/accents), soit une touche
+  spéciale (`enter`, `tab`, `backspace`, `escape`, `delete`, flèches,
+  `home/end/pageup/pagedown`) → `/kms_key` down/up. Un fallback VK est tenté si
+  la session databus n'est pas disponible pour un caractère.
+* **Ordonnancement** : les événements du thread X11 sont poussés dans une
+  `asyncio.Queue` (256 max) et consommés séquentiellement par un worker du
+  moteur, pour qu'un `press` ne double pas un `move` en cours.
+
+Limites connues de la capture physique (hors routes qui restent complètes) :
+les raccourcis Ctrl/Alt ne sont pas synthétisés (le texte est commité, les
+modificateurs seuls sont ignorés), la répétition automatique d'une touche tenue
+n'est pas générée, et la molette dépend de la saisie X11 passive (à vérifier
+en réel ; `/kms_scroll` reste disponible pour un appel direct).
+
+---
+
+## 5. Tests
+
+* `python3 src/dsp-service/engine/selftest.py` : **252/252 OK** (+6 T46) —
+  `kms_click` bouton 2 down/up, `kms_long_press`, `kms_drag` (type 1/2/1),
+  `kms_move` relatif type 0 vs `drag=True` type 2, `kms_input_text("café")`
+  → `key_events` commitText, et `mirror_input` pur (fractions/pixels, masque
+  boutons X11, keysyms texte/spécial/mod, arêtes clavier).
+* `python3 src/dsp-service/selftest.py` : **156/156 OK** (+20 T46) — 56 routes
+  au contrat (44 + 12 KMS), toutes les routes `/kms_*` via HTTP Unix (params
+  fractions/pixels/hex, `mode=commit`, 400 paramètres, 501 canal déconnecté,
+  404 inconnue).
+* Suites inchangées à relancer dans la même passe : `selftest_filetransfer.py`,
+  `cast-service/ipc/selftest.py`, `cast-service/odmf/selftest.py`,
+  `cast-service/selftest_e2e.py`, `rc-service/selftest.py`,
+  `harness/shims/neon-bridge/selftest.js`.
+
+---
+
+## 6. Validation réelle à faire (téléphone branché, @lead)
+
+1. Lancer la pile (`./scripts/run-lan.sh` ou équivalent), connecter le tél
+   17.x, ouvrir le miroir (tél→PC ou `/start_mirror`) et vérifier
+   `[mirror-input] fenêtre miroir attachée xid=…` dans `dsp-service.log`
+   (sinon `xwininfo -root -tree` pour le titre et poser
+   `DSP_MIRROR_INPUT_TITLE`/`DSP_MIRROR_INPUT_XID`).
+2. Depuis la fenêtre miroir : clic simple (doit ouvrir l'app visée), glisser
+   (défilement), clavier (champ texte), texte accentué (`é` → `key_events`),
+   clic droit/milieu et molette. Vérifier aussi les routes directes avec `curl
+   --unix-socket /tmp/oplus-dsp-ipc` (§3) : `kms_status` doit montrer
+   `cast.connected=true`, `pointer.connected=true`.
+3. Si le pointeur dérive : calibrer `DSP_KMS_MOUSE_GAIN` (défaut 2.0 ; mesuré
+   à 3.5 sur un run 17.7.30), ou re-ancrer avec `/kms_move {"fx":0.5,"fy":0.5}`.
+   Si le tactile tombe sur une arête, vérifier que l'armement KMS pointeur a
+   bien envoyé `SYN_INFO arrange direction=3` (le hello pointeur T43).
+4. Si la fenêtre miroir est déplacée/redimensionnée : la capture relit sa
+   géométrie toutes les 0.5 s ; un déplacement < 0.5 s peut décaler un clic.
+5. Vérifier au passage la non-régression T44 (miroir vidéo seule) et T45
+   (taille/ratio) — la capture ne touche pas au pipeline GStreamer.

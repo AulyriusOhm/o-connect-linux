@@ -390,7 +390,7 @@ Sources : `/home/user/Documents/perso/developpement/oconnect_emulator/apks17/`
 
 ## 8. Tests (`src/dsp-service/engine/selftest.py`, section « KMS (T28) »)
 
-Section KMS mise à jour T43 ; total moteur **233/233** (222 avant T43, +11) :
+Section KMS mise à jour T43 et étendue T46 ; total moteur **252/252** (233 à T43, +6 T46 et +13 T44/T37) :
 
 * armement `input_service` (CastMessage 61, `kms_socket_port/local_ip/
   display_id/event_type`) et `kms_ability_sync` (KmsMessage snake_case 5
@@ -420,9 +420,20 @@ Section KMS mise à jour T43 ; total moteur **233/233** (222 avant T43, +11) :
   5), pointeur : hello clair (resolution+arrange), `MOVE_IN` chiffré,
   `INJECT` relatif type 0 chiffré.
 
-Autres suites (inchangées par T43) : `selftest.py` dsp 136/136,
+Autres suites (inchangées par T43) : `selftest.py` dsp **156/156** (T46),
 `selftest_filetransfer.py` 96/96, `cast-service/ipc/selftest.py` 52/52,
 `cast-service/selftest_e2e.py` 47/47 (`source scripts/oc_gst_env.sh`).
 
 `src/dsp-service/selftest.py` — 1 check : `on_event("kms")` relayé sur
 `onLogBroadcast`.
+
+## 9. API de contrôle et capture de la fenêtre miroir (T46)
+
+Les routes IPC `/kms_*` (`kms_move`, `kms_click`, `kms_tap`, `kms_swipe`,
+`kms_scroll`, `kms_drag`, `kms_long_press`, `kms_pinch`, `kms_three_finger`,
+`kms_key`, `kms_text`, `kms_status`) et la capture X11 de la fenêtre miroir
+(`src/dsp-service/engine/mirror_input.py`, activée par `DSP_MIRROR_INPUT=1` si
+un `DISPLAY` existe) sont décrits dans [`docs/CONTROLE-PC-TEL-17.md`](CONTROLE-PC-TEL-17.md).
+L'armement et le format des trames restent ceux des §1–§7 ; T46 ajoute
+`INJECT type 1` (clic/appui), `type 2` (glisser), `long_press`/`drag`, le texte
+`mode=commit` (`key_events`) et les conversions fractions/pixels.

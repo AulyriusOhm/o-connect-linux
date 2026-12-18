@@ -38,6 +38,7 @@ os.environ["DSP_DEVICE_ID"] = "9f0928687f48"
 os.environ["DSP_LOCAL_IP"] = "192.0.2.10"
 os.environ["DSP_DEVICE_MODEL"] = "Linux"
 os.environ["DSP_VERSIONCODE"] = "1710010"
+os.environ["DSP_MIRROR_INPUT"] = "0"
 
 from ipc.events import EVENTS, EventBus                         # noqa: E402
 from ipc.http_server import UnixHttpServer, decode_params        # noqa: E402
@@ -63,6 +64,9 @@ EXPECTED_ENDPOINTS = {
     "enable_senseless_discovery", "get_qr_info", "get_usb_device_list",
     "check_local_network_permission", "update_senseless_toggle_status",
     "statistics_record_raw", "logout", "login_and_get_user_info",
+    "kms_status", "kms_move", "kms_click", "kms_tap", "kms_swipe",
+    "kms_scroll", "kms_drag", "kms_long_press", "kms_pinch",
+    "kms_three_finger", "kms_key", "kms_text",
 }
 
 RESULTS: list[tuple[bool, str, str]] = []
@@ -123,6 +127,8 @@ class FakeEngine:
         self.push_calls: list[dict] = []
         self.accept_calls: list[dict] = []
         self.reject_calls: list[dict] = []
+        self.kms_calls: list[tuple[str, dict]] = []
+        self.kms_disconnected = False
 
     async def start(self) -> None:
         self.started = True
@@ -205,6 +211,89 @@ class FakeEngine:
                 "fileServerPort": file_server_port,
                 "sessionCode": kwargs.get("session_code", ""),
                 "files": files}
+
+    def kms_state(self) -> dict:
+        return {"cast": {"connected": True, "peer": "192.0.2.20:41000"},
+                "pointer": {"connected": not self.kms_disconnected},
+                "port": 36931, "pointer_port": 36932, "codec": "plaintext",
+                "cursor": None, "gain": 2.0, "display_id": -1,
+                "width": 1272, "height": 2772}
+
+    def _kms_fake(self, name: str, **kwargs):
+        if self.kms_disconnected and name != "kms_point":
+            from engine.kms import KmsNotConnected
+            raise KmsNotConnected("canal KMS non connecté")
+        self.kms_calls.append((name, kwargs))
+        if name == "kms_point":
+            if kwargs.get("fx") is not None:
+                return float(kwargs["fx"]) * 1272, float(kwargs["fy"]) * 2772
+            return float(kwargs["x"]), float(kwargs["y"])
+        if name == "kms_move":
+            return {"cursor": [636.0, 1386.0], "x": 636.0, "y": 1386.0}
+        if name == "kms_click":
+            return {"button": kwargs.get("button_type", 0),
+                    "action": "click" if kwargs.get("pressed") is None else "down"}
+        if name == "kms_tap":
+            return {"x": kwargs.get("x"), "y": kwargs.get("y")}
+        if name == "kms_swipe":
+            return {"from": [1, 2], "to": [3, 4], "ms": kwargs.get("duration_ms")}
+        if name == "kms_scroll":
+            return {"type": 5, "deltaX": kwargs.get("delta_x", 0),
+                    "deltaY": kwargs.get("delta_y", 0)}
+        if name == "kms_drag":
+            return {"from": [1, 2], "to": [3, 4], "ms": kwargs.get("duration_ms")}
+        if name == "kms_long_press":
+            return {"ms": kwargs.get("duration_ms")}
+        if name == "kms_pinch":
+            return {"magnification": kwargs.get("magnification")}
+        if name == "kms_three_finger":
+            return {"action": kwargs.get("action")}
+        if name == "kms_key":
+            from engine.kms import vk_code
+            return vk_code(kwargs.get("keycode"))
+        if name == "kms_input_text":
+            return {"text": kwargs.get("text"), "mode": kwargs.get("mode"),
+                    "keys": [65]}
+        return {}
+
+    async def kms_move(self, **kwargs):
+        return self._kms_fake("kms_move", **kwargs)
+
+    async def kms_click(self, **kwargs):
+        return self._kms_fake("kms_click", **kwargs)
+
+    async def kms_point(self, x=None, y=None, fx=None, fy=None):
+        return self._kms_fake("kms_point", x=x, y=y, fx=fx, fy=fy)
+
+    async def kms_tap(self, x, y, display_id=None):
+        return self._kms_fake("kms_tap", x=x, y=y, display_id=display_id)
+
+    async def kms_swipe(self, x1, y1, x2, y2, duration_ms=300):
+        return self._kms_fake("kms_swipe", x1=x1, y1=y1, x2=x2, y2=y2,
+                              duration_ms=duration_ms)
+
+    async def kms_scroll(self, delta_x=0, delta_y=0, **kwargs):
+        return self._kms_fake("kms_scroll", delta_x=delta_x, delta_y=delta_y,
+                              **kwargs)
+
+    async def kms_drag(self, **kwargs):
+        return self._kms_fake("kms_drag", **kwargs)
+
+    async def kms_long_press(self, **kwargs):
+        return self._kms_fake("kms_long_press", **kwargs)
+
+    async def kms_pinch(self, magnification=0.6, steps=4, gap_ms=80, **kwargs):
+        return self._kms_fake("kms_pinch", magnification=magnification,
+                              steps=steps, gap_ms=gap_ms, **kwargs)
+
+    async def kms_three_finger(self, action="home", **kwargs):
+        return self._kms_fake("kms_three_finger", action=action, **kwargs)
+
+    async def kms_key(self, keycode, **kwargs):
+        return self._kms_fake("kms_key", keycode=keycode, **kwargs)
+
+    async def kms_input_text(self, text, **kwargs):
+        return self._kms_fake("kms_input_text", text=text, **kwargs)
 
     def emit(self, event: str, body: dict) -> None:
         if self.on_event is not None:
@@ -293,10 +382,10 @@ async def check_http_and_events() -> None:
     await http.start()
 
     check(set(ROUTES) == EXPECTED_ENDPOINTS,
-          "44 endpoints : 42 CONTRATS-DSP §2.1 + surface officielle 16.0.33 "
-          "+ 2 file_transfer (T33)", f"{len(ROUTES)} routes")
-    check(len(ENDPOINTS) == 44 and set(ENDPOINTS) == EXPECTED_ENDPOINTS,
-          "ENDPOINTS == les 44 endpoints (contrat + appels renderer/main + T33)")
+          "56 endpoints : 42 CONTRATS-DSP §2.1 + surface officielle 16.0.33 "
+          "+ 2 file_transfer (T33) + 12 KMS (T46)", f"{len(ROUTES)} routes")
+    check(len(ENDPOINTS) == 56 and set(ENDPOINTS) == EXPECTED_ENDPOINTS,
+          "ENDPOINTS == les 56 endpoints (contrat + appels renderer/main + T33 + T46)")
     check(ALIASES == {"get_channel_local_ip": "get_channel_local_ip_with_device_id"},
           "alias officiel 16.0.33 /get_channel_local_ip accepté")
     check(os.path.exists(IPC_PATH), "socket Unix IPC créée", IPC_PATH)
@@ -848,6 +937,118 @@ async def check_http_and_events() -> None:
         + params_of({"randomid": "r1", "switch": 1, "devices_list": []}))
     check(status == 200 and service.auto_upload["randomid"] == "r1",
           "/auto_upload_log_feedback accepté")
+
+    # --- T46 : routes contrôle PC -> téléphone -----------------------------
+    status, reply = await client.request("/kms_status")
+    check(status == 200 and reply["data"]["cast"]["connected"] is True
+          and reply["data"]["pointer_port"] == 36932,
+          "/kms_status -> état des deux canaux KMS", json.dumps(reply["data"])[:120])
+    status, reply = await client.request(
+        "/kms_move?scope=1&params=" + params_of({"fx": 0.5, "fy": 0.5}))
+    check(status == 200 and reply["data"]["x"] == 636.0
+          and fake.kms_calls[-1][0] == "kms_move"
+          and fake.kms_calls[-1][1]["fx"] == 0.5,
+          "/kms_move {fx,fy} -> point téléphone", json.dumps(reply["data"])[:140])
+    status, reply = await client.request(
+        "/kms_move?scope=1&params=" + params_of({"dx": 20, "dy": -10}))
+    check(status == 200 and fake.kms_calls[-1][1]["dx"] == 20.0
+          and fake.kms_calls[-1][1]["dy"] == -10.0,
+          "/kms_move {dx,dy} -> déplacement relatif")
+    status, reply = await client.request(
+        "/kms_click?scope=1&params=" + params_of(
+            {"fx": 0.25, "fy": 0.75, "button": 1, "pressed": True}))
+    check(status == 200 and reply["data"]["action"] == "down"
+          and fake.kms_calls[-1][1]["button_type"] == 1
+          and fake.kms_calls[-1][1]["pressed"] is True
+          and fake.kms_calls[-1][1]["fx"] == 0.25,
+          "/kms_click {fx,fy,button,pressed} -> clic tenu", json.dumps(reply["data"]))
+    status, reply = await client.request(
+        "/kms_tap?scope=1&params=" + params_of({"fx": 0.5, "fy": 0.5}))
+    check(status == 200 and fake.kms_calls[-1][0] == "kms_tap"
+          and fake.kms_calls[-1][1]["x"] == 636.0
+          and fake.kms_calls[-1][1]["y"] == 1386.0,
+          "/kms_tap {fx,fy} -> tap pixels téléphone", json.dumps(reply["data"]))
+    status, reply = await client.request(
+        "/kms_swipe?scope=1&params=" + params_of(
+            {"fx1": 0.5, "fy1": 0.9, "fx2": 0.5, "fy2": 0.3, "ms": 120}))
+    check(status == 200 and fake.kms_calls[-1][0] == "kms_swipe"
+          and fake.kms_calls[-1][1]["x2"] == 636.0
+          and fake.kms_calls[-1][1]["duration_ms"] == 120,
+          "/kms_swipe {fx1,fy1,fx2,fy2,ms} -> swipe", json.dumps(reply["data"]))
+    status, reply = await client.request(
+        "/kms_scroll?scope=1&params=" + params_of(
+            {"dy": -30, "continuous": False}))
+    check(status == 200 and fake.kms_calls[-1][1]["delta_y"] == -30
+          and fake.kms_calls[-1][1]["continuous"] is False,
+          "/kms_scroll {dy,continuous} -> molette")
+    status, reply = await client.request(
+        "/kms_drag?scope=1&params=" + params_of(
+            {"fx1": 0.2, "fy1": 0.2, "fx2": 0.8, "fy2": 0.8,
+             "ms": 300, "hold_ms": 50}))
+    check(status == 200 and fake.kms_calls[-1][0] == "kms_drag"
+          and fake.kms_calls[-1][1]["fx2"] == 0.8
+          and fake.kms_calls[-1][1]["hold_ms"] == 50,
+          "/kms_drag {fx1,fy1,fx2,fy2,ms,hold_ms} -> glisser tenu")
+    status, reply = await client.request(
+        "/kms_long_press?scope=1&params=" + params_of(
+            {"fx": 0.5, "fy": 0.5, "ms": 900}))
+    check(status == 200 and fake.kms_calls[-1][0] == "kms_long_press"
+          and fake.kms_calls[-1][1]["duration_ms"] == 900,
+          "/kms_long_press {fx,fy,ms} -> appui long")
+    status, reply = await client.request(
+        "/kms_pinch?scope=1&params=" + params_of(
+            {"magnification": 1.5, "steps": 5, "fx": 0.5, "fy": 0.5}))
+    check(status == 200 and fake.kms_calls[-1][0] == "kms_pinch"
+          and fake.kms_calls[-1][1]["magnification"] == 1.5
+          and fake.kms_calls[-1][1]["steps"] == 5,
+          "/kms_pinch {magnification,steps,fx,fy} -> pincement")
+    status, reply = await client.request(
+        "/kms_three_finger?scope=1&params=" + params_of({"action": "recents"}))
+    check(status == 200 and fake.kms_calls[-1][0] == "kms_three_finger"
+          and fake.kms_calls[-1][1]["action"] == "recents",
+          "/kms_three_finger {action} -> geste 3 doigts")
+    status, reply = await client.request(
+        "/kms_key?scope=1&params=" + params_of({"name": "enter"}))
+    check(status == 200 and reply["data"]["keyCode"] == 13
+          and fake.kms_calls[-1][0] == "kms_key"
+          and fake.kms_calls[-1][1]["pressed"] is None,
+          "/kms_key {name:enter} -> VK 13", json.dumps(reply["data"]))
+    status, reply = await client.request(
+        "/kms_key?scope=1&params=" + params_of({"keycode": "0x24"}))
+    check(status == 200 and reply["data"]["keyCode"] == 36,
+          "/kms_key {keycode:0x24} -> VK 36 (hex)")
+    status, reply = await client.request(
+        "/kms_key?scope=1&params=" + params_of({"name": "recents"}))
+    check(status == 200 and fake.kms_calls[-1][0] == "kms_three_finger"
+          and fake.kms_calls[-1][1]["action"] == "recents",
+          "/kms_key {name:recents} -> geste 3 doigts recents")
+    status, reply = await client.request(
+        "/kms_text?scope=1&params=" + params_of(
+            {"text": "bonjour", "mode": "commit", "gap": 0.01}))
+    check(status == 200 and fake.kms_calls[-1][0] == "kms_input_text"
+          and fake.kms_calls[-1][1]["text"] == "bonjour"
+          and fake.kms_calls[-1][1]["mode"] == "commit"
+          and fake.kms_calls[-1][1]["gap"] == 0.01,
+          "/kms_text {text,mode,gap} -> texte", json.dumps(reply["data"]))
+    status, reply = await client.request(
+        "/kms_text?scope=1&params=" + params_of({"text": ""}))
+    check(status == 400, "/kms_text sans texte -> HTTP 400")
+    status, reply = await client.request(
+        "/kms_move?scope=1&params=" + params_of({}))
+    check(status == 400, "/kms_move sans coordonnées -> HTTP 400")
+    status, reply = await client.request(
+        "/kms_click?scope=1&params=" + params_of({"button": 9, "pressed": 1}))
+    check(status == 200 and fake.kms_calls[-1][1]["button_type"] == 9,
+          "/kms_click transmet button au moteur (validation dialecte côté moteur)")
+    fake.kms_disconnected = True
+    status, reply = await client.request(
+        "/kms_tap?scope=1&params=" + params_of({"x": 10, "y": 10}))
+    check(status == 501 and "KMS" in (reply.get("msg") or ""),
+          "/kms_tap sans lien pointeur -> HTTP 501", reply.get("msg"))
+    fake.kms_disconnected = False
+    status, reply = await client.request(
+        "/kms_point_absent?scope=1&params=" + params_of({}))
+    check(status == 404, "route KMS inconnue -> HTTP 404")
 
     for name in ("notify_process_restart", "ui_process_exit",
                  "cleanup_committed_backup", "prepare_app_update", "commit_app_update"):

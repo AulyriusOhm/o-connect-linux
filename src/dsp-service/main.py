@@ -774,6 +774,226 @@ class DspService:
         except FileTransferError as exc:
             raise HttpError(502, str(exc)) from None
 
+    # --- contrôle PC -> téléphone (T46) ------------------------------------
+    @staticmethod
+    def _kms_float(params: dict, *names: str, default=None):
+        raw = next((params[n] for n in names if params.get(n) is not None), default)
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"{names[0]} invalide: {raw!r}") from None
+
+    @staticmethod
+    def _kms_int(params: dict, *names: str, default=None):
+        raw = next((params[n] for n in names if params.get(n) is not None), default)
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"{names[0]} invalide: {raw!r}") from None
+
+    @staticmethod
+    def _kms_bool(params: dict, *names: str, default=None):
+        raw = next((params[n] for n in names if params.get(n) is not None), default)
+        if raw is None or isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        text = str(raw).strip().lower()
+        if text in ("1", "true", "yes", "on", "down", "pressed"):
+            return True
+        if text in ("0", "false", "no", "off", "up", "released"):
+            return False
+        raise HttpError(400, f"{names[0]} invalide: {raw!r}")
+
+    @staticmethod
+    def _kms_xy(params: dict) -> dict:
+        return {name: params.get(name)
+                for name in ("x", "y", "fx", "fy", "x1", "y1", "x2", "y2",
+                             "fx1", "fy1", "fx2", "fy2")
+                if params.get(name) is not None}
+
+    async def _kms_call(self, method: str, *args, **kwargs):
+        func = getattr(self.engine, method, None)
+        if func is None:
+            raise HttpError(501, f"moteur sans {method} (KMS indisponible)")
+        try:
+            result = func(*args, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:                              # noqa: BLE001
+            try:
+                from engine.kms import KmsError, KmsNotConnected
+            except ImportError:
+                raise
+            if isinstance(exc, KmsNotConnected):
+                raise HttpError(501, str(exc)) from None
+            if isinstance(exc, KmsError):
+                raise HttpError(400, str(exc)) from None
+            if isinstance(exc, (TypeError, ValueError)):
+                raise HttpError(400, str(exc)) from None
+            raise
+        self.log(f"/{method} -> {json.dumps(result, default=str)[:160]}")
+        return result if result is not None else {}
+
+    def kms_status(self) -> dict:
+        func = getattr(self.engine, "kms_state", None)
+        if func is None:
+            raise HttpError(501, "moteur sans KMS")
+        state = func()
+        self.log(f"/kms_status cast={((state or {}).get('cast') or {}).get('connected')} "
+                 f"pointer={((state or {}).get('pointer') or {}).get('connected')}")
+        return state if isinstance(state, dict) else {}
+
+    async def kms_move(self, params: dict) -> dict:
+        coords = self._kms_xy(params)
+        dx = self._kms_float(params, "dx", "delta_x", "deltaX")
+        dy = self._kms_float(params, "dy", "delta_y", "deltaY")
+        if dx is None and dy is None and not coords:
+            raise HttpError(400, "coordonnées requises : x/y, fx/fy ou dx/dy")
+        drag = self._kms_bool(params, "drag", default=False)
+        return await self._kms_call("kms_move", dx=dx, dy=dy, drag=drag, **coords)
+
+    async def kms_click(self, params: dict) -> dict:
+        coords = self._kms_xy(params)
+        button = self._kms_int(params, "button", "button_type", "buttonType", default=0)
+        pressed = self._kms_bool(params, "pressed", "down")
+        return await self._kms_call("kms_click", button_type=button,
+                                    pressed=pressed, **coords)
+
+    async def kms_tap(self, params: dict) -> dict:
+        coords = self._kms_xy(params)
+        if not coords:
+            raise HttpError(400, "coordonnées requises : x/y ou fx/fy")
+        x, y = self._kms_float(params, "x"), self._kms_float(params, "y")
+        fx, fy = self._kms_float(params, "fx"), self._kms_float(params, "fy")
+        if x is None and y is None and fx is None and fy is None:
+            raise HttpError(400, "coordonnées requises : x/y ou fx/fy")
+        point = await self._kms_call("kms_point", x=x, y=y, fx=fx, fy=fy)
+        display_id = self._kms_int(params, "display_id", "displayId")
+        return await self._kms_call("kms_tap", point[0], point[1], display_id)
+
+    async def kms_swipe(self, params: dict) -> dict:
+        coords = self._kms_xy(params)
+        if len(coords) < 4:
+            raise HttpError(400, "swipe exige x1/y1/x2/y2 ou fx1/fy1/fx2/fy2")
+        duration = self._kms_int(params, "duration_ms", "ms", "duration", default=300)
+        a = await self._kms_call("kms_point",
+                                 x=self._kms_float(params, "x1"),
+                                 y=self._kms_float(params, "y1"),
+                                 fx=self._kms_float(params, "fx1"),
+                                 fy=self._kms_float(params, "fy1"))
+        b = await self._kms_call("kms_point",
+                                 x=self._kms_float(params, "x2"),
+                                 y=self._kms_float(params, "y2"),
+                                 fx=self._kms_float(params, "fx2"),
+                                 fy=self._kms_float(params, "fy2"))
+        return await self._kms_call("kms_swipe", a[0], a[1], b[0], b[1],
+                                    duration_ms=duration)
+
+    async def kms_scroll(self, params: dict) -> dict:
+        dx = self._kms_int(params, "dx", "delta_x", "deltaX", default=0)
+        dy = self._kms_int(params, "dy", "delta_y", "deltaY", default=0)
+        kwargs: dict[str, Any] = {}
+        if params.get("platform") is not None:
+            kwargs["platform"] = self._kms_int(params, "platform", default=2)
+        continuous = self._kms_bool(params, "continuous", "isContinuous")
+        if continuous is not None:
+            kwargs["continuous"] = continuous
+        if params.get("scroll_phase") is not None or params.get("scrollPhase") is not None:
+            kwargs["scroll_phase"] = self._kms_int(params, "scroll_phase", "scrollPhase")
+        if params.get("momentum_phase") is not None or params.get("momentumPhase") is not None:
+            kwargs["momentum_phase"] = self._kms_int(params, "momentum_phase", "momentumPhase")
+        return await self._kms_call("kms_scroll", dx, dy, **kwargs)
+
+    async def kms_drag(self, params: dict) -> dict:
+        coords = self._kms_xy(params)
+        if len(coords) < 4:
+            raise HttpError(400, "drag exige x1/y1/x2/y2 ou fx1/fy1/fx2/fy2")
+        duration = self._kms_int(params, "duration_ms", "ms", "duration", default=600)
+        hold = self._kms_int(params, "hold_ms", "hold", default=0)
+        button = self._kms_int(params, "button", "button_type", "buttonType", default=0)
+        steps = self._kms_int(params, "steps")
+        return await self._kms_call("kms_drag",
+                                    x1=self._kms_float(params, "x1"),
+                                    y1=self._kms_float(params, "y1"),
+                                    x2=self._kms_float(params, "x2"),
+                                    y2=self._kms_float(params, "y2"),
+                                    fx1=self._kms_float(params, "fx1"),
+                                    fy1=self._kms_float(params, "fy1"),
+                                    fx2=self._kms_float(params, "fx2"),
+                                    fy2=self._kms_float(params, "fy2"),
+                                    duration_ms=duration, hold_ms=hold,
+                                    button_type=button, steps=steps)
+
+    async def kms_long_press(self, params: dict) -> dict:
+        coords = self._kms_xy(params)
+        if not coords:
+            raise HttpError(400, "coordonnées requises : x/y ou fx/fy")
+        duration = self._kms_int(params, "duration_ms", "ms", "duration", default=800)
+        button = self._kms_int(params, "button", "button_type", "buttonType", default=0)
+        return await self._kms_call("kms_long_press",
+                                    x=self._kms_float(params, "x"),
+                                    y=self._kms_float(params, "y"),
+                                    fx=self._kms_float(params, "fx"),
+                                    fy=self._kms_float(params, "fy"),
+                                    duration_ms=duration, button_type=button)
+
+    async def kms_pinch(self, params: dict) -> dict:
+        magnification = self._kms_float(params, "magnification", "scale", default=0.6)
+        steps = self._kms_int(params, "steps", default=4)
+        gap = self._kms_int(params, "gap_ms", "gap", default=80)
+        return await self._kms_call("kms_pinch", magnification=magnification,
+                                    steps=steps, gap_ms=gap,
+                                    **self._kms_xy(params))
+
+    async def kms_three_finger(self, params: dict) -> dict:
+        action = str(params.get("action") or params.get("name") or "home").lower()
+        duration = self._kms_int(params, "duration_ms", "ms", default=200)
+        steps = self._kms_int(params, "steps", default=11)
+        return await self._kms_call("kms_three_finger", action=action,
+                                    duration_ms=duration, steps=steps)
+
+    async def kms_key(self, params: dict) -> dict:
+        raw = next((params[name] for name in ("name", "key", "keycode", "code")
+                    if params.get(name) is not None), None)
+        if raw is None:
+            raise HttpError(400, "touche requise : name, key ou keycode")
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if stripped.lower() in ("recents", "app_switch"):
+                return await self._kms_call("kms_three_finger", action="recents")
+            if stripped.lower().startswith("0x"):
+                try:
+                    raw = int(stripped, 16)
+                except ValueError:
+                    raise HttpError(400, f"keycode invalide: {raw!r}") from None
+            elif stripped.isdigit():
+                raw = int(stripped)
+        pressed = self._kms_bool(params, "pressed", "down")
+        modifier = self._kms_int(params, "modifier", default=0)
+        display_id = self._kms_int(params, "display_id", "displayId")
+        platform = self._kms_int(params, "platform", default=2)
+        code = await self._kms_call("kms_key", raw, pressed=pressed,
+                                    modifier=modifier, display_id=display_id,
+                                    platform=platform)
+        return {"key": str(raw), "keyCode": int(code), "pressed": pressed}
+
+    async def kms_text(self, params: dict) -> dict:
+        text = params.get("text")
+        if not isinstance(text, str) or text == "":
+            raise HttpError(400, "text requis (chaîne non vide)")
+        mode = str(params.get("mode") or "auto")
+        gap = self._kms_float(params, "gap", default=0.0)
+        display_id = self._kms_int(params, "display_id", "displayId")
+        device_id = params.get("device_id")
+        return await self._kms_call("kms_input_text", text, mode=mode, gap=gap,
+                                    display_id=display_id,
+                                    device_id=str(device_id) if device_id else None)
+
     def set_websocket_status(self, params: Any) -> dict:
         self.websocket_status = params
         if isinstance(params, dict):

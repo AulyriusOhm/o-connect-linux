@@ -106,7 +106,7 @@ import subprocess
 from typing import Callable, Optional
 
 from . import cast as cast_mod
-from . import epi, filehttp, filetransfer, kms, scp, sdp, synergy, wfd
+from . import epi, filehttp, filetransfer, kms, mirror_input, scp, sdp, synergy, wfd
 from .cast import CastConfigError
 
 __all__ = ["DspEngine", "CastConfigError", "switch_status"]
@@ -215,6 +215,13 @@ class DspEngine:
                             "kms": None, "kms_pointer": None,
                             "file_http": None}
         self._kms_tasks: set[asyncio.Task] = set()
+        self._mirror_input = None
+        self._mirror_queue: Optional[asyncio.Queue] = None
+        self._mirror_worker: Optional[asyncio.Task] = None
+        self._mirror_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._mirror_enabled = (
+            os.environ.get("DSP_MIRROR_INPUT", "1").strip().lower()
+            not in ("0", "false", "off", "no"))
         self._kms = kms.KmsInputServer(
             host=self.host,
             port=kms.env_port("DSP_KMS_PORT",
@@ -326,6 +333,7 @@ class DspEngine:
         if os.environ.get("SYNERGY_TRIGGER_WATCH", "1") != "0":
             self._synergy_trigger_task = asyncio.ensure_future(
                 self._synergy_trigger_loop())
+        self._start_mirror_input()
         self._started = True
         self.log(f"moteur protocole prêt : SDP {sdp_port}, SCP {scp_port}, "
                  f"EPI {', '.join(map(str, epi_ports))} "
@@ -360,6 +368,7 @@ class DspEngine:
             except subprocess.TimeoutExpired:
                 self._wfd_sink_proc.kill()
         self._wfd_sink_proc = None
+        self._stop_mirror_input()
         for task in list(self._kms_tasks):
             task.cancel()
         self._kms_tasks.clear()
@@ -372,6 +381,102 @@ class DspEngine:
         self._pending_connections.clear()
         self._started = False
         self.log("moteur protocole arrêté")
+
+    # ------------------------------------------------- capture fenêtre miroir (T46)
+    def _start_mirror_input(self) -> None:
+        if not self._mirror_enabled or self._mirror_input is not None:
+            return
+        try:
+            pattern = os.environ.get(
+                "DSP_MIRROR_INPUT_TITLE", r"(OpenGL renderer|O\+ Connect mirror|Lecteur vidéo)")
+            fps = float(os.environ.get("DSP_MIRROR_INPUT_FPS", "60"))
+        except ValueError:
+            pattern, fps = r"(OpenGL renderer|O\+ Connect mirror|Lecteur vidéo)", 60.0
+        self._mirror_loop = asyncio.get_running_loop()
+        self._mirror_queue = asyncio.Queue(maxsize=256)
+        capture = mirror_input.X11MirrorCapture(
+            self._on_mirror_raw_event, title_pattern=pattern, fps=fps,
+            mapper=mirror_input.MirrorInputMapper(self._kms.width,
+                                                  self._kms.height),
+            log=lambda text: self.log(f"[mirror-input] {text}"))
+        if capture.available() and capture.start():
+            self._mirror_input = capture
+            self._mirror_worker = asyncio.ensure_future(self._mirror_event_worker())
+        else:
+            self._mirror_queue = None
+            self._mirror_loop = None
+            self.log("[mirror-input] capture inactive (pas de DISPLAY ou DSP_MIRROR_INPUT=0)")
+
+    def _stop_mirror_input(self) -> None:
+        capture = self._mirror_input
+        self._mirror_input = None
+        if capture is not None:
+            capture.stop()
+        worker = self._mirror_worker
+        self._mirror_worker = None
+        if worker is not None:
+            worker.cancel()
+        self._mirror_queue = None
+        self._mirror_loop = None
+
+    def _on_mirror_raw_event(self, event: dict) -> None:
+        loop = self._mirror_loop
+        if loop is None or loop.is_closed():
+            return
+        loop.call_soon_threadsafe(self._queue_mirror_event, event)
+
+    def _queue_mirror_event(self, event: dict) -> None:
+        queue = self._mirror_queue
+        if queue is None:
+            return
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
+
+    async def _mirror_event_worker(self) -> None:
+        queue = self._mirror_queue
+        if queue is None:
+            return
+        while True:
+            event = await queue.get()
+            try:
+                await self._handle_mirror_event(event)
+            finally:
+                queue.task_done()
+
+    async def _handle_mirror_event(self, event: dict) -> None:
+        kind = event.get("kind")
+        try:
+            if kind == "move":
+                await self.kms_move(fx=event.get("fx"), fy=event.get("fy"),
+                                    drag=bool(event.get("drag")))
+            elif kind == "press":
+                await self.kms_click(fx=event.get("fx"), fy=event.get("fy"),
+                                     button_type=int(event.get("button", 0)),
+                                     pressed=True)
+            elif kind == "release":
+                await self.kms_click(button_type=int(event.get("button", 0)),
+                                     pressed=False)
+            elif kind == "scroll":
+                await self.kms_scroll(int(event.get("dx", 0)),
+                                      int(event.get("dy", 0)))
+            elif kind == "text":
+                text = str(event.get("text") or "")
+                if not text:
+                    return
+                try:
+                    await self.kms_input_text(text, mode="commit")
+                except kms.KmsNotConnected:
+                    await self.kms_input_text(text, mode="keys")
+            elif kind == "key":
+                await self.kms_key(event.get("name"), pressed=event.get("pressed"))
+            else:
+                return
+        except kms.KmsNotConnected:
+            pass
+        except (kms.KmsError, OSError, ValueError) as exc:
+            self.log(f"[mirror-input] {kind} ignoré : {exc!r}")
 
     def _on_wss_start_mirror(self) -> None:
         self.wss_start_mirror = True
@@ -1252,6 +1357,75 @@ class DspEngine:
 
     async def kms_three_finger(self, action: str = "home", **kwargs) -> dict:
         return await self._kms.three_finger(action, **kwargs)
+
+    async def kms_point(self, *, x=None, y=None, fx=None, fy=None) -> tuple[float, float]:
+        return self._kms.point_px(x=x, y=y, fx=fx, fy=fy)
+
+    async def kms_move(self, *, x=None, y=None, fx=None, fy=None,
+                       dx=None, dy=None, drag: bool = False) -> dict:
+        if dx is not None or dy is not None:
+            body = await self._kms.move_by(float(dx or 0), float(dy or 0),
+                                           drag=drag)
+            cursor = self._kms.cursor()
+            return {"cursor": [cursor[0], cursor[1]] if cursor else None,
+                    "delta": body}
+        px, py = self._kms.point_px(x=x, y=y, fx=fx, fy=fy)
+        cursor = await self._kms.move_to(px, py, drag=drag)
+        return {"x": cursor[0], "y": cursor[1], "cursor": [cursor[0], cursor[1]]}
+
+    async def kms_click(self, *, x=None, y=None, fx=None, fy=None,
+                        button_type: int = 0, pressed: Optional[bool] = None) -> dict:
+        return await self._kms.click(x=x, y=y, fx=fx, fy=fy,
+                                     button_type=button_type, pressed=pressed)
+
+    async def kms_long_press(self, *, x=None, y=None, fx=None, fy=None,
+                             duration_ms: int = 800, button_type: int = 0) -> dict:
+        return await self._kms.long_press(x=x, y=y, fx=fx, fy=fy,
+                                          duration_ms=duration_ms,
+                                          button_type=button_type)
+
+    async def kms_drag(self, **kwargs) -> dict:
+        return await self._kms.drag(**kwargs)
+
+    async def kms_pinch(self, magnification: float = 0.6, steps: int = 4,
+                        gap_ms: int = 80, *, fx=None, fy=None,
+                        x=None, y=None) -> dict:
+        if any(value is not None for value in (x, y, fx, fy)):
+            px, py = self._kms.point_px(x=x, y=y, fx=fx, fy=fy)
+            await self._kms.move_to(px, py)
+        return await self._kms.pinch(magnification, steps, gap_ms)
+
+    async def kms_input_text(self, text: str, mode: str = "auto",
+                             gap: float = 0.0,
+                             display_id: Optional[int] = None,
+                             device_id: Optional[str] = None) -> dict:
+        """Texte clavier : touches VK (ASCII) ou IME `key_events` (dispatch 23).
+
+        `mode` : `keys` (INJECT type 3), `commit` (databus Oplus_Cast
+        `key_events`), `auto` (touches VK si tout est encodable et un canal KMS
+        est connecté, sinon `key_events`).
+        """
+        mode = str(mode or "auto").lower()
+        if mode not in ("auto", "keys", "commit"):
+            raise kms.KmsDialectError(f"mode texte inconnu : {mode!r}")
+        if mode in ("auto", "keys"):
+            try:
+                codes = kms.text_vk(text)
+            except kms.KmsDialectError:
+                if mode == "keys":
+                    raise
+                codes = None
+            if mode == "auto" and codes is not None and (
+                    self._kms.connected("cast") or self._kms.connected("pointer")):
+                sent = await self._kms.text(text, gap=gap, display_id=display_id)
+                return {"text": text, "mode": "keys", "keys": sent}
+            if mode == "keys":
+                sent = await self._kms.text(text, gap=gap, display_id=display_id)
+                return {"text": text, "mode": "keys", "keys": sent}
+        recipients = await self.kms_publish_text(text, device_id)
+        if mode == "commit" and not recipients:
+            raise kms.KmsNotConnected("texte IME : aucun abonné databus (session absente)")
+        return {"text": text, "mode": "commit", "recipients": int(recipients)}
 
     async def kms_publish_text(self, text: str,
                                device_id: Optional[str] = None) -> int:

@@ -11,7 +11,8 @@ journalisés (CONTRATS-DSP §2.1).
 Alias : `GET /get_channel_local_ip` (officiel 16.0.33, background.js@138585) est
 accepté en plus du nom contractuel `/get_channel_local_ip_with_device_id`.
 Ajouts Linux hors contrat 16.0.33 : `/file_transfer_list` et `/file_transfer_send`
-(canal B 17.x, T33 — docs/FILE-TRANSFER.md).
+(canal B 17.x, T33 — docs/FILE-TRANSFER.md) ; `/kms_*` (contrôle PC -> téléphone,
+T46 — docs/CONTROLE-PC-TEL-17.md).
 """
 
 from __future__ import annotations
@@ -49,6 +50,18 @@ ENDPOINTS = (
     "file_transfer_status",
     "file_transfer_list",
     "file_transfer_send",
+    "kms_status",
+    "kms_move",
+    "kms_click",
+    "kms_tap",
+    "kms_swipe",
+    "kms_scroll",
+    "kms_drag",
+    "kms_long_press",
+    "kms_pinch",
+    "kms_three_finger",
+    "kms_key",
+    "kms_text",
     "set_websocket_status",
     "cleanup_committed_backup",
     "prepare_app_update",
@@ -237,6 +250,43 @@ class DspRoutes:
 
     def route_file_transfer_send(self, params):
         return self.service.file_transfer_send(_dict(params))
+
+    # --- contrôle PC -> téléphone (T46) ------------------------------------
+    def route_kms_status(self, params=None):
+        return self.service.kms_status()
+
+    def route_kms_move(self, params):
+        return self.service.kms_move(_dict(params))
+
+    def route_kms_click(self, params):
+        return self.service.kms_click(_dict(params))
+
+    def route_kms_tap(self, params):
+        return self.service.kms_tap(_dict(params))
+
+    def route_kms_swipe(self, params):
+        return self.service.kms_swipe(_dict(params))
+
+    def route_kms_scroll(self, params):
+        return self.service.kms_scroll(_dict(params))
+
+    def route_kms_drag(self, params):
+        return self.service.kms_drag(_dict(params))
+
+    def route_kms_long_press(self, params):
+        return self.service.kms_long_press(_dict(params))
+
+    def route_kms_pinch(self, params):
+        return self.service.kms_pinch(_dict(params))
+
+    def route_kms_three_finger(self, params):
+        return self.service.kms_three_finger(_dict(params))
+
+    def route_kms_key(self, params):
+        return self.service.kms_key(_dict(params))
+
+    def route_kms_text(self, params):
+        return self.service.kms_text(_dict(params))
 
     def route_set_websocket_status(self, params):
         return self.service.set_websocket_status(params)
