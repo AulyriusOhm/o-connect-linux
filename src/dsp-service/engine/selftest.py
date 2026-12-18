@@ -565,11 +565,16 @@ def setup_env(tmpdir: str) -> None:
                  "CAST_SYNC", "CAST_MT", "CAST_PORT", "CAST_SERVER_IP",
                  "CAST_CONFLICT_PROBE", "CAST_CONFLICT_WAIT", "CAST_SEQ_DELAY",
                  "CAST_STEP_DELAY", "CAST_EXTRA_POST_DELAY", "CAST_EXTRA_REPEAT",
-                 "CAST_MIRAGE_KEYS", "SCP_IDENTITY_JSON", "CAST_IDENTITY_WAIT"):
+                 "CAST_MIRAGE_KEYS", "SCP_IDENTITY_JSON", "CAST_IDENTITY_WAIT",
+                 "DSP_KMS_PORT", "DSP_KMS_POINTER_PORT", "DSP_KMS_ENABLE",
+                 "DSP_KMS_CRYPTO", "DSP_KMS_PASSWORD", "DSP_KMS_TEST_DATA",
+                 "DSP_KMS_DISPLAY_ID"):
         os.environ.pop(name, None)
     os.environ.update({
         "DSP_HOST": "127.0.0.1",
         "DSP_SDP_PORT": "0",
+        "DSP_KMS_PORT": "0",
+        "DSP_KMS_POINTER_PORT": "0",
         "DSP_SDP_UDP": "1",
         "DSP_SDP_UDP_PORT": "0",
         "DSP_SCP_PORT": "0",
@@ -634,6 +639,297 @@ async def _wss_connect(port: int, *, expected_key: str = "dGhlIHNhbXBsZSBub25jZQ
     await writer.drain()
     head = await reader.readuntil(b"\r\n\r\n")
     return reader, writer, head
+
+
+async def kms_client_send(writer, event_type: int, body=None, *,
+                           flags: int = 0, sequence: int = 0) -> None:
+    raw_body = (b"" if body is None else
+                body if isinstance(body, (bytes, bytearray)) else
+                json.dumps(body, separators=(",", ":")).encode("utf-8"))
+    raw = (struct.pack(">HBBHI", 0xAB12, 1, int(event_type), int(flags),
+                       len(raw_body))
+           + struct.pack(">HIQ", 0, int(sequence), int(time.time() * 1000))
+           + raw_body)
+    writer.write(raw)
+    await writer.drain()
+
+
+async def kms_client_read(reader, timeout: float = 2.0) -> dict:
+    head = await asyncio.wait_for(reader.readexactly(24), timeout)
+    (magic, version, event_type, flags, length, reserved, sequence,
+     stamp) = struct.unpack(">HBBHIHIQ", head)
+    body = await asyncio.wait_for(reader.readexactly(length), timeout) if length else b""
+    try:
+        parsed = json.loads(body.decode("utf-8")) if body else None
+    except ValueError:
+        parsed = None
+    return {"magic": magic, "version": version, "type": event_type,
+            "flags": flags, "length": length, "sequence": sequence,
+            "timestamp": stamp, "body": body, "json": parsed}
+
+
+async def kms_client_expect(reader, event_type: int, timeout: float = 2.0) -> dict:
+    frame = await kms_client_read(reader, timeout)
+    if frame["type"] != event_type:
+        raise AssertionError(
+            f"trame KMS type {frame['type']} (attendu {event_type}) : {frame['json']}")
+    return frame
+
+
+async def check_kms(engine, phone, events) -> None:
+    from engine import kms as km
+    section("KMS (T28) : input_service -> socket cast/pointeur, tap, touche Home, texte")
+
+    # ---- armement databus à l'ouverture de session
+    ok_in = await wait_for(lambda: any(
+        topic == "Oplus_Cast" and payload.get("key") == "input_service"
+        for topic, payload, _ in phone.databus), 2)
+    input_svc = next((payload for topic, payload, _ in phone.databus
+                      if topic == "Oplus_Cast"
+                      and payload.get("key") == "input_service"), None)
+    check(ok_in and input_svc is not None,
+          "session ouverte : input_service publié sur Oplus_Cast")
+    input_msg = json.loads(input_svc["value"]) if input_svc else {}
+    input_body = json.loads(input_msg.get("msg_body") or "{}")
+    check(input_msg.get("msg_type") == 61
+          and input_body == {"kms_socket_port": engine.ports["kms"],
+                             "local_ip": "127.0.0.1", "display_id": -1,
+                             "event_type": "connect"},
+          "input_service = CastMessage 61 + kms_socket_port/local_ip/display_id/event_type",
+          json.dumps(input_msg)[:180])
+
+    ok_kms = await wait_for(lambda: any(
+        topic == "Oplus_KeyMouseLink" and payload.get("key") == "kms_ability_sync"
+        for topic, payload, _ in phone.databus), 2)
+    kms_arm = next((payload for topic, payload, _ in phone.databus
+                    if topic == "Oplus_KeyMouseLink"
+                    and payload.get("key") == "kms_ability_sync"), None)
+    check(ok_kms and kms_arm is not None,
+          "session ouverte : kms_ability_sync publié sur Oplus_KeyMouseLink")
+    kms_msg = json.loads(kms_arm["value"]) if kms_arm else {}
+    kms_sync = json.loads(kms_msg.get("msg_body") or "{}")
+    check(set(kms_msg) == {"client_id", "msg_body", "msg_cmd", "msg_type",
+                           "msg_value"}
+          and kms_msg.get("msg_cmd") == "pc_device_info"
+          and kms_msg.get("client_id") == 0 and isinstance(kms_msg.get("msg_body"), str),
+          "KmsMessage snake_case (msg_cmd=pc_device_info, msg_body en chaîne)",
+          json.dumps(kms_msg)[:160])
+    check(kms_sync.get("remote_device_type") == 8
+          and kms_sync.get("local_device_type") == 0
+          and kms_sync.get("local_ip") == "127.0.0.1"
+          and kms_sync.get("socket_port") == engine.ports["kms_pointer"]
+          and kms_sync.get("version") == "1"
+          and kms_sync.get("local_device_id") == ENGINE_ID.lower()
+          and kms_sync.get("remote_device_id") == PHONE_ID.lower()
+          and kms_sync.get("remote_device_ip") == "127.0.0.1",
+          "KmsLinkSync : rôles inversés (remote=tél, local=PC), socket_port=port pointeur",
+          json.dumps(kms_sync))
+
+    # ---- canal cast (clavier) : le téléphone se connecte, envoie DEVICE_ID_SYNC
+    cast_reader, cast_writer = await asyncio.open_connection(
+        "127.0.0.1", engine.ports["kms"])
+    silent = False
+    try:
+        await asyncio.wait_for(cast_reader.read(1), 0.05)
+    except asyncio.TimeoutError:
+        silent = True
+    check(silent, "cast : le serveur n'émet rien avant la 1re trame du téléphone")
+    await kms_client_send(cast_writer, 6,
+                          {"deviceid": "android_cast_phone", "supportEncrypt": 0},
+                          sequence=1)
+    hello1 = await kms_client_expect(cast_reader, 1)
+    hello2 = await kms_client_expect(cast_reader, 6)
+    check(hello1["magic"] == 0xAB12 and hello1["version"] == 1
+          and hello1["flags"] == 0 and hello1["sequence"] == 1
+          and hello1["json"] == {"sync_t": "resolution", "width": 1272,
+                                 "height": 2772, "density": 3.5}
+          and hello2["json"] == {"deviceid": "oconnect_linux",
+                                 "supportEncrypt": 0},
+          "cast : hello SYN_INFO (1272x2772) + DEVICE_ID_SYNC (0xAB12, seq 1/2)",
+          f"{hello1['json']} / {hello2['json']}")
+
+    await kms_client_send(cast_writer, 4, {"heartbeat_id": 12345}, sequence=2)
+    hb = await kms_client_expect(cast_reader, 5)
+    check(hb["json"] == {"heartbeat_id": 12345} and hb["flags"] == 0,
+          "HEARTBEAT_REQ -> HEARTBEAT_RESP réémet le heartbeat_id", str(hb["json"]))
+
+    code = await engine.kms_key("home")
+    k_down = await kms_client_expect(cast_reader, 3)
+    k_up = await kms_client_expect(cast_reader, 3)
+    check(code == 36
+          and k_down["json"] == {"type": 3, "pressed": True, "keyCode": 36,
+                                 "platform": 2, "modifier": 0}
+          and k_up["json"] == {"type": 3, "pressed": False, "keyCode": 36,
+                               "platform": 2, "modifier": 0},
+          "key Home : INJECT type 3 keyCode=36 (VK_HOME) pressed true/false",
+          f"{k_down['json']} / {k_up['json']}")
+
+    codes = await engine.kms_text("hi")
+    text_frames = [await kms_client_expect(cast_reader, 3) for _ in range(4)]
+    seen = [(f["json"].get("keyCode"), f["json"].get("pressed"))
+            for f in text_frames]
+    check(codes == [72, 73]
+          and seen == [(72, True), (72, False), (73, True), (73, False)]
+          and all(f["json"].get("type") == 3 for f in text_frames),
+          "text('hi') : touches VK H(72)/I(73) en INJECT type 3", str(seen))
+
+    sent = await engine.kms_publish_text("bonjour")
+    ok_text = await wait_for(lambda: any(
+        topic == "Oplus_Cast" and payload.get("key") == "key_events"
+        and json.loads(payload.get("value") or "{}").get("msg_body") == "bonjour"
+        for topic, payload, _ in phone.databus), 2)
+    key_msg = next((json.loads(payload.get("value") or "{}")
+                    for topic, payload, _ in phone.databus
+                    if topic == "Oplus_Cast"
+                    and payload.get("key") == "key_events"), {})
+    check(sent == 1 and ok_text and key_msg.get("msg_type") == 23
+          and key_msg.get("msg_body") == "bonjour",
+          "texte IME : Oplus_Cast/key_events CastMessage TYPE_COMMIT_TEXT=23",
+          json.dumps(key_msg))
+
+    # ---- canal pointeur KMS : hello + tap + molette + glisser
+    ptr_reader, ptr_writer = await asyncio.open_connection(
+        "127.0.0.1", engine.ports["kms_pointer"])
+    await kms_client_send(ptr_writer, 6,
+                          {"deviceid": "android_cast_phone", "supportEncrypt": 0},
+                          sequence=1)
+    ph1 = await kms_client_expect(ptr_reader, 1)
+    ph2 = await kms_client_expect(ptr_reader, 6)
+    ph3 = await kms_client_expect(ptr_reader, 1)
+    check(ph1["json"] == {"sync_t": "resolution", "width": 1272,
+                          "height": 2772, "density": 3.5}
+          and ph3["json"] == {"sync_t": "arrange", "count": 1, "direction": 3},
+          "pointeur : hello SYN_INFO + arrange direction=3 (MOVE_IN garde x)",
+          f"{ph1['json']} / {ph2['json']} / {ph3['json']}")
+
+    tap_info = await engine.kms_tap(636, 1386)
+    t_move_in = await kms_client_expect(ptr_reader, 2)
+    t_move = await kms_client_expect(ptr_reader, 3)
+    t_down = await kms_client_expect(ptr_reader, 3)
+    t_up = await kms_client_expect(ptr_reader, 3)
+    check(tap_info.get("x") == 636 and tap_info.get("y") == 1386
+          and t_move_in["json"] == {"pctX": 0.5, "pctY": 0.5}
+          and t_move["json"].get("type") == 0
+          and t_move["json"].get("deltaX") == 0
+          and int(t_move["json"].get("deltaY", 0)) > 0
+          and t_down["json"] == {"type": 1, "buttonType": 0, "pressed": True}
+          and t_up["json"] == {"type": 1, "buttonType": 0, "pressed": False},
+          "tap(636,1386) : MOVE_IN (0.5,0.5) + relatif type 0 + clic type 1 down/up",
+          f"{t_move_in['json']} {t_move['json']} {t_down['json']}")
+
+    await kms_client_send(cast_writer, 4, {"heartbeat_id": 99}, sequence=3)
+    await kms_client_expect(cast_reader, 5)
+    body_scroll = await engine.kms_scroll(delta_y=-30)
+    sc = await kms_client_expect(ptr_reader, 3)
+    check(sc["json"] == {"type": 5, "deltaX": 0, "deltaY": -30, "platform": 2,
+                         "isContinuous": False, "scrollPhase": 2,
+                         "momentumPhase": 0}
+          and body_scroll == sc["json"],
+          "scroll(delta_y=-30) : INJECT type 5 molette (isContinuous=false)",
+          str(sc["json"]))
+
+    swipe_info = await engine.kms_swipe(200, 400, 600, 800, duration_ms=16)
+    sw_frames = [await kms_client_expect(ptr_reader, 3) for _ in range(5)]
+    sw_types = [f["json"].get("type") for f in sw_frames]
+    check(swipe_info.get("from") == [200.0, 400.0]
+          and sw_types == [0, 1, 2, 2, 1]
+          and sw_frames[1]["json"].get("pressed") is True
+          and sw_frames[-1]["json"].get("pressed") is False
+          and all(isinstance(f["json"].get("deltaX"), int)
+                  and isinstance(f["json"].get("deltaY"), int)
+                  for f in sw_frames if f["json"].get("type") == 2),
+          "swipe : déplacement type 0 + clic tenu + drag type 2 + relâche",
+          str(sw_types))
+
+    # ---- état, événements et perte des liens
+    state = engine.kms_state()
+    check(state["cast"]["connected"] and state["pointer"]["connected"]
+          and state["cast"]["peer"].startswith("127.0.0.1:")
+          and state["port"] == engine.ports["kms"]
+          and state["pointer_port"] == engine.ports["kms_pointer"]
+          and state["codec"] == "plaintext",
+          "kms_state() : 2 canaux connectés, ports, codec plaintext",
+          json.dumps(state)[:180])
+    kms_events = [body for name, body in events if name == "kms"]
+    check(any(b.get("event") == "armed" for b in kms_events)
+          and any(b.get("event") == "hello" and b.get("channel") == "cast"
+                  for b in kms_events)
+          and any(b.get("event") == "hello" and b.get("channel") == "pointer"
+                  for b in kms_events)
+          and any(b.get("event") == "heartbeat" for b in kms_events),
+          "événements KMS émis (armed, hello cast/pointer, heartbeat)",
+          str([b.get("event") for b in kms_events]))
+
+    cast_writer.close()
+    ptr_writer.close()
+    closed = await wait_for(lambda: not engine._kms.connected("cast")
+                            and not engine._kms.connected("pointer"), 2)
+    disc_events = [body for name, body in events
+                   if name == "kms" and body.get("event") == "disconnected"]
+    check(closed and {b.get("channel") for b in disc_events}
+          == {"cast", "pointer"},
+          "fermeture des 2 clients KMS -> état déconnecté + événements disconnected",
+          str([b.get("channel") for b in disc_events]))
+    disconnected_error = None
+    try:
+        await engine.kms_tap(10, 10)
+    except km.KmsNotConnected as exc:
+        disconnected_error = exc
+    check(disconnected_error is not None,
+          "tap sans lien pointeur -> KmsNotConnected (échec explicite)",
+          str(disconnected_error)[:90])
+
+    # ---- trame + couche crypto (codec isolé)
+    raw = km.frame(km.EV_SYN_INFO, {"sync_t": "resolution", "width": 10,
+                                    "height": 20, "density": 1.0},
+                   sequence=7, timestamp=1234567890)
+    parsed = km.parse_frame(raw)
+    check(raw[:2] == b"\xab\x12" and len(raw) == 24 + parsed["length"]
+          and parsed["event_type"] == 1 and parsed["sequence"] == 7
+          and parsed["timestamp"] == 1234567890
+          and parsed["json"] == {"sync_t": "resolution", "width": 10,
+                                 "height": 20, "density": 1.0},
+          "MessageProtocol : trame 0xAB12 24 o. BE (magic/version/type/seq/ts/JSON)")
+    bad_magic = None
+    try:
+        km.parse_header(b"\x00" * 24)
+    except km.KmsProtocolError as exc:
+        bad_magic = exc
+    check(bad_magic is not None and "magic" in str(bad_magic),
+          "magic invalide -> KmsProtocolError", str(bad_magic))
+
+    plain = km.PlaintextCodec()
+    enc_plain, plain_flags = plain.encode(b'{"type":3}', encrypt=False)
+    plain_refused = None
+    try:
+        plain.decode(b"x", km.FLAG_ENCRYPTED)
+    except km.KmsCryptoError as exc:
+        plain_refused = exc
+    check(enc_plain == b'{"type":3}' and plain_flags == 0
+          and plain_refused is not None,
+          "PlaintextCodec : flags=0, corps chiffré (flags&1) refusé sans clé")
+
+    codec = km.AesGcmCodec("session-pwd")
+    test_data = codec.make_test_data()
+    codec_peer = km.AesGcmCodec("session-pwd", test_data=test_data)
+    payload_plain = b'{"type":3,"pressed":true}'
+    ct, enc_flags = codec_peer.encode(payload_plain, encrypt=True)
+    check(enc_flags == km.FLAG_ENCRYPTED and ct != payload_plain
+          and codec_peer.decode(ct, enc_flags) == payload_plain,
+          "AesGcmCodec candidat : chiffre/déchiffre le corps (flags&1)",
+          f"clair={len(payload_plain)} chiffré={len(ct)}")
+    wrong = km.AesGcmCodec("autre-pwd")
+    wrong_ok = codec_peer.validate_peer_encryption(test_data)
+    wrong_test = wrong.validate_peer_encryption(test_data)
+    bad_tag = None
+    try:
+        codec_peer.decode(ct[:-1] + bytes([ct[-1] ^ 1]), enc_flags)
+    except km.KmsCryptoError as exc:
+        bad_tag = exc
+    check(wrong_ok and not wrong_test and bad_tag is not None
+          and km.codec_from_env({}).name == "plaintext",
+          "testData valide/invalide (testData=base64(AES-GCM('1234abcd'))), tag altéré refusé",
+          f"wrong_ok={wrong_ok}")
 
 
 async def check_synergy_wss(tmpdir: str) -> None:
@@ -1531,9 +1827,10 @@ async def run() -> int:
     expected_order = ["pc_devicetype_supportodmf", "resolution",
                       "screen_record_authorize", "rsp_odmf_key", "pc_control",
                       "resolution", "screen_record_authorize"]
-    check(cmds[:len(expected_order)] == expected_order,
+    cast_cmds = [c for c in cmds if c not in ("input_service", "key_events")]
+    check(cast_cmds[:len(expected_order)] == expected_order,
           "ordre officiel : sync -> extras -> rsp_odmf_key -> pc_control -> extras",
-          str(cmds[:len(expected_order)]))
+          str(cast_cmds[:len(expected_order)]))
     check("mirage_start" not in cmds, "mirage_start absent (component_name vide)")
     by_cmd = {}
     for item in items:
@@ -1717,6 +2014,8 @@ async def run() -> int:
               "switchStatus : CastAbility 1000, OPverionCode >= 160000000 (v2), "
               "Resolution/PhoneModel", json.dumps(val))
 
+    await check_kms(engine, phone, events)
+
     # ---------------------------------------------------- recast phone_start_mirror
     section("recast : phone_start_mirror reçu du téléphone")
     rsp_before = sum(1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key")
@@ -1819,10 +2118,12 @@ async def run() -> int:
     items2 = cast_items(phone2)
     cmds2 = [i["cmd"] for i in items2]
     check(ok2, "séquence cast en conflit + mirage reçue", str(cmds2))
-    check(cmds2[:7] == ["pc_devicetype_supportodmf", "process_cast_conflict",
-                        "resolution", "screen_record_authorize", "rsp_odmf_key",
-                        "pc_control", "mirage_start"],
-          "conflit : process_cast_conflict -> … -> mirage_start", str(cmds2[:8]))
+    cast_cmds2 = [c for c in cmds2 if c not in ("input_service", "key_events")]
+    check(cast_cmds2[:7] == ["pc_devicetype_supportodmf", "process_cast_conflict",
+                             "resolution", "screen_record_authorize",
+                             "rsp_odmf_key", "pc_control", "mirage_start"],
+          "conflit : process_cast_conflict -> … -> mirage_start",
+          str(cast_cmds2[:8]))
     by2 = {}
     for item in items2:
         by2.setdefault(item["cmd"], []).append(item)

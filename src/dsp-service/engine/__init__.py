@@ -87,7 +87,7 @@ import subprocess
 from typing import Callable, Optional
 
 from . import cast as cast_mod
-from . import epi, filetransfer, scp, sdp, synergy, wfd
+from . import epi, filetransfer, kms, scp, sdp, synergy, wfd
 from .cast import CastConfigError
 
 __all__ = ["DspEngine", "CastConfigError", "switch_status"]
@@ -155,7 +155,25 @@ class DspEngine:
         self.ksc = bytes.fromhex(os.environ.get(
             "KSC_HEX", "44656570507572706c654b5343303031"))
         self.ksc_alias = bytes.fromhex(os.environ.get("KSC_ALIAS_HEX", "deadbeef0001"))
-        self.ports: dict = {"sdp": None, "scp": None, "epi": []}
+        self.ports: dict = {"sdp": None, "scp": None, "epi": [],
+                            "kms": None, "kms_pointer": None}
+        self._kms_tasks: set[asyncio.Task] = set()
+        self._kms = kms.KmsInputServer(
+            host=self.host,
+            port=kms.env_port("DSP_KMS_PORT",
+                              kms.env_port("OCONNECT_INPUT_PORT",
+                                           kms.DEFAULT_PORT)),
+            pointer_port=kms.env_port(
+                "DSP_KMS_POINTER_PORT",
+                kms.env_port("OCONNECT_INPUT_KMS_PORT",
+                             kms.DEFAULT_POINTER_PORT)),
+            local_ip=self.local_ip, device_id=self.device_id,
+            device_id_name=os.environ.get("DSP_KMS_DEVICE_ID",
+                                          "oconnect_linux"),
+            codec=kms.codec_from_env(),
+            log=lambda text: self.log(f"[kms] {text}"),
+            on_event=lambda event, body: self._emit(event, body),
+            enabled=os.environ.get("DSP_KMS_ENABLE", "1") != "0")
 
         self._devices: dict[str, dict] = {}
         self._announce_task: Optional[asyncio.Task] = None
@@ -218,8 +236,10 @@ class DspEngine:
         sdp_port = await self._sdp.start(self.host, self._sdp_port)
         epi_ports = await self._epi.start(self.host, self._epi_ports)
         wss_port = await self._wss.start()
+        kms_ports = await self._kms.start()
         self.ports = {"sdp": sdp_port, "scp": scp_port, "epi": epi_ports,
-                      "wss": wss_port}
+                      "wss": wss_port, "kms": kms_ports.get("cast"),
+                      "kms_pointer": kms_ports.get("pointer")}
         if os.environ.get("SYNERGY_TRIGGER_WATCH", "1") != "0":
             self._synergy_trigger_task = asyncio.ensure_future(
                 self._synergy_trigger_loop())
@@ -250,6 +270,10 @@ class DspEngine:
             except subprocess.TimeoutExpired:
                 self._wfd_sink_proc.kill()
         self._wfd_sink_proc = None
+        for task in list(self._kms_tasks):
+            task.cancel()
+        self._kms_tasks.clear()
+        await self._kms.stop()
         await self._sdp.stop()
         await self._scp.stop()
         await self._epi.stop()
@@ -903,6 +927,47 @@ class DspEngine:
         except Exception as exc:  # noqa: BLE001 — un abonné ne casse pas le moteur
             self.log(f"on_event({event}) en échec : {exc!r}")
 
+    # ------------------------------------------------------ API KMS (T28)
+    async def kms_tap(self, x: float, y: float,
+                      display_id: Optional[int] = None) -> dict:
+        return await self._kms.tap(x, y, display_id)
+
+    async def kms_swipe(self, x1: float, y1: float, x2: float, y2: float,
+                        duration_ms: int = 300) -> dict:
+        return await self._kms.swipe(x1, y1, x2, y2, duration_ms)
+
+    async def kms_scroll(self, delta_x: int = 0, delta_y: int = 0,
+                         **kwargs) -> dict:
+        return await self._kms.scroll(delta_x, delta_y, **kwargs)
+
+    async def kms_key(self, keycode, **kwargs) -> int:
+        return await self._kms.key(keycode, **kwargs)
+
+    async def kms_text(self, text: str, **kwargs) -> list[int]:
+        return await self._kms.text(text, **kwargs)
+
+    async def kms_three_finger(self, action: str = "home", **kwargs) -> dict:
+        return await self._kms.three_finger(action, **kwargs)
+
+    async def kms_publish_text(self, text: str,
+                               device_id: Optional[str] = None) -> int:
+        """Texte IME 17.x : `Oplus_Cast`/`key_events` (dispatch 23)."""
+        payload = kms.key_events_payload(text)
+        return await self.publish(cast_mod.TOPIC_CAST, payload, device_id)
+
+    async def kms_switch_display(self, display_id: int,
+                                 device_id: Optional[str] = None) -> int:
+        """`window_switch` même port : le tél change `display_id` sans reconnecter."""
+        msg = kms.input_service_message(self.local_ip, self._kms.port,
+                                        display_id=int(display_id),
+                                        event_type="window_switch")
+        payload = {"key": "input_service",
+                   "value": json.dumps(msg, separators=(",", ":"))}
+        return await self.publish(cast_mod.TOPIC_CAST, payload, device_id)
+
+    def kms_state(self) -> dict:
+        return self._kms.state()
+
     # ------------------------------------------------------------- callbacks
     def _on_sdp_query(self, ip: str) -> None:
         self._touch_device(ip, connected=None, announce=False)
@@ -943,6 +1008,65 @@ class DspEngine:
             self._emit_switch_status(session)
         if trigger == "cast":
             self._trigger_cast(session, "phone_start_mirror")
+
+    # -------------------------------------------------------- KMS (input PC->tél)
+    def _schedule_kms_arm(self, session: epi.EpiSession) -> None:
+        if not self._kms.enabled:
+            return
+        task = asyncio.ensure_future(self._arm_kms(session))
+        self._kms_tasks.add(task)
+        task.add_done_callback(self._kms_tasks.discard)
+
+    async def _arm_kms(self, session: epi.EpiSession) -> None:
+        """Arme les deux sockets KMS dès la session TL/databus prête.
+
+        `input_service` (Oplus_Cast, dispatch 61) fait ouvrir `CastSocketInputHost`
+        (clavier, `type` 3/7/8) ; `kms_ability_sync` (Oplus_KeyMouseLink) fait
+        ouvrir `KmsInputManager` (pointeur, `type` 0/1/2/3/4/5/9 + MOVE_IN).
+        Les deux publications sont espacées (> 1 ms) : le DBR du datatrans
+        déduplique par `(source, seq)` et `seq` est l'horloge ms.
+        """
+        port = self._kms.port
+        if not port:
+            session.log("KMS : aucun port cast lié, input_service non publié")
+            return
+        display_id = int(os.environ.get("DSP_KMS_DISPLAY_ID", "-1"))
+        random_pwd = ""
+        test_data = ""
+        if getattr(self._kms.codec, "validated", False):
+            random_pwd = os.environ.get("DSP_KMS_PASSWORD", "")
+            test_data = os.environ.get("DSP_KMS_TEST_DATA", "")
+        try:
+            if session.closed or not self._started:
+                return
+            msg = kms.input_service_message(
+                self.local_ip, port, display_id=display_id,
+                event_type="connect", random_pwd=random_pwd, test_data=test_data)
+            cast_mod.send_first_rank(session, "input_service", msg,
+                                     tag="KMS-INPUT", log=session.log)
+            await asyncio.sleep(0.01)
+            if session.closed or not self._started:
+                return
+            pointer_port = self._kms.pointer_port
+            if pointer_port:
+                remote_id = (session.device_id or session.peer_id or "").lower()
+                payload = kms.kms_ability_payload(
+                    self.local_ip, pointer_port, self.device_id, remote_id,
+                    phone_ip=session.peer_ip,
+                    local_device_name=self.device_name,
+                    remote_device_name=session.device_name or "phone",
+                    random_pwd=random_pwd, test_data=test_data)
+                session.send_dbs("Oplus_KeyMouseLink", payload, ids=[])
+                session.log(
+                    f"DBS SEND KMS-POINTER key=kms_ability_sync "
+                    f"msg_cmd=pc_device_info socket_port={pointer_port} "
+                    f"-> {session.peer_id}")
+            self._emit("kms", {"event": "armed", "cast_port": port,
+                               "pointer_port": pointer_port,
+                               "device_id": (session.device_id or "").upper(),
+                               "display_id": display_id})
+        except (OSError, kms.KmsCryptoError) as exc:
+            session.log(f"KMS armement échoué : {exc!r}")
 
     def _on_session_ready(self, session: epi.EpiSession) -> None:
         """Session TL/databus prête : `connect_callback` `onConnected` pour l'UI 16.0.33.
@@ -985,6 +1109,7 @@ class DspEngine:
         session.connect_data = data
         self._emit("connect", {"event": "onConnected", "data": data})
         self._emit_switch_status(session)
+        self._schedule_kms_arm(session)
 
     def _emit_switch_status(self, session: epi.EpiSession) -> None:
         """Databus `switchStatus` sur `Oplus_MacConnect` (chemin `on_event("databus")`).

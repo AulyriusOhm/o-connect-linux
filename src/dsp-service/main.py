@@ -245,6 +245,8 @@ class DspService:
                 self.events.input_service(body)
                 self.log(f"input_service {body.get('msg_cmd')!r} "
                          f"device={body.get('device_id')}")
+            elif name == "kms":
+                self.events.log_broadcast({"event": "kms", "data": body})
             else:
                 self.log(f"on_event moteur inconnu: {name!r} {body!r}")
         except Exception as exc:                              # noqa: BLE001

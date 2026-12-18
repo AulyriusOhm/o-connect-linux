@@ -499,6 +499,15 @@ async def check_http_and_events() -> None:
     check(input_body == {"msg_cmd": "enable_key_event", "enabled": True,
                          "device_id": "phone-1"},
           "on_event('input') → événement IPC input_service (B15)", repr(msg))
+    fake.emit("kms", {"event": "connected", "channel": "cast",
+                      "peer": "192.0.2.5:40000"})
+    msg, _ = await subscriber.expect("onLogBroadcast")
+    kms_log = json.loads(msg)
+    check(kms_log.get("event") == "kms"
+          and (kms_log.get("data") or {}).get("event") == "connected"
+          and (kms_log.get("data") or {}).get("channel") == "cast",
+          "on_event('kms') relayé sur onLogBroadcast {event:kms, data:{event, channel, peer}}",
+          repr(msg))
 
     fake.emit("agent_lost", {"deviceId": "phone-1"})
     msg, _ = await subscriber.expect("onAgentLost")
