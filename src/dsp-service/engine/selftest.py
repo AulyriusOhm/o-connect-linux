@@ -1326,6 +1326,31 @@ async def check_synergy_wss(tmpdir: str) -> None:
             e == "synergy" and b.get("info_type") == "vdc_audio_disable_result"
             for e, b in events3), 2)
         check(ok_vdc, "DspEngine : info vdc_audio_disable_result -> événement socle")
+        incallui_body = {
+            "id": "call-1", "callerDisplayName": "Alice", "number": "10086",
+            "callState": 4, "have_active_call": True,
+            "photo": "aGk=", "slotId": 0,
+        }
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "info",
+            "msg_body": {"info_type": "incallui_info",
+                         "info_body": incallui_body, "info_value": 0},
+            "src_role": "synergy", "timestamp": int(time.time() * 1000)})
+        ok_incall = await wait_for(lambda: any(
+            e == "databus" and b.get("topic") == "Oplus_MacConnect"
+            and json.loads(b.get("msg") or "{}").get("key") == "incallui_info"
+            for e, b in events3), 2)
+        incall_evt = next((b for e, b in events3
+                           if e == "databus"
+                           and b.get("topic") == "Oplus_MacConnect"
+                           and json.loads(b.get("msg") or "{}").get("key") == "incallui_info"), {})
+        incall_msg = json.loads(incall_evt.get("msg") or "{}")
+        incall_val = json.loads(incall_msg.get("value") or "{}")
+        check(ok_incall and isinstance(incall_msg.get("value"), str)
+              and incall_val == incallui_body,
+              "DspEngine : info canal B incallui_info → databus Oplus_MacConnect "
+              "(DataBusMessage{\"key\":\"incallui_info\",\"value\":<JSON>})",
+              repr(incall_evt)[:220])
         await _wss_send_json(writer3, {
             "category": "synergy", "msg_type": "cmd",
             "msg_body": {"cmd_type": "key_events",

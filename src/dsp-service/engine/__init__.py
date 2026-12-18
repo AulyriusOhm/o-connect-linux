@@ -99,6 +99,7 @@ __all__ = ["DspEngine", "CastConfigError", "switch_status"]
 
 SWITCH_STATUS_KEY = "switchStatus"
 SWITCH_STATUS_RESOLUTION = "1272*2772"
+KEY_INCALLUI_INFO = "incallui_info"
 
 
 def _norm_device_id(device_id: str) -> str:
@@ -348,9 +349,41 @@ class DspEngine:
             self.log(f"[wss] info {info_type} body={body!r}")
         elif info_type == synergy.INFO_START_MIRROR:
             self.log("[wss] info start_mirror (déclencheur 14.x)")
+        elif info_type == KEY_INCALLUI_INFO:
+            self.log(f"[wss] info incallui_info body={str(body)[:120]!r}")
+            self._relay_incallui_info(body)
         else:
             self.log(f"[wss] SynergyInfo reçu {info_type} body={str(body)[:120]!r}")
         self._synergy_record("info", payload)
+
+    def _relay_incallui_info(self, body) -> None:
+        """Relais canal B `SynergyInfo{incallui_info}` → databus `Oplus_MacConnect`.
+
+        Le tél 17.x (InCallScene.sendIncallInfo) envoie l'appel entrant en
+        `SynergyInfo` sur le canal B ; le main 16.0.33 n'écoute `incallui_info`
+        que sur le databus `Oplus_MacConnect` (`topicMacReceived` →
+        `receiveIncalluiInfo`). On reconstruit donc le `DataBusMessage`.
+        """
+        value = (body if isinstance(body, str)
+                 else json.dumps(body if body is not None else {},
+                                 separators=(",", ":")))
+        msg = json.dumps({"key": KEY_INCALLUI_INFO, "value": value},
+                         separators=(",", ":"))
+        self._emit("databus", {
+            "topic": cast_mod.TOPIC_MAC,
+            "msg": msg,
+            "device_id": self._primary_device_id(),
+        })
+        self.log(f"[wss] info incallui_info -> databus {cast_mod.TOPIC_MAC}")
+
+    def _primary_device_id(self) -> str:
+        for device in self._devices.values():
+            if not device.get("connected"):
+                continue
+            did = str(device.get("deviceId") or "").strip().upper()
+            if did:
+                return did
+        return ""
 
     def _emit_synergy_sent(self, event: str, count: int,
                            **extra) -> None:

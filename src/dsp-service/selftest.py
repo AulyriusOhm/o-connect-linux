@@ -492,6 +492,103 @@ async def check_http_and_events() -> None:
           and inner["topic_message"] == phone_msg,
           "databus téléphone → databus_callback on_topic_received", repr(msg))
 
+    # --- T37 : pont databus 17.x -> main 16.0.33 -------------------------
+    section("databus 17.x : alias PcConnect→MacConnect, formats VerificationCode/clipboard, notifications")
+    ver_raw = json.dumps({
+        "key": "VerificationCode",
+        "value": {"verification_code": "123456", "message_title": "Messages",
+                  "sms_content": "Code 123456", "app_name": "Messages"},
+    }, separators=(",", ":"))
+    fake.emit("databus", {"topic": "Oplus_PcConnect", "msg": ver_raw,
+                          "device_id": "phone-1"})
+    msg, _ = await subscriber.expect("databus_callback")
+    inner = json.loads(msg)
+    parsed = json.loads(inner.get("topic_message") or "{}")
+    ver_val = json.loads(parsed.get("value") or "{}")
+    check(inner.get("event") == "on_topic_received"
+          and inner.get("topic_name") == topic and inner.get("app_id") == app_id
+          and parsed.get("key") == "VerificationCode"
+          and isinstance(parsed.get("value"), str)
+          and ver_val.get("verification_code") == "123456"
+          and ver_val.get("message_title") == "Messages"
+          and ver_val.get("sms_content") == "Code 123456"
+          and ver_val.get("app_name") == "Messages"
+          and ver_val.get("appName") == "Messages",
+          "VerificationCode Oplus_PcConnect (value objet) → MacConnect, "
+          "value JSON string + app_name/appName", repr(msg)[:220])
+    fake.emit("databus", {"topic": "Oplus_MacConnect", "msg": ver_raw,
+                          "device_id": "phone-1"})
+    dup = None
+    try:
+        dup = await subscriber.next_event(0.3)
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+    check(dup is None,
+          "doublon VerificationCode PcConnect/MacConnect sous 2 s ignoré",
+          repr(dup)[:140])
+
+    clip_obj = {"crossdeviceClipboardVersion": "1000", "source": "phone",
+                "data": {"text": {"content": "bonjour", "encoding": "utf-8"}}}
+    clip_raw = json.dumps({"key": "clipboard_data", "value": clip_obj},
+                          separators=(",", ":"))
+    fake.emit("databus", {"topic": "Oplus_PcConnect", "msg": clip_raw,
+                          "device_id": "phone-1"})
+    msg, _ = await subscriber.expect("databus_callback")
+    inner = json.loads(msg)
+    parsed = json.loads(inner.get("topic_message") or "{}")
+    clip_val = json.loads(parsed.get("value") or "{}")
+    check(inner.get("topic_name") == topic
+          and parsed.get("key") == "clipboard_data"
+          and isinstance(parsed.get("value"), str) and clip_val == clip_obj,
+          "clipboard_data Oplus_PcConnect (ClipboardBean objet) → MacConnect, "
+          "value JSON string", repr(msg)[:200])
+
+    state_raw = json.dumps({
+        "key": "clipboard_state_active",
+        "value": {"crossdeviceClipboardVersion": "1000",
+                  "source": "phone", "state": 1},
+    }, separators=(",", ":"))
+    fake.emit("databus", {"topic": "Oplus_PcConnect", "msg": state_raw,
+                          "device_id": "phone-1"})
+    msg, _ = await subscriber.expect("databus_callback")
+    inner = json.loads(msg)
+    parsed = json.loads(inner.get("topic_message") or "{}")
+    state_val = json.loads(parsed.get("value") or "{}")
+    check(inner.get("topic_name") == topic
+          and parsed.get("key") == "clipboard_state_active"
+          and isinstance(parsed.get("value"), str)
+          and state_val.get("state") == 1,
+          "clipboard_state_active Oplus_PcConnect → MacConnect (état JSON string)",
+          repr(msg)[:180])
+
+    notify_topic = "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher"
+    status, reply = await client.request(
+        "/create_subscribe?scope=1&params="
+        + params_of({"app_id": app_id, "topic_name": notify_topic,
+                     "topic_tag": 0}))
+    check(status == 200 and reply["data"] == {},
+          "/create_subscribe SyncNotification_Publisher -> 200")
+    notify_raw = json.dumps({
+        "key": "SYNERGY_NOTIFICATION_ADD",
+        "value": {"key": "notif-1", "title": "Message",
+                  "body": "Bonjour", "packageName": "com.test.sms"},
+    }, separators=(",", ":"))
+    fake.emit("databus", {
+        "topic": "Oplus_HeySynergy_PcConnect_SyncNotification",
+        "msg": notify_raw, "device_id": "phone-1"})
+    msg, _ = await subscriber.expect("databus_callback")
+    inner = json.loads(msg)
+    parsed = json.loads(inner.get("topic_message") or "{}")
+    notify_val = json.loads(parsed.get("value") or "{}")
+    check(inner.get("topic_name") == notify_topic
+          and inner.get("app_id") == app_id
+          and parsed.get("key") == "SYNERGY_NOTIFICATION_ADD"
+          and isinstance(parsed.get("value"), str)
+          and notify_val.get("key") == "notif-1"
+          and notify_val.get("title") == "Message",
+          "notification SyncNotification → alias SyncNotification_Publisher "
+          "(value objet stringifié)", repr(msg)[:200])
+
     fake.emit("input", {"msg_cmd": "enable_key_event", "enabled": True,
                         "device_id": "phone-1"})
     msg, _ = await subscriber.expect("input_service")

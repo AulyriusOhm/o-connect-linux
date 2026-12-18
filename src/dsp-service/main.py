@@ -24,7 +24,8 @@ from typing import Any, Callable, Optional
 
 import config
 import usb as usb_mod
-from databus import DBS_STATUS_OK, DataBus
+from databus import (DBS_STATUS_OK, TOPIC_MAC, TOPIC_PC, DataBus,
+                     normalize_remote_message)
 from device import DeviceModel, peer_event_body
 from ipc.events import EventBus
 from ipc.http_server import HttpError, UnixHttpServer
@@ -32,7 +33,7 @@ from ipc.routes import DspRoutes
 
 LOG = logging.getLogger("dsp")
 
-DATABUS_REPLAY_TOPIC = "Oplus_MacConnect"
+DATABUS_REPLAY_TOPIC = TOPIC_MAC
 DATABUS_REPLAY_KEYS = ("switchStatus",)
 
 
@@ -203,6 +204,7 @@ class DspService:
                 if not isinstance(msg, str):
                     msg = (json.dumps(msg, separators=(",", ":"))
                            if msg is not None else "")
+                msg = normalize_remote_message(msg)
                 self.databus.on_remote_databus(topic, msg, device_id)
                 self._remember_databus_state(topic, msg, device_id)
             elif name == "agent_found":
@@ -254,7 +256,7 @@ class DspService:
 
     def _remember_databus_state(self, topic: str, msg: str, device_id: str) -> None:
         """Mémorise le dernier `switchStatus` par device pour les abonnés tardifs."""
-        if topic != DATABUS_REPLAY_TOPIC:
+        if topic not in (DATABUS_REPLAY_TOPIC, TOPIC_PC):
             return
         try:
             parsed = json.loads(msg) if isinstance(msg, str) else msg
@@ -264,8 +266,8 @@ class DspService:
             return
         self.events.databus_callback({
             "event": "on_topic_received",
-            "app_id": self.databus.subscriber_app_id(topic),
-            "topic_name": topic,
+            "app_id": self.databus.subscriber_app_id(DATABUS_REPLAY_TOPIC),
+            "topic_name": DATABUS_REPLAY_TOPIC,
             "topic_tag": 0,
             "topic_message": msg,
         }, replay_key=f"switch:{device_id or topic}")
