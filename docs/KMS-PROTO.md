@@ -303,7 +303,7 @@ par `(source, seq)` et `seq` vaut l'horloge en millisecondes.
 
 ## 8. Tests ajoutés (sans adb ni pile live)
 
-`src/dsp-service/engine/selftest.py` — section « KMS (T28) » (159 → 183 checks) :
+`src/dsp-service/engine/selftest.py` — section « KMS (T28) » (159 → 201 checks sur master après T33/T34/T28) :
 
 * publication `input_service` (Oplus_Cast, CastMessage 61, champs
   `kms_socket_port`/`local_ip`/`display_id`/`event_type`) et
