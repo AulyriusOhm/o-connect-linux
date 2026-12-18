@@ -191,7 +191,8 @@ class DspEngine:
     def __init__(self, *, device_id: str, device_name: str, device_type: int,
                  local_ip: str, identity_path: str,
                  log: Callable[[str], None],
-                 on_event: Callable[[str, dict], None]) -> None:
+                 on_event: Callable[[str, dict], None],
+                 connect_auth: bool = False) -> None:
         self.device_id = _norm_device_id(device_id)
         self.device_name = device_name or "DeepPurple"
         self.device_type = int(device_type)
@@ -237,6 +238,8 @@ class DspEngine:
         self.senseless_discovery = False
         self.senseless_toggle = 0
         self.last_connection_request: dict = {}
+        self.connect_auth = bool(connect_auth)
+        self._pending_connections: dict = {}
         self._started = False
 
         self._scp = scp.ScpResponder(
@@ -246,7 +249,9 @@ class DspEngine:
             identity_path=os.environ.get("OCONNECT_SCP_IDENTITY_KEY",
                                         "/tmp/oplus-dsp-scp-identity.pem"),
             legacy_identity=os.environ.get("SCP_IDENTITY_JSON"),
-            on_peer=self._on_peer)
+            on_peer=self._on_peer,
+            require_authorization=self.connect_auth,
+            on_connect_request=self._on_scp_connect_request)
         self._sdp = sdp.SdpResponder(
             device_id=self.device_id, device_name=self.device_name,
             device_type=self.device_type, local_ip=self.local_ip,
@@ -363,6 +368,7 @@ class DspEngine:
         await self._epi.stop()
         await self._wss.stop()
         await self._filehttp.stop()
+        self._pending_connections.clear()
         self._started = False
         self.log("moteur protocole arrêté")
 
@@ -929,6 +935,90 @@ class DspEngine:
                  f"PC passif (le téléphone initie SCP/EPI)")
         return {"device_id": device_id, "pending": True}
 
+    # ------------------------------------ autorisation de connexion 17.x (T41)
+    def _prune_pending(self) -> None:
+        for session in list(self._pending_connections):
+            if session.closed:
+                self._pending_connections.pop(session, None)
+
+    def _on_scp_connect_request(self, session, fiche: dict) -> None:
+        """Premier SYNC SCP d'un téléphone : demande `onConnectRequested`."""
+        ip = str(session.peer[0]) if session.peer else ""
+        device = next((dev for dev in self._devices.values()
+                       if str(dev.get("ip") or dev.get("deviceIp") or "")
+                       .split(":")[0] == ip), None)
+        did = str((device or {}).get("deviceId") or "").strip().upper()
+        name = str(fiche.get("name") or (device or {}).get("deviceName") or "")
+        data = {
+            "device_id": did,
+            "device_name": name,
+            "device_type": self.phone_device_type,
+            "device_address": ip,
+            "is_same_account": os.environ.get("DSP_SAME_ACCOUNT", "0") != "0",
+            "connect_type": int(os.environ.get("DSP_CONNECT_TYPE", "8")),
+            "lan_ip": ip,
+        }
+        self._pending_connections[session] = {"session": session, "data": data}
+        self.log(f"demande de connexion {did or '?'} ({name or '?'}) {ip} : "
+                 f"onConnectRequested (attente /accept_connection)")
+        self._emit("connect", {"event": "onConnectRequested", "data": data})
+
+    def pending_connections(self) -> list[dict]:
+        self._prune_pending()
+        return [dict(entry["data"]) for entry in self._pending_connections.values()]
+
+    def _take_pending(self, params: Optional[dict] = None):
+        self._prune_pending()
+        params = dict(params or {})
+        target = str(params.get("device_id") or "").strip().upper()
+        addr = str(params.get("device_address") or params.get("ip") or "").split(":")[0]
+        for session, entry in list(self._pending_connections.items()):
+            data = entry["data"]
+            did = str(data.get("device_id") or "").upper()
+            peer = str(data.get("device_address") or "").split(":")[0]
+            if target and did and did == target:
+                self._pending_connections.pop(session, None)
+                return session, data
+            if addr and peer == addr:
+                self._pending_connections.pop(session, None)
+                return session, data
+            if not target and not addr:
+                self._pending_connections.pop(session, None)
+                return session, data
+        if target:
+            _key, device = self._find_device_entry(target)
+            dip = str((device or {}).get("ip") or "").split(":")[0]
+            if dip:
+                for session, entry in list(self._pending_connections.items()):
+                    if str(entry["data"].get("device_address") or "").split(":")[0] == dip:
+                        self._pending_connections.pop(session, None)
+                        return session, entry["data"]
+        return None, None
+
+    def accept_connection(self, params: Optional[dict] = None) -> dict:
+        """`/accept_connection` : libère le handshake SCP en attente."""
+        session, data = self._take_pending(params)
+        if session is None:
+            self.log("accept_connection : aucune demande en attente")
+            return {"accepted": False}
+        ok = self._scp.authorize_session(session)
+        self.log(f"accept_connection {data.get('device_id') or '?'} "
+                 f"{data.get('device_address')} : handshake SCP libéré")
+        return {"accepted": bool(ok), "device_id": data.get("device_id"),
+                "device_address": data.get("device_address")}
+
+    def reject_connection(self, params: Optional[dict] = None) -> dict:
+        """`/reject_connection` : ferme la session SCP en attente (refus)."""
+        session, data = self._take_pending(params)
+        if session is None:
+            self.log("reject_connection : aucune demande en attente")
+            return {"rejected": False}
+        self._scp.reject_session(session)
+        self.log(f"reject_connection {data.get('device_id') or '?'} "
+                 f"{data.get('device_address')} : session SCP fermée (refus)")
+        return {"rejected": True, "device_id": data.get("device_id"),
+                "device_address": data.get("device_address")}
+
     def _find_device_entry(self, target: str):
         target = (target or "").strip().upper()
         if not target:
@@ -976,6 +1066,13 @@ class DspEngine:
                 closed += self._scp.close_sessions(ip=ip)
         else:
             closed += self._scp.close_sessions()
+        for sess, entry in list(self._pending_connections.items()):
+            data = entry["data"]
+            if (not target
+                    or str(data.get("device_id") or "").upper() == target
+                    or str(data.get("device_address") or "").split(":")[0] in ips):
+                self._pending_connections.pop(sess, None)
+                self._scp.reject_session(sess)
         if not notified:
             if target:
                 key, device = self._find_device_entry(target)

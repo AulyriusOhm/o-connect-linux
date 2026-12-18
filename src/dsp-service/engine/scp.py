@@ -224,7 +224,9 @@ class ScpResponder:
                  legacy_identity: Optional[str] = None,
                  device_name: str = "DeepPurple",
                  model_id: str = "000000",
-                 on_peer: Optional[Callable[[str, str], None]] = None) -> None:
+                 on_peer: Optional[Callable[[str, str], None]] = None,
+                 require_authorization: bool = False,
+                 on_connect_request: Optional[Callable] = None) -> None:
         self.device_id = device_id.upper()
         self.ksc = ksc
         self.alias = alias
@@ -234,6 +236,8 @@ class ScpResponder:
         self.identity_path = identity_path or "/tmp/oplus-dsp-scp-identity.pem"
         self.legacy_identity = legacy_identity
         self.on_peer = on_peer
+        self.require_authorization = bool(require_authorization)
+        self.on_connect_request = on_connect_request
         self.identity: Optional[ScpIdentity] = None
         self.port = SCP_PORT_DEFAULT
         self._server: Optional[asyncio.AbstractServer] = None
@@ -363,6 +367,26 @@ class ScpResponder:
             session.state["peer_nonce"] = pl[:ln]
             self.log(f"SCP peer OOBKEY_FINISHED nonce={pl[:ln].hex()}")
             return
+        if (self.require_authorization and pkt[12:].startswith(b"\x08\x01\x12")
+                and not session.state.get("authorized")):
+            session.state["pending_sync"] = pkt
+            if session.state.get("auth_requested"):
+                return
+            session.state["auth_requested"] = True
+            self._note_fiche(session, pkt[12:])
+            if self.on_connect_request is not None:
+                try:
+                    self.on_connect_request(session, dict(session.state.get("fiche") or {}))
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"on_connect_request en échec : {exc!r}")
+                    session.state["authorized"] = True
+                    self._flush_pending_sync(session)
+            else:
+                session.state["authorized"] = True
+                self._flush_pending_sync(session)
+            return
+        if self.require_authorization and not session.state.get("authorized"):
+            return
         try:
             reply = self._reply_for(session, pkt)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
@@ -371,6 +395,34 @@ class ScpResponder:
         if reply:
             session.send(reply)
 
+    def _flush_pending_sync(self, session: ScpSession) -> bool:
+        frame = session.state.pop("pending_sync", None)
+        if frame is None or session.closed:
+            return False
+        try:
+            reply = self._reply_for(session, frame)
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            self.log(f"SCP SYNC différé illisible ({exc!r})")
+            return False
+        if reply:
+            session.send(reply)
+        return True
+
+    def authorize_session(self, session: ScpSession) -> bool:
+        """`/accept_connection` : libère le SYNC SCP retenu (handshake poursuit)."""
+        if session.closed:
+            return False
+        session.state["authorized"] = True
+        return self._flush_pending_sync(session) or bool(session.state.get("authorized"))
+
+    def reject_session(self, session: ScpSession) -> bool:
+        """`/reject_connection` : ferme la session SCP en attente (pas de SYNC)."""
+        if session.closed:
+            return False
+        session.state["auth_rejected"] = True
+        self._close(session)
+        return True
+
     def _reply_for(self, session: ScpSession, frame: bytes) -> Optional[bytes]:
         body = frame[12:]
         if not body:
@@ -378,7 +430,8 @@ class ScpResponder:
         if body[0] == 0x12:
             return _mirror(frame, inner_tag_index=0)        # hello
         if body.startswith(b"\x08\x01\x12"):
-            self._note_fiche(session, body)
+            if "fiche" not in session.state:
+                self._note_fiche(session, body)
             return self._build_sync_reply(session, frame)
         if body.startswith(b"\x08\x03\x12"):
             return self._on_ukey2_init(session, frame)

@@ -121,6 +121,8 @@ class FakeEngine:
         self.disconnect_data: dict = {}
         self.list_calls: list[dict] = []
         self.push_calls: list[dict] = []
+        self.accept_calls: list[dict] = []
+        self.reject_calls: list[dict] = []
 
     async def start(self) -> None:
         self.started = True
@@ -141,6 +143,14 @@ class FakeEngine:
     async def request_connection(self, params: dict) -> dict:
         self.connection_requests.append(dict(params))
         return {"pending": True}
+
+    def accept_connection(self, params: dict) -> dict:
+        self.accept_calls.append(dict(params))
+        return {"accepted": True}
+
+    def reject_connection(self, params: dict) -> dict:
+        self.reject_calls.append(dict(params))
+        return {"rejected": True}
 
     def disconnect(self, device_id=None) -> int:
         self.disconnect_calls.append(device_id)
@@ -743,8 +753,9 @@ async def check_http_and_events() -> None:
         "/reject_connection?scope=1&params="
         + params_of({"connect_type": 1, "device_id": "phone-1",
                      "device_address": "192.168.42.16"}))
-    check(status == 200 and service.connections[-1]["action"] == "reject",
-          "/reject_connection journalisé")
+    check(status == 200 and service.connections[-1]["action"] == "reject"
+          and fake.reject_calls and fake.reject_calls[-1].get("device_id") == "phone-1",
+          "/reject_connection journalisé et transmis au moteur")
 
     status, reply = await client.request(
         "/set_websocket_status?scope=1&params=" + params_of(True))
@@ -904,7 +915,8 @@ async def check_http_and_events() -> None:
         status, reply = await client.request(
             f"/{name}?scope=1&params=" + params_of(payload))
         check(status == 200 and reply["status"] == 200 and reply["data"] == {}
-              and service.connections[-1]["action"] == name.replace("_connection", ""),
+              and service.connections[-1]["action"] == name.replace("_connection", "")
+              and (not name.startswith("accept") or fake.accept_calls),
               f"/{name} -> 200 data={{}} journalisé")
 
     status, reply = await client.request(

@@ -25,6 +25,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import socket
@@ -208,7 +209,7 @@ class FakePhone:
         self._task = None
 
     # ------------------------------------------------------------------ SCP
-    async def scp_handshake(self, port: int) -> dict:
+    async def scp_handshake(self, port: int, auth_hook=None) -> dict:
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         info: dict = {}
         nonce = 12345
@@ -227,7 +228,16 @@ class FakePhone:
         writer.write(scp_packet(0x30, scp_mod.pb_int(1, 1)
                                 + scp_mod.pb_bytes(2, fiche_inner)))
         await writer.drain()
-        head, body = await scp_read(reader)
+        try:
+            head, body = await asyncio.wait_for(scp_read(reader), 0.3)
+        except asyncio.TimeoutError:
+            info["fiche_pending"] = True
+            if auth_hook is None:
+                raise
+            outcome = auth_hook()
+            if inspect.isawaitable(outcome):
+                await outcome
+            head, body = await scp_read(reader)
         inner2 = scp_mod.pb_fields(scp_mod.pb_fields(body)[2])
         # Réponse SYNC sémantique : keyType écho (UKEY2=1, pas +1) et PC (DT=6).
         info["fiche_keytype_echo"] = inner2.get(2) == 1
@@ -2761,6 +2771,75 @@ async def run() -> int:
     scp_writer.close()
     await phone2.close()
     await engine2.stop()
+
+    section("autorisation de connexion 17.x (T41) : onConnectRequested / accept")
+    events3: list[tuple[str, dict]] = []
+    logs3: list[str] = []
+    engine3 = DspEngine(device_id=ENGINE_ID, device_name="DeepPurple",
+                        device_type=6, local_ip="127.0.0.1",
+                        identity_path=identity_path,
+                        log=logs3.append,
+                        on_event=lambda e, b: events3.append((e, b)),
+                        connect_auth=True)
+    await engine3.start()
+    phone3 = FakePhone(device_id="C3D4E5F60718", name="CPH2791")
+    seen: dict = {}
+
+    def _accept_pending() -> None:
+        seen["pending"] = engine3.pending_connections()
+        seen["requested"] = [b for n, b in events3
+                             if n == "connect"
+                             and b.get("event") == "onConnectRequested"]
+        seen["result"] = engine3.accept_connection(
+            {"device_address": "127.0.0.1", "connect_type": 8})
+
+    info3 = await phone3.scp_handshake(engine3.ports["scp"],
+                                       auth_hook=_accept_pending)
+    req_data = (seen.get("requested") or [{}])[0].get("data") or {}
+    check(info3.get("fiche_pending") is True
+          and seen.get("result", {}).get("accepted") is True
+          and info3.get("sync_secure_ok") is True,
+          "SYNC SCP retenu -> onConnectRequested -> accept_connection -> handshake",
+          str(seen.get("result")))
+    check(len(seen.get("requested") or []) == 1
+          and req_data.get("device_name") == "CPH2791"
+          and req_data.get("device_address") == "127.0.0.1"
+          and req_data.get("device_type") == 8
+          and req_data.get("connect_type") == 8,
+          "onConnectRequested : device_name/device_address/device_type/connect_type",
+          json.dumps(req_data))
+    check(bool(seen.get("pending"))
+          and seen["pending"][0].get("device_address") == "127.0.0.1"
+          and engine3.pending_connections() == [],
+          "pending_connections : demande listée puis retirée après accept")
+    await phone3.close()
+
+    reader4, writer4 = await asyncio.open_connection(
+        "127.0.0.1", engine3.ports["scp"])
+    inner4 = (scp_mod.pb_int(1, 222)
+              + scp_mod.pb_bytes(2, b"active_connection")
+              + scp_mod.pb_bytes(3, b"com.heytap.accessory"))
+    writer4.write(scp_packet(0x30, scp_mod.pb_bytes(2, inner4)))
+    await writer4.drain()
+    await scp_read(reader4)
+    fiche4 = (scp_mod.pb_bytes(1, b"CPH2791")
+              + scp_mod.pb_int(2, 1)
+              + scp_mod.pb_bytes(6, b"CPH2791"))
+    writer4.write(scp_packet(0x30, scp_mod.pb_int(1, 1)
+                             + scp_mod.pb_bytes(2, fiche4)))
+    await writer4.drain()
+    pending4 = await wait_for(lambda: len(engine3._pending_connections) == 1, 2)
+    rejected = engine3.reject_connection({"device_address": "127.0.0.1"})
+    eof4 = False
+    try:
+        await asyncio.wait_for(scp_read(reader4), 2)
+    except (asyncio.IncompleteReadError, ConnectionError):
+        eof4 = True
+    check(pending4 and rejected.get("rejected") is True and eof4
+          and engine3.pending_connections() == [],
+          "onConnectRequested /reject_connection : session SCP fermée (EOF)")
+    writer4.close()
+    await engine3.stop()
     await check_synergy_wss(tmpdir)
     return report()
 

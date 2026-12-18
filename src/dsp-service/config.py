@@ -32,6 +32,10 @@ DEVICE_MODEL = os.environ.get("DSP_DEVICE_MODEL", "")
 # Version renvoyée par /ping (`versioncode`, officiel background.js@891155).
 VERSIONCODE = int(os.environ.get("DSP_VERSIONCODE", "1710010"))
 
+# Autorisation de connexion 17.x : le PC ne poursuit le handshake SCP (SYNC)
+# qu'après `/accept_connection` (`onConnectRequested`, T41).
+CONNECT_AUTH = os.environ.get("DSP_CONNECT_AUTH", "1") != "0"
+
 LOG_LEVEL = os.environ.get("DSP_LOG_LEVEL", "INFO")
 
 

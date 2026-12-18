@@ -456,10 +456,11 @@ class DspService:
         self.log(f"/cancel_all_connection connect_type={params.get('connect_type')!r}")
         return {}
 
-    def reject_connection(self, params: dict) -> dict:
+    async def reject_connection(self, params: dict) -> dict:
         self.connections.append({"action": "reject", **params})
         self.log(f"/reject_connection device_id={params.get('device_id')!r} "
                  f"connect_type={params.get('connect_type')!r}")
+        await self._engine_call("reject_connection", params)
         return {}
 
     async def request_connection(self, params: dict) -> dict:
@@ -512,10 +513,11 @@ class DspService:
                  f"connect_type={params.get('connect_type')!r}")
         return {}
 
-    def accept_connection(self, params: dict) -> dict:
+    async def accept_connection(self, params: dict) -> dict:
         self.connections.append({"action": "accept", **params})
         self.log(f"/accept_connection device_id={params.get('device_id')!r} "
                  f"connect_type={params.get('connect_type')!r}")
+        await self._engine_call("accept_connection", params)
         return {}
 
     async def discovery_query(self, params: dict) -> dict:
@@ -811,6 +813,7 @@ def create_engine(service: DspService):
     except ImportError as exc:
         service.log(f"engine.DspEngine absent ({exc}) : repli LocalEngine")
         return LocalEngine(**kwargs)
+    kwargs["connect_auth"] = settings.CONNECT_AUTH
     return DspEngine(**kwargs)
 
 
