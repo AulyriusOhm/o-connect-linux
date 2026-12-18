@@ -114,6 +114,7 @@ class DspService:
         self.discovery_interval = 0
         self.statistics_raw_events = 0
         self.statistics_raw_last: Any = {}
+        self.file_transfer_events: list[dict] = []
 
     # --- cycle de vie -----------------------------------------------------
     async def start(self) -> None:
@@ -210,6 +211,14 @@ class DspService:
             elif name == "peer_info":
                 device = self.devices.update_peer(body)
                 self.events.peer_device_info(peer_event_body(device))
+            elif name == "filetransfer":
+                self.file_transfer_events.append(dict(body))
+                if len(self.file_transfer_events) > 64:
+                    del self.file_transfer_events[:-64]
+                self.events.synergy_file_transfer_callback(body)
+                self.log(f"file_transfer {body.get('direction')} "
+                         f"cmd={body.get('cmd')} {body.get('cmd_name')} "
+                         f"files={len(body.get('files') or [])}")
             elif name == "connect":
                 event_name = str(body.get("event") or "")
                 data = body.get("data") if isinstance(body.get("data"), dict) else {}
@@ -652,6 +661,77 @@ class DspService:
         self.file_transfer = bool(params.get("is_file_transferring", False))
         self.log(f"/file_transfer_status is_file_transferring={self.file_transfer}")
         return {}
+
+    @staticmethod
+    def _ft_int(params: dict, key: str, *aliases: str) -> int:
+        raw = next((params[a] for a in aliases if params.get(a) is not None),
+                   params.get(key, 0))
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"{key} invalide: {raw!r}") from None
+
+    async def file_transfer_list(self, params: dict) -> dict:
+        """`/file_transfer_list` : 1001 (point écran) → réponse 1002 (fichiers)."""
+        func = getattr(self.engine, "request_file_list", None)
+        if func is None:
+            raise HttpError(501, "moteur sans file_transfer (canal B)")
+        raw_timeout = params.get("timeout", 5.0)
+        try:
+            timeout = float(raw_timeout)
+        except (TypeError, ValueError):
+            raise HttpError(400, f"timeout invalide: {raw_timeout!r}") from None
+        from engine.filetransfer import FileTransferError
+        try:
+            result = func(
+                x=self._ft_int(params, "x", "point_x"),
+                y=self._ft_int(params, "y", "point_y"),
+                cast_width=self._ft_int(params, "cast_width", "castwidth"),
+                cast_height=self._ft_int(params, "cast_height", "castheight"),
+                file_type=str(params.get("file_type", params.get("fileType")) or ""),
+                session_code=str(params.get("session_code",
+                                            params.get("sessionCode")) or ""),
+                left_num=self._ft_int(params, "left_num", "leftnum"),
+                timeout=timeout)
+            if inspect.isawaitable(result):
+                result = await result
+        except FileTransferError as exc:
+            raise HttpError(502, str(exc)) from None
+        return result if isinstance(result, dict) else {"result": result}
+
+    def file_transfer_send(self, params: dict) -> dict:
+        """`/file_transfer_send` : push 2001 (`files`, ip/port du serveur fichier)."""
+        func = getattr(self.engine, "send_file_to_phone", None)
+        if func is None:
+            raise HttpError(501, "moteur sans file_transfer (canal B)")
+        files = params.get("files")
+        if isinstance(files, dict):
+            files = [files]
+        if not isinstance(files, list) or not files:
+            raise HttpError(400, "files doit être une liste non vide")
+        ip = params.get("file_server_ip", params.get("fileServerIp"))
+        if not isinstance(ip, str) or not ip.strip():
+            raise HttpError(400, "file_server_ip manquant")
+        port = self._ft_int(params, "file_server_port", "fileServerPort")
+        if port <= 0:
+            raise HttpError(400, f"file_server_port invalide: {port}")
+        kwargs: dict[str, Any] = {
+            "file_type": str(params.get("file_type", params.get("fileType")) or ""),
+            "session_code": str(params.get("session_code",
+                                          params.get("sessionCode")) or ""),
+            "left_num": self._ft_int(params, "left_num", "leftnum"),
+            "x": self._ft_int(params, "x", "point_x"),
+            "y": self._ft_int(params, "y", "point_y"),
+            "cast_width": self._ft_int(params, "cast_width", "castwidth"),
+            "cast_height": self._ft_int(params, "cast_height", "castheight"),
+            "reason": str(params.get("reason") or ""),
+        }
+        from engine.filetransfer import FileTransferError
+        try:
+            return func(files, file_server_ip=ip.strip(),
+                        file_server_port=port, **kwargs)
+        except FileTransferError as exc:
+            raise HttpError(502, str(exc)) from None
 
     def set_websocket_status(self, params: Any) -> dict:
         self.websocket_status = params

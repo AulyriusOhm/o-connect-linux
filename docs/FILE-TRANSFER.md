@@ -60,6 +60,76 @@ Le téléphone 17.x traite `SynergyCmd {cmd_type:"file_transfer"}` dans
   `last_list`, `last_position`, `incoming_files`, `outgoing_pushes`,
   `play_requests`, compteurs).
 
+## Câblage canal B (T33)
+
+`DspEngine` instancie `FileTransferService` (attribut `engine.filetransfer`) :
+
+- **Émission** : `send = DspEngine.send_file_transfer` → `SynergyServer.send_cmd`
+  `cmd_type="file_transfer"`, `cmd_body` = `FileTransferCmdBody` sérialisé en
+  chaîne JSON compacte (un seul client WS ciblé ou tous).
+- **Réception** : `_on_synergy_cmd` (callback `on_cmd` du serveur wss) route tout
+  `SynergyCmd cmd_type="file_transfer"` vers `filetransfer.handle_synergy_message`
+  (1002/1003/1004/3001/…) ; un corps illisible est journalisé sans casser la
+  session. L'événement structuré `synergy` (`file_cmd`, `file_transfer`) est
+  conservé en parallèle.
+- **Événements** : `on_event` de `FileTransferService` →
+  `DspEngine._on_filetransfer_event` → journal `engine.filetransfer_events` +
+  `on_event("filetransfer", {event, direction, cmd, cmd_name, body, files, ts})`
+  → `DspService` relaie sur le flux d'événements IPC sous
+  `synergy_file_transfer_callback` (et garde `service.file_transfer_events`).
+
+### API `DspEngine`
+
+| Méthode | `cmd` | Rôle |
+|---|---|---|
+| `send_file_list_request(x, y, cast_width, cast_height, file_type, session_code, left_num)` | 1001 | émission non bloquante |
+| `await request_file_list(x, y, cast_width, cast_height, file_type, session_code, left_num, timeout=5.0)` | 1001→1002 | envoie 1001 et rend le corps 1002 normalisé (`files`, `fileType`…) ; `FileTransferError` sur 1003/timeout |
+| `send_file_to_phone(files, file_server_ip, file_server_port, …)` | 2001 | push PC→tél (liste de `TransferFileInfo`) |
+| `push_file_to_phone(file, file_server_ip, file_server_port, …)` | 2001 | raccourci fichier unique |
+| `send_file_to_phone_cancel(session_code, reason)` / `_done` | 2002 / 2003 | annulation/fin du push |
+| `send_file_to_pc_cancel(session_code, reason)` / `_done` | 1005 / 1006 | réponse au tél→PC 1004 |
+| `send_file_list_failed(session_code, reason)` | 1003 | échec liste |
+| `send_play_file_on_pc_cancel(session_code, reason)` / `_done` | 3002 / 3003 | réponse à 3001 |
+| `file_transfer_snapshot()` | — | état (`files`, `file_type`, `last_list`, `incoming_files`, `outgoing_pushes`, `play_requests`, compteurs…) |
+
+`send_file_transfer(body)` reste l'émetteur bas niveau (corps déjà construit).
+
+### Routes IPC (`ipc/routes.py` + `main.py`)
+
+44 routes = 42 existantes + 2 :
+
+- `GET|POST /file_transfer_list` — params `x`/`point_x`, `y`/`point_y`,
+  `cast_width`/`castwidth`, `cast_height`/`castheight`, `file_type`, `session_code`,
+  `left_num`, `timeout` (défaut 5 s). Envoie 1001 et rend la réponse 1002
+  (`{cmd:1002, fileType, files:[…], …}`). Erreurs : 400 params invalides,
+  501 moteur sans canal B, 502 échec/timeout (1003, pas de 1002).
+- `GET|POST /file_transfer_send` — params `files` (liste non vide de
+  `TransferFileInfo`, ou objet unique), `file_server_ip`, `file_server_port` (> 0),
+  `file_type`, `session_code`, `left_num`, `x`/`y`, `cast_width`/`cast_height`,
+  `reason`. Émet 2001 et rend le corps envoyé.
+
+### Selftest d'intégration
+
+`engine/selftest.py` (section « canal B via DspEngine : FileTransferService ») :
+faux client WS canal B → `DspEngine` → `FileTransferService` :
+1004 entrant routé + `incoming_files`, `request_file_list` → 1001 émis (point/cast/
+fileType vérifiés) → 1002 renvoyé par le faux tél → future résolu + `files`/
+`last_list` à jour + événements `on_event("filetransfer")` (out 1001, in 1002),
+2001 `send_file_to_phone`/`push_file_to_phone`, 2003/2002 entrants (statut des
+pushes), `send_file_to_phone_cancel` (2002) et `send_file_to_pc_done` (1006),
+1003 entrant → `FileTransferError` + `last_failed`. `selftest.py` (dsp) couvre les
+routes `/file_transfer_list` / `/file_transfer_send` (succès + 400) et la
+remontée `synergy_file_transfer_callback` vers l'abonné IPC.
+
+### Reste à valider en réel (téléphone rebranché)
+
+- Ouverture du canal B wss 8080 par le tél 17.x (bloquant T32 : le 17.x n'ouvre pas
+  le ws ; les trames `file_transfer` ne partiront que si le canal est établi).
+- 1001→1002 avec un vrai `point_x/point_y` dans le miroir (fenêtre HeyCast) et
+  `castwidth/castheight` réels ; format effectif des `fileUri` (`content://…`).
+- 1004/3001 réels (réception de fichiers + ouverture PC) et push 2001 avec le
+  serveur fichier HTTP PC (`sendprot`) branché côté shim (T29/T30).
+
 ## Selftest
 
 `cd src/dsp-service && python3 selftest_filetransfer.py` simule un téléphone

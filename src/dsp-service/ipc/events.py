@@ -14,6 +14,8 @@ S'y ajoute `connect_callback` (`BRIDGE_EVENT.CONNECT_CALLBACK` de l'officiel
 
 `child_process_callback` porte le corps officiel spécial
 `{"event":"OnChildProcessExit","data":{"status":…,"pid":…}}` (NATIFS-CONTRATS §2.3).
+`synergy_file_transfer_callback` (T33) remonte les événements `file_transfer` 17.x
+du canal B (`{direction, cmd, cmd_name, body, files, ts}`) aux abonnés IPC.
 
 Transport Linux : socket Unix orienté flux, écoutée par ce service. Les événements
 d'état (`bind_service`, `databus_callback_enable`…) peuvent être mémorisés pour être
@@ -41,6 +43,7 @@ EVENTS = (
     "ptc_exit",
     "onLogBroadcast",
     "connect_callback",
+    "synergy_file_transfer_callback",
 )
 
 CONNECT_EVENTS = ("onConnectRequested", "onConnected", "onDisconnected", "onError")
@@ -185,3 +188,7 @@ class EventBus:
         if event not in CONNECT_EVENTS:
             raise ValueError(f"connect_callback : événement inconnu {event!r}")
         self.emit("connect_callback", {"event": event, "data": dict(data or {})})
+
+    def synergy_file_transfer_callback(self, body: dict) -> None:
+        """Événement `file_transfer` du canal B 17.x (T33)."""
+        self.emit("synergy_file_transfer_callback", {**body})

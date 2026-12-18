@@ -10,6 +10,8 @@ journalisés (CONTRATS-DSP §2.1).
 
 Alias : `GET /get_channel_local_ip` (officiel 16.0.33, background.js@138585) est
 accepté en plus du nom contractuel `/get_channel_local_ip_with_device_id`.
+Ajouts Linux hors contrat 16.0.33 : `/file_transfer_list` et `/file_transfer_send`
+(canal B 17.x, T33 — docs/FILE-TRANSFER.md).
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ ENDPOINTS = (
     "statistics_setting",
     "statistics_record",
     "file_transfer_status",
+    "file_transfer_list",
+    "file_transfer_send",
     "set_websocket_status",
     "cleanup_committed_backup",
     "prepare_app_update",
@@ -227,6 +231,12 @@ class DspRoutes:
 
     def route_file_transfer_status(self, params):
         return self.service.file_transfer_status(_dict(params))
+
+    def route_file_transfer_list(self, params):
+        return self.service.file_transfer_list(_dict(params))
+
+    def route_file_transfer_send(self, params):
+        return self.service.file_transfer_send(_dict(params))
 
     def route_set_websocket_status(self, params):
         return self.service.set_websocket_status(params)

@@ -47,6 +47,7 @@ if ROOT not in sys.path:
 from engine import CastConfigError, DspEngine                      # noqa: E402
 from engine import cast as cast_mod, scp as scp_mod, tl as tl_mod  # noqa: E402
 from engine import sdp as sdp_mod                                # noqa: E402
+from engine.filetransfer import FileTransferError                # noqa: E402
 
 ENGINE_ID = "9F0928687F48"
 PHONE_ID = "A1B2C3D4E5F6"
@@ -1057,6 +1058,162 @@ async def check_synergy_wss(tmpdir: str) -> None:
               "DspEngine : cmd vdc_audio_disable émis")
         check(list(engine3.synergy_events) and engine3.synergy_last_cmd is not None,
               "DspEngine : journal synergy_events / synergy_last_cmd alimenté")
+
+        # ------------- T33 : FileTransferService raccordé au canal B
+        section("canal B via DspEngine : FileTransferService (1001 -> 1002, 2001, événements)")
+        check(any(f.get("fileName") == "b.jpg"
+                  for f in engine3.filetransfer.incoming_files)
+              and any(e == "filetransfer" and b.get("direction") == "in"
+                      and b.get("cmd") == 1004
+                      and (b.get("files") or [{}])[0].get("fileName") == "b.jpg"
+                      for e, b in events3),
+              "1004 entrant routé vers FileTransferService + événement filetransfer",
+              str(engine3.filetransfer.incoming_files))
+
+        list_task = asyncio.ensure_future(engine3.request_file_list(
+            x=100, y=200, cast_width=1272, cast_height=2772, file_type="image",
+            timeout=3.0))
+        _, payload = await _wss_server_frame(reader3)
+        req_msg = (json.loads(payload.decode()).get("msg_body") or {})
+        req_inner = json.loads(req_msg.get("cmd_body") or "{}")
+        check(req_msg.get("cmd_type") == "file_transfer"
+              and req_inner.get("cmd") == 1001
+              and req_inner.get("point_x") == 100 and req_inner.get("point_y") == 200
+              and req_inner.get("castwidth") == 1272
+              and req_inner.get("castheight") == 2772
+              and req_inner.get("fileType") == "image",
+              "request_file_list -> SynergyCmd file_transfer 1001 (point/cast/type)",
+              str(req_inner)[:120])
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "file_transfer",
+                         "cmd_body": json.dumps(synergy.file_transfer_body(
+                             synergy.FT_SEND_FILE_PREVIEW_TO_PC_DONE,
+                             file_type="image", x=100, y=200,
+                             cast_width=1272, cast_height=2772,
+                             files=[synergy.transfer_file_info(
+                                 "cat.jpg", 4321, "deadbeef",
+                                 "content://cat", "aGk=")])),
+                         "cmd_value": -1},
+            "src_role": "synergy", "timestamp": int(time.time() * 1000)})
+        listed = await asyncio.wait_for(list_task, 3)
+        check(listed.get("cmd") == 1002
+              and listed.get("fileType") == "image"
+              and [f.get("fileName") for f in listed.get("files") or []]
+              == ["cat.jpg"]
+              and engine3.filetransfer.files == listed.get("files")
+              and engine3.filetransfer.last_list is not None,
+              "réponse 1002 traitée : future résolu + files/last_list à jour",
+              str(listed)[:120])
+        check(any(e == "filetransfer" and b.get("direction") == "out"
+                  and b.get("cmd") == 1001 for e, b in events3)
+              and any(e == "filetransfer" and b.get("direction") == "in"
+                      and b.get("cmd") == 1002
+                      and (b.get("files") or [{}])[0].get("fileName") == "cat.jpg"
+                      for e, b in events3),
+              "événements on_event('filetransfer') émis (out 1001 + in 1002)",
+              str([(e, b.get("direction"), b.get("cmd"))
+                   for e, b in events3[-4:]]))
+
+        push_body = engine3.send_file_to_phone(
+            [synergy.transfer_file_info("dog.mp4", 2048, "cafe",
+                                        "file:///tmp/dog.mp4")],
+            file_server_ip="127.0.0.1", file_server_port=7236,
+            file_type="video", session_code="push-1")
+        _, payload = await _wss_server_frame(reader3)
+        push_msg = (json.loads(payload.decode()).get("msg_body") or {})
+        push_inner = json.loads(push_msg.get("cmd_body") or "{}")
+        check(push_msg.get("cmd_type") == "file_transfer"
+              and push_inner.get("cmd") == 2001
+              and push_inner.get("fileServerIp") == "127.0.0.1"
+              and push_inner.get("fileServerPort") == 7236
+              and push_inner.get("sessionCode") == "push-1"
+              and push_inner.get("files", [{}])[0].get("fileName") == "dog.mp4"
+              and engine3.filetransfer.outgoing_pushes[-1] is push_body,
+              "send_file_to_phone -> 2001 (fileServerIp/Port, files[0], sessionCode)",
+              str(push_inner)[:140])
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "file_transfer",
+                         "cmd_body": json.dumps(synergy.file_transfer_body(
+                             synergy.FT_SEND_FILE_TO_PHONE_DONE,
+                             session_code="push-1")),
+                         "cmd_value": -1},
+            "src_role": "synergy", "timestamp": int(time.time() * 1000)})
+        ok_done = await wait_for(lambda: any(
+            p.get("sessionCode") == "push-1" and p.get("status") == "done"
+            for p in engine3.filetransfer.outgoing_pushes), 2)
+        check(ok_done, "2003 entrant -> push marqué done")
+
+        pushed = engine3.push_file_to_phone(
+            synergy.transfer_file_info("note.txt", 12, "aa",
+                                       "file:///tmp/note.txt"),
+            file_server_ip="127.0.0.1", file_server_port=7237,
+            session_code="push-2")
+        _, payload = await _wss_server_frame(reader3)
+        push2_inner = json.loads((json.loads(payload.decode()).get("msg_body")
+                                  or {}).get("cmd_body") or "{}")
+        check(push2_inner.get("cmd") == 2001
+              and push2_inner.get("files", [{}])[0].get("fileName") == "note.txt"
+              and pushed.get("cmd") == 2001,
+              "push_file_to_phone -> 2001 (fichier unique)", str(push2_inner)[:100])
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "file_transfer",
+                         "cmd_body": json.dumps(synergy.file_transfer_body(
+                             synergy.FT_SEND_FILE_TO_PHONE_CANCEL,
+                             session_code="push-2")),
+                         "cmd_value": -1},
+            "src_role": "synergy", "timestamp": int(time.time() * 1000)})
+        ok_cancel = await wait_for(lambda: any(
+            p.get("sessionCode") == "push-2" and p.get("status") == "cancelled"
+            for p in engine3.filetransfer.outgoing_pushes), 2)
+        check(ok_cancel, "2002 entrant -> push marqué cancelled")
+
+        sent_cancel = engine3.send_file_to_phone_cancel(
+            session_code="push-2", reason="stop")
+        _, payload = await _wss_server_frame(reader3)
+        cancel_msg = (json.loads(payload.decode()).get("msg_body") or {})
+        cancel_inner = json.loads(cancel_msg.get("cmd_body") or "{}")
+        check(cancel_msg.get("cmd_type") == "file_transfer"
+              and cancel_inner.get("cmd") == 2002
+              and cancel_inner.get("sessionCode") == "push-2"
+              and cancel_inner.get("reason") == "stop"
+              and sent_cancel.get("cmd") == 2002,
+              "send_file_to_phone_cancel -> 2002", str(cancel_inner)[:120])
+        done_body = engine3.send_file_to_pc_done(session_code="pc-1", reason="ok")
+        _, payload = await _wss_server_frame(reader3)
+        done_inner = json.loads((json.loads(payload.decode()).get("msg_body")
+                                 or {}).get("cmd_body") or "{}")
+        check(done_inner.get("cmd") == 1006 and done_body.get("cmd") == 1006,
+              "send_file_to_pc_done -> 1006", str(done_inner)[:120])
+
+        fail_task = asyncio.ensure_future(engine3.request_file_list(
+            x=1, y=2, timeout=3.0))
+        _, payload = await _wss_server_frame(reader3)
+        fail_inner = json.loads((json.loads(payload.decode()).get("msg_body")
+                                 or {}).get("cmd_body") or "{}")
+        check(fail_inner.get("cmd") == 1001 and fail_inner.get("point_x") == 1,
+              "request_file_list (2e) -> 1001 émis", str(fail_inner)[:80])
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "file_transfer",
+                         "cmd_body": json.dumps(synergy.file_transfer_body(
+                             synergy.FT_SEND_FILE_PREVIEW_TO_PC_FAIL,
+                             reason="denied")),
+                         "cmd_value": -1},
+            "src_role": "synergy", "timestamp": int(time.time() * 1000)})
+        fail_text = ""
+        try:
+            await asyncio.wait_for(fail_task, 3)
+        except FileTransferError as exc:
+            fail_text = str(exc)
+        check("denied" in fail_text
+              and engine3.filetransfer.last_failed is not None
+              and any(e == "filetransfer" and b.get("direction") == "in"
+                      and b.get("cmd") == 1003 for e, b in events3),
+              "réponse 1003 -> FileTransferError + last_failed/événement",
+              fail_text)
 
         # /start_mirror initié PC : SynergyCmd + cast_sequence (rsp_odmf_key)
         class _StubSession:

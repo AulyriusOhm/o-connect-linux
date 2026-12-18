@@ -60,6 +60,8 @@ Points tranchés pour le portage Linux (à connaître du socle `dsp-ipc`) :
          émis aussi par le moteur juste après `onConnected` pour `Oplus_MacConnect`
          `{"key":"switchStatus","value":"<JSON>"}` (bouton cast de l'UI 16.0.33 :
          `getHaveShowCastButton` exige `deviceType != 10` et `CastAbility >= 1000`) ;
+       ("filetransfer", {event, direction, cmd, cmd_name, body, files, ts})
+         — événements `file_transfer` du canal B (1001→1002, 1004, 2001…) ;
        ("agent_found", device) / ("peer_info", device) / ("agent_lost",
          {"deviceId": str}) — `device` inclut `deviceId`, `deviceName`,
          `deviceType`, `ip`, `deviceIp`, `isSameAccount`, `online`, `connected`,
@@ -85,7 +87,7 @@ import subprocess
 from typing import Callable, Optional
 
 from . import cast as cast_mod
-from . import epi, scp, sdp, synergy, wfd
+from . import epi, filetransfer, scp, sdp, synergy, wfd
 from .cast import CastConfigError
 
 __all__ = ["DspEngine", "CastConfigError", "switch_status"]
@@ -198,6 +200,11 @@ class DspEngine:
         self.synergy_last_cmd: Optional[dict] = None
         self.synergy_mirror_ready: Optional[bool] = None
         self.wss_start_mirror_sent = 0
+        self.filetransfer = filetransfer.FileTransferService(
+            send=lambda text: self.send_file_transfer(text),
+            log=lambda text: self.log(f"[filetransfer] {text}"),
+            on_event=self._on_filetransfer_event)
+        self.filetransfer_events: list[dict] = []
         self._synergy_trigger_file = os.environ.get(
             "SYNERGY_TRIGGER_FILE", "/tmp/oplus-synergy-start-mirror")
         self._synergy_trigger_task: Optional[asyncio.Task] = None
@@ -286,6 +293,10 @@ class DspEngine:
             self.log(f"[wss] file_transfer reçu cmd={code!r} files={count}")
             self._synergy_record("cmd", {**payload, "file_transfer": parsed,
                                          "file_cmd": code})
+            try:
+                self.filetransfer.handle_synergy_message(payload)
+            except filetransfer.FileTransferError as exc:
+                self.log(f"[wss] file_transfer illisible : {exc}")
             return
         if cmd_type == synergy.CMD_KEY_EVENTS:
             parsed = synergy.parse_inner_json(body)
@@ -377,6 +388,86 @@ class DspEngine:
             body = json.dumps(body, separators=(",", ":"))
         return self.send_synergy_cmd(synergy.CMD_FILE_TRANSFER, body,
                                      target=target)
+
+    def _on_filetransfer_event(self, event: str, payload: dict) -> None:
+        entry = {"event": event, **payload}
+        self.filetransfer_events.append(entry)
+        if len(self.filetransfer_events) > 256:
+            del self.filetransfer_events[:128]
+        self._emit("filetransfer", entry)
+
+    # -------------------------------------------- API filetransfer (canal B)
+    def send_file_list_request(self, *, x: int = 0, y: int = 0,
+                               cast_width: int = 0, cast_height: int = 0,
+                               file_type: str = "", session_code: str = "",
+                               left_num: int = 0) -> dict:
+        """Émet 1001 (`SEND_FILE_PREVIEW_TO_PC`) sans attendre la réponse."""
+        return self.filetransfer.send_list_request(
+            x=x, y=y, cast_width=cast_width, cast_height=cast_height,
+            file_type=file_type, session_code=session_code, left_num=left_num)
+
+    async def request_file_list(self, *, x: int = 0, y: int = 0,
+                                cast_width: int = 0, cast_height: int = 0,
+                                file_type: str = "", session_code: str = "",
+                                left_num: int = 0,
+                                timeout: Optional[float] = 5.0) -> dict:
+        """1001 puis attente de la réponse 1002 (corps `FileTransferCmdBody`)."""
+        return await self.filetransfer.request_list(
+            x=x, y=y, cast_width=cast_width, cast_height=cast_height,
+            file_type=file_type, session_code=session_code,
+            left_num=left_num, timeout=timeout)
+
+    def send_file_to_phone(self, files, *, file_server_ip: str,
+                           file_server_port: int, **kwargs) -> dict:
+        """2001 (`SEND_FILE_TO_PHONE`) : le tél se connecte à `ip:port`."""
+        return self.filetransfer.send_file_to_phone(
+            files, file_server_ip=file_server_ip,
+            file_server_port=file_server_port, **kwargs)
+
+    def push_file_to_phone(self, file: dict, *, file_server_ip: str,
+                           file_server_port: int, **kwargs) -> dict:
+        """Raccourci 2001 pour un unique `TransferFileInfo`."""
+        return self.filetransfer.push_file_to_phone(
+            file, file_server_ip=file_server_ip,
+            file_server_port=file_server_port, **kwargs)
+
+    def send_file_to_phone_cancel(self, *, session_code: str = "",
+                                  reason: str = "") -> dict:
+        return self.filetransfer.send_file_to_phone_cancel(
+            session_code=session_code, reason=reason)
+
+    def send_file_to_phone_done(self, *, session_code: str = "",
+                                reason: str = "") -> dict:
+        return self.filetransfer.send_file_to_phone_done(
+            session_code=session_code, reason=reason)
+
+    def send_file_to_pc_cancel(self, *, session_code: str = "",
+                               reason: str = "") -> dict:
+        return self.filetransfer.send_file_to_pc_cancel(
+            session_code=session_code, reason=reason)
+
+    def send_file_to_pc_done(self, *, session_code: str = "",
+                             reason: str = "") -> dict:
+        return self.filetransfer.send_file_to_pc_done(
+            session_code=session_code, reason=reason)
+
+    def send_file_list_failed(self, *, session_code: str = "",
+                              reason: str = "") -> dict:
+        return self.filetransfer.send_list_failed(
+            session_code=session_code, reason=reason)
+
+    def send_play_file_on_pc_cancel(self, *, session_code: str = "",
+                                    reason: str = "") -> dict:
+        return self.filetransfer.send_play_file_on_pc_cancel(
+            session_code=session_code, reason=reason)
+
+    def send_play_file_on_pc_done(self, *, session_code: str = "",
+                                  reason: str = "") -> dict:
+        return self.filetransfer.send_play_file_on_pc_done(
+            session_code=session_code, reason=reason)
+
+    def file_transfer_snapshot(self) -> dict:
+        return self.filetransfer.snapshot()
 
     def send_key_events(self, key_name: str, event_type: int = 0,
                         display_id: int = 0,

@@ -55,7 +55,8 @@ EXPECTED_ENDPOINTS = {
     "reject_connection", "start_child_process", "kill_child_process",
     "notify_process_restart", "ui_process_exit", "set_log_mode", "set_file_path",
     "auto_upload_log_feedback", "statistics_setting", "statistics_record",
-    "file_transfer_status", "set_websocket_status", "cleanup_committed_backup",
+    "file_transfer_status", "file_transfer_list", "file_transfer_send",
+    "set_websocket_status", "cleanup_committed_backup",
     "prepare_app_update", "commit_app_update",
     "request_connection", "stop_connection", "cancel_connection",
     "accept_connection", "discovery_query", "probe_devices",
@@ -118,6 +119,8 @@ class FakeEngine:
         self.toggle_calls: list = []
         self.disconnect_closes = True
         self.disconnect_data: dict = {}
+        self.list_calls: list[dict] = []
+        self.push_calls: list[dict] = []
 
     async def start(self) -> None:
         self.started = True
@@ -163,6 +166,35 @@ class FakeEngine:
     def update_senseless_toggle_status(self, value) -> int:
         self.toggle_calls.append(value)
         return value
+
+    async def request_file_list(self, *, x=0, y=0, cast_width=0,
+                                cast_height=0, file_type="", session_code="",
+                                left_num=0, timeout=5.0) -> dict:
+        self.list_calls.append({"x": x, "y": y, "cast_width": cast_width,
+                                "cast_height": cast_height,
+                                "file_type": file_type,
+                                "session_code": session_code,
+                                "left_num": left_num, "timeout": timeout})
+        return {"cmd": 1002, "cmd_name": "SEND_FILE_PREVIEW_TO_PC_DONE",
+                "fileType": file_type or "image", "fileNum": 1,
+                "leftnum": left_num, "point_x": x, "point_y": y,
+                "castwidth": cast_width, "castheight": cast_height,
+                "fileServerIp": "", "fileServerPort": 0,
+                "sessionCode": session_code, "reason": "",
+                "files": [{"fileName": "cat.jpg", "fileSize": 4321,
+                           "file_md5": "deadbeef",
+                           "fileUri": "content://cat", "img_base64": ""}]}
+
+    def send_file_to_phone(self, files, *, file_server_ip,
+                           file_server_port, **kwargs) -> dict:
+        self.push_calls.append({"files": files, "file_server_ip": file_server_ip,
+                                "file_server_port": file_server_port, **kwargs})
+        return {"cmd": 2001, "cmd_name": "SEND_FILE_TO_PHONE",
+                "fileType": kwargs.get("file_type", ""),
+                "fileServerIp": file_server_ip,
+                "fileServerPort": file_server_port,
+                "sessionCode": kwargs.get("session_code", ""),
+                "files": files}
 
     def emit(self, event: str, body: dict) -> None:
         if self.on_event is not None:
@@ -251,10 +283,10 @@ async def check_http_and_events() -> None:
     await http.start()
 
     check(set(ROUTES) == EXPECTED_ENDPOINTS,
-          "42 endpoints : CONTRATS-DSP §2.1 + surface officielle 16.0.33",
-          f"{len(ROUTES)} routes")
-    check(len(ENDPOINTS) == 42 and set(ENDPOINTS) == EXPECTED_ENDPOINTS,
-          "ENDPOINTS == les 42 endpoints (contrat + appels renderer/main)")
+          "44 endpoints : 42 CONTRATS-DSP §2.1 + surface officielle 16.0.33 "
+          "+ 2 file_transfer (T33)", f"{len(ROUTES)} routes")
+    check(len(ENDPOINTS) == 44 and set(ENDPOINTS) == EXPECTED_ENDPOINTS,
+          "ENDPOINTS == les 44 endpoints (contrat + appels renderer/main + T33)")
     check(ALIASES == {"get_channel_local_ip": "get_channel_local_ip_with_device_id"},
           "alias officiel 16.0.33 /get_channel_local_ip accepté")
     check(os.path.exists(IPC_PATH), "socket Unix IPC créée", IPC_PATH)
@@ -573,6 +605,65 @@ async def check_http_and_events() -> None:
         "/file_transfer_status?scope=9&params=" + params_of({"is_file_transferring": True}))
     check(status == 200 and service.file_transfer is True,
           "/file_transfer_status mémorisé")
+
+    status, reply = await client.request(
+        "/file_transfer_list?scope=1&params="
+        + params_of({"x": 120, "y": 340, "cast_width": 1272,
+                     "cast_height": 2772, "file_type": "image",
+                     "timeout": 2}))
+    check(status == 200 and reply["status"] == 200
+          and reply["data"]["cmd"] == 1002
+          and reply["data"]["files"][0]["fileName"] == "cat.jpg"
+          and fake.list_calls[-1] == {"x": 120, "y": 340,
+                                      "cast_width": 1272,
+                                      "cast_height": 2772,
+                                      "file_type": "image",
+                                      "session_code": "", "left_num": 0,
+                                      "timeout": 2.0},
+          "/file_transfer_list {x,y,cast_*,file_type} -> 1002 (fichiers)",
+          json.dumps(reply)[:160])
+    status, reply = await client.request(
+        "/file_transfer_list?scope=1&params=" + params_of({"x": "abc"}))
+    check(status == 400, "/file_transfer_list x invalide -> HTTP 400",
+          json.dumps(reply))
+
+    send_files = [{"fileName": "dog.mp4", "fileSize": 2048,
+                   "file_md5": "cafe", "fileUri": "file:///tmp/dog.mp4",
+                   "img_base64": ""}]
+    status, reply = await client.request(
+        "/file_transfer_send?scope=1&params="
+        + params_of({"files": send_files, "file_server_ip": "127.0.0.1",
+                     "file_server_port": 7236, "file_type": "video",
+                     "session_code": "push-1"}))
+    push_call = fake.push_calls[-1]
+    check(status == 200 and reply["data"]["cmd"] == 2001
+          and reply["data"]["fileServerIp"] == "127.0.0.1"
+          and reply["data"]["files"][0]["fileName"] == "dog.mp4"
+          and push_call["file_server_ip"] == "127.0.0.1"
+          and push_call["file_server_port"] == 7236
+          and push_call["file_type"] == "video"
+          and push_call["session_code"] == "push-1",
+          "/file_transfer_send -> 2001 (files, ip/port, session)",
+          json.dumps(reply)[:160])
+    status, reply = await client.request(
+        "/file_transfer_send?scope=1&params="
+        + params_of({"file_server_ip": "127.0.0.1", "file_server_port": 7236}))
+    check(status == 400, "/file_transfer_send sans files -> HTTP 400",
+          json.dumps(reply))
+
+    fake.emit("filetransfer", {"event": "filetransfer", "direction": "in",
+                               "cmd": 1002,
+                               "cmd_name": "SEND_FILE_PREVIEW_TO_PC_DONE",
+                               "body": {"cmd": 1002},
+                               "files": [{"fileName": "cat.jpg"}], "ts": 1})
+    msg, _ = await subscriber.expect("synergy_file_transfer_callback")
+    ft_evt = json.loads(msg)
+    check(ft_evt.get("direction") == "in" and ft_evt.get("cmd") == 1002
+          and ft_evt.get("files", [{}])[0].get("fileName") == "cat.jpg"
+          and service.file_transfer_events
+          and service.file_transfer_events[-1]["cmd"] == 1002,
+          "événement moteur filetransfer -> abonné IPC "
+          "synergy_file_transfer_callback", msg)
     status, reply = await client.request(
         "/auto_upload_log_feedback?scope=1&params="
         + params_of({"randomid": "r1", "switch": 1, "devices_list": []}))
@@ -878,9 +969,10 @@ async def check_http_and_events() -> None:
     check(json.loads(msg) == {"status": "service_disconnected"},
           "bind_service service_disconnected émis à l'arrêt", repr(msg))
 
-    check(len(EVENTS) == 11 and "connect_callback" in EVENTS,
-          "vocabulaire dsp-event : 10 événements §2.2 + connect_callback (officiel)",
-          str(len(EVENTS)))
+    check(len(EVENTS) == 12 and "connect_callback" in EVENTS
+          and "synergy_file_transfer_callback" in EVENTS,
+          "vocabulaire dsp-event : 10 événements §2.2 + connect_callback "
+          "+ synergy_file_transfer_callback (T33)", str(len(EVENTS)))
     try:
         events.emit("onInvention", {})
         check(False, "événement hors vocabulaire refusé")
