@@ -29,6 +29,7 @@ n'est pas spécifique à Windows, seul le transport change (pipe nommé → sock
 |---|---|---|---|
 | `cast-service` | `app_process/phoneCast.exe` + `odmf.dll` | HTTP sur socket Unix + flux d'événements | ODMF (`docs/ODMF-SINK-SPEC.md`) |
 | `dsp-service` | `daemon/devicespace.exe` | idem | Panta / SCP (à spécifier) |
+| `rc-service` | `daemon/oplus_remote_service.exe` + `oplus_remote_ui.exe` | HTTP `/tmp/dsprc-ipc` + `/tmp/dsprcui-ipc`, événements `/tmp/dsprc-event` + `/tmp/dsprcui-event` (`docs/RC-SERVICE.md`) | aucun (WS cloud OPPO indisponible sans compte) — actions hôte locales |
 
 Priorité : `cast-service` (miroir d'écran = le besoin n°1).
 

@@ -4,7 +4,7 @@
 #
 #   ./scripts/run-lan.sh                # pile complète : identité cast-service -> dsp-service -> UI officielle
 #   ./scripts/run-lan.sh --daemon       # idem, détachée de la session shell (survit à la fin du lanceur)
-#   ./scripts/run-lan.sh --stack-only   # cast-service + dsp-service vivants, sans Electron (débogage protocole)
+#   ./scripts/run-lan.sh --stack-only   # cast-service + dsp-service + rc-service vivants, sans Electron (débogage protocole)
 #   ./scripts/run-lan.sh --stop         # arrêt groupé de la pile
 #   ./scripts/run-lan.sh --status       # pids, ports, identité, dernières lignes utiles des logs
 #
@@ -30,6 +30,9 @@
 #   2. dsp-service (vrai DspEngine) : SDP 10150 / SCP 10152 / EPI 46888,47888,48888 sur
 #      0.0.0.0, ANNOUNCE TCP vers 192.168.42.10:10150 toutes les OC_LAN_ANNOUNCE_INTERVAL s.
 #      Lancé ici (HARNESS_NO_DSP=1) pour survivre aux relances de l'UI.
+#   2bis. rc-service : HTTP /tmp/dsprc-ipc + /tmp/dsprcui-ipc (35 + 1 routes UI 16.0.33,
+#      scope=5) et événements /tmp/dsprc-event + /tmp/dsprcui-event. Sans lui, les RPC
+#      remote control de l'UI échouent en ECONNREFUSED/ENOENT.
 #   3. UI officielle 16.0.33 (Electron + harnais, DISPLAY=:0, HARNESS_LOG dans oc-lan/).
 #      On ne passe pas par harness/run.sh : son kill_leftovers tuerait cast-service et
 #      dsp-service et il efface les sockets d'événements ; on rejoue ses gardes ici
@@ -73,6 +76,12 @@ export CAST_IPC_SOCKET="${CAST_IPC_SOCKET:-/tmp/oplus-cast-ipc}"
 export CAST_EVENT_SOCKET="${CAST_EVENT_SOCKET:-/tmp/oplus-cast-event}"
 export DSP_IPC_SOCKET="${DSP_IPC_SOCKET:-/tmp/oplus-dsp-ipc}"
 export DSP_EVENT_SOCKET="${DSP_EVENT_SOCKET:-/tmp/oplus-dsp-event}"
+export RC_IPC_SOCKET="${RC_IPC_SOCKET:-/tmp/dsprc-ipc}"
+export RCUI_IPC_SOCKET="${RCUI_IPC_SOCKET:-/tmp/dsprcui-ipc}"
+export RC_EVENT_SOCKET="${RC_EVENT_SOCKET:-/tmp/dsprc-event}"
+export RCUI_EVENT_SOCKET="${RCUI_EVENT_SOCKET:-/tmp/dsprcui-event}"
+export RC_HISTORY_PATH="${RC_HISTORY_PATH:-$HOME/.local/state/oplus-connect/rc-history.json}"
+export RC_FILE_QUEUE_PATH="${RC_FILE_QUEUE_PATH:-$HOME/.local/state/oplus-connect/rc-file-queue.json}"
 export CAST_OWNER_LOCK="${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}"
 IDENTITY_JSON="${CAST_IDENTITY_PUBLISH:-/tmp/oplus-cast-identity.json}"
 export DISPLAY="${DISPLAY:-:0}"
@@ -123,7 +132,7 @@ kill_worktree_services() {
   for pid in $(pgrep -f "python3 -m main" 2>/dev/null); do
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
     case "$cwd" in
-      "$ROOT"/src/cast-service|"$ROOT"/src/dsp-service) kill -9 "$pid" 2>/dev/null ;;
+      "$ROOT"/src/cast-service|"$ROOT"/src/dsp-service|"$ROOT"/src/rc-service) kill -9 "$pid" 2>/dev/null ;;
     esac
   done
 }
@@ -134,6 +143,7 @@ stop_all() {
   kill_scoped_electrons
   stop_pidfile "$LOG_DIR/cast-service.pid"
   stop_pidfile "$LOG_DIR/dsp-service.pid"
+  stop_pidfile "$LOG_DIR/rc-service.pid"
   kill_worktree_services
   rm -f "$LOG_DIR/run-lan.pid"
 }
@@ -221,7 +231,7 @@ PY
 status() {
   local pid
   say "mode LAN : PC=$HOST_IP téléphone=$PHONE_IP log_dir=$LOG_DIR"
-  for name in dsp-service cast-service electron; do
+  for name in dsp-service rc-service cast-service electron; do
     f="$LOG_DIR/$name.pid"
     if [ -f "$f" ] && pid_alive "$(cat "$f" 2>/dev/null)"; then
       say "  $name : pid $(cat "$f") (vivant)"
@@ -248,14 +258,15 @@ status() {
   fi
   say "  verrou propriétaire cast-service $CAST_OWNER_LOCK : $lockstate"
   say "  identité ODMF : $(identity_ok 2>&1 | head -1)"
-  say "  sockets : $(ls "$DSP_IPC_SOCKET" "$DSP_EVENT_SOCKET" "$CAST_IPC_SOCKET" "$CAST_EVENT_SOCKET" 2>/dev/null | paste -sd' ' -)"
+  say "  sockets : $(ls "$DSP_IPC_SOCKET" "$DSP_EVENT_SOCKET" "$CAST_IPC_SOCKET" "$CAST_EVENT_SOCKET" "$RC_IPC_SOCKET" "$RCUI_IPC_SOCKET" "$RC_EVENT_SOCKET" "$RCUI_EVENT_SOCKET" 2>/dev/null | paste -sd' ' -)"
   if [ -f "$LOG_DIR/dsp-service.log" ]; then
     say "  dsp : $(grep -c 'SDP ANNOUNCE envoyé' "$LOG_DIR/dsp-service.log" 2>/dev/null) ANNOUNCE envoyé(s), $(grep -c 'SDP QUERY' "$LOG_DIR/dsp-service.log" 2>/dev/null) QUERY reçue(s)"
     grep -E 'SDP (ANNOUNCE|QUERY)|CAST |moteur protocole prêt|\[epi\]' "$LOG_DIR/dsp-service.log" 2>/dev/null | tail -n 8 | sed 's/^/    /'
   fi
-  for f in "$LOG_DIR/cast-service.log" "$LOG_DIR/harness-internal.log"; do
+  for f in "$LOG_DIR/cast-service.log" "$LOG_DIR/rc-service.log" "$LOG_DIR/harness-internal.log"; do
     [ -f "$f" ] && say "  $(basename "$f") : $(wc -l < "$f") lignes"
   done
+  [ -f "$LOG_DIR/rc-service.log" ] && tail -n 2 "$LOG_DIR/rc-service.log" | sed 's/^/    /'
   [ -f "$LOG_DIR/cast-service.log" ] && tail -n 4 "$LOG_DIR/cast-service.log" | sed 's/^/    /'
   [ -f "$LOG_DIR/harness-internal.log" ] && grep -E 'WINDOW did-finish-load|UNCAUGHT|REJECTION|SPAWN.*phoneCast|SELF-EXIT' "$LOG_DIR/harness-internal.log" | tail -n 6 | sed 's/^/    /'
   return 0
@@ -325,7 +336,8 @@ fi
 kill_scoped_electrons
 kill_worktree_services
 sleep 0.5
-rm -f "$DSP_IPC_SOCKET" "$DSP_EVENT_SOCKET" "$CAST_IPC_SOCKET" "$CAST_EVENT_SOCKET"
+rm -f "$DSP_IPC_SOCKET" "$DSP_EVENT_SOCKET" "$CAST_IPC_SOCKET" "$CAST_EVENT_SOCKET" \
+      "$RC_IPC_SOCKET" "$RCUI_IPC_SOCKET" "$RC_EVENT_SOCKET" "$RCUI_EVENT_SOCKET"
 
 # --- 3. cast-service : identité ODMF + signalisation 7236 -------------------
 # Propriétaire unique : le processus qui tient le verrou $CAST_OWNER_LOCK possède le socket
@@ -383,15 +395,33 @@ else
   grep -E 'SDP ANNOUNCE' "$LOG_DIR/dsp-service.log" | tail -n 3 | sed 's/^/    /'
 fi
 
+# --- 4bis. rc-service : remote control local (dsprc-ipc / dsprcui-ipc + événements) ---
+# Les 27 routes scope=5 appelées par l'UI 16.0.33 (lock_screen, set_audio, historique,
+# send_file, permissions, data_trans_session…) et /set_privacy_screen_user sur rcui.
+# Le WS cloud OPPO n'étant pas joignable sans compte, le service répond localement :
+# actions hôte réelles (loginctl, systemd-inhibit, wpctl/pactl, /etc/os-release),
+# historique/transferts persistés, stubs typés pour le reste.
+printf '===== %s rc-service (ipc=%s rcui=%s) =====\n' "$(date -Is)" "$RC_IPC_SOCKET" "$RCUI_IPC_SOCKET" >> "$LOG_DIR/rc-service.log"
+( cd "$ROOT/src/rc-service" && exec python3 -m main ) >> "$LOG_DIR/rc-service.log" 2>&1 &
+echo $! > "$LOG_DIR/rc-service.pid"
+if ! wait_file "$RC_IPC_SOCKET" 20 || ! wait_file "$RCUI_IPC_SOCKET" 20 \
+   || ! wait_file "$RC_EVENT_SOCKET" 20 || ! wait_file "$RCUI_EVENT_SOCKET" 20; then
+  say "ÉCHEC rc-service : sockets $RC_IPC_SOCKET / $RCUI_IPC_SOCKET / $RC_EVENT_SOCKET / $RCUI_EVENT_SOCKET absents"
+  tail -n 30 "$LOG_DIR/rc-service.log" >&2
+  exit 1
+fi
+say "rc-service prêt : IPC $RC_IPC_SOCKET + $RCUI_IPC_SOCKET, événements $RC_EVENT_SOCKET + $RCUI_EVENT_SOCKET (dry_run=${RC_DRY_RUN:-0})"
+
 START_TS=$(date +%s)
 elapsed() { echo $(( $(date +%s) - START_TS )); }
 
 if [ "$MODE" = stack ]; then
-  say "mode stack seule : cast-service + dsp-service vivants (Ctrl-C ou --stop pour arrêter)"
+  say "mode stack seule : cast-service + dsp-service + rc-service vivants (Ctrl-C ou --stop pour arrêter)"
   while :; do
     sleep 1
     [ "$DURATION" -gt 0 ] && [ "$(elapsed)" -ge "$DURATION" ] && break
     pid_alive "$(cat "$LOG_DIR/dsp-service.pid" 2>/dev/null)" || { say "dsp-service est mort"; exit 1; }
+    pid_alive "$(cat "$LOG_DIR/rc-service.pid" 2>/dev/null)" || { say "rc-service est mort"; exit 1; }
   done
   say "durée atteinte (${DURATION}s), arrêt groupé"
   exit 0
