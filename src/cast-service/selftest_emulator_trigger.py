@@ -34,6 +34,7 @@ ENV_KEYS = (
     "OC_EMULATOR_CAST_TRIGGER", "OC_EMULATOR_SERIAL", "ADB",
     "OC_EMULATOR_TRIGGER_TIMEOUT", "OC_LAN_HOST_IP", "OC_CAST_MAC",
     "OC_CAST_DEV_ID", "OC_CAST_DEV_TYPE", "OC_CAST_DEV_NAME",
+    "SYNERGY_TRIGGER_FILE",
 )
 
 
@@ -247,8 +248,10 @@ async def check_hook(tmp: Path) -> None:
         await http.start()
         params = {"deviceId": "EMU01", "phone_width": 1272, "phone_height": 2772,
                   "image_quality": "auto"}
+        signal = tmp / "synergy-trigger.json"
         with env({"OC_EMULATOR_CAST_TRIGGER": "1", "ADB": str(adb),
-                  "OC_EMULATOR_SERIAL": "192.168.42.10:5555"}):
+                  "OC_EMULATOR_SERIAL": "192.168.42.10:5555",
+                  "SYNERGY_TRIGGER_FILE": str(signal)}):
             started = time.monotonic()
             status, reply = await http_get(socket_path, official_target(params))
             elapsed = time.monotonic() - started
@@ -260,6 +263,12 @@ async def check_hook(tmp: Path) -> None:
               "réponse = celle du plan de contrôle (inchangée)",
               json.dumps(reply["data"]))
         check(service.calls == [params], "les paramètres arrivent au service")
+        check(signal.exists(), "signal canal B déposé par /start_mirror", str(signal))
+        payload = json.loads(signal.read_text()) if signal.exists() else {}
+        check(payload.get("event") == "start_mirror"
+              and payload.get("source") == "cast-service"
+              and (payload.get("params") or {}).get("deviceId") == "EMU01",
+              "signal canal B : event/source/params", json.dumps(payload)[:160])
         check(elapsed < 1.0, "réponse IPC non ralentie par le trigger adb",
               f"{elapsed * 1000:.0f} ms")
         check(wait_for(out.exists), "l'adb factice a été lancé par /start_mirror")
@@ -279,8 +288,9 @@ async def check_hook(tmp: Path) -> None:
                                 log=lambda _m: None)
         await broken.start()
         try:
-            status, reply = await http_get(str(tmp / "cast-ipc-boom.sock"),
-                                           official_target(params))
+            with env({"SYNERGY_TRIGGER_FILE": str(tmp / "boom-trigger.json")}):
+                status, reply = await http_get(str(tmp / "cast-ipc-boom.sock"),
+                                               official_target(params))
         finally:
             await broken.stop()
         check(status == 200 and reply["status"] == 200

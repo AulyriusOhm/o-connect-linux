@@ -1,17 +1,25 @@
-"""Serveur wss Synergy du PC (port 8080) — déclencheur cast de la génération 14.x.
+"""Serveur wss Synergy du PC (port 8080) et canal B `SynergyCmd` JSON.
 
 Le plugin `opsynergy_plugin_pcconnection` du téléphone (`PcCastEngineService` →
-`WebSocketScene`) ouvre `wss://<IP PC>:<port>` après avoir lu `ScpLanInfo.port`
-dans le customData du SYNC SCP (port annoncé par `SYNERGY_WSS_PORT`, défaut 8080).
-Le TLS est validé contre le certificat patché côté téléphone (`SYNERGY_CERT` /
+`WebSocketScene` / `PCSynergyConnection`) ouvre `wss://<IP PC>:<port>` après avoir lu
+le port Synergy dans la découverte/SYNC SCP (`SYNERGY_WSS_PORT`, défaut 8080). Le TLS
+est validé contre le certificat patché côté téléphone (`SYNERGY_CERT` /
 `SYNERGY_KEY`, défaut `/tmp/synergy_cert.pem` + `/tmp/synergy_key.pem`).
 
-Enveloppe des messages (JSON texte) :
+Enveloppe des messages (JSON texte, `SynergyMessage` + `SynergyCmd`/`SynergyInfo`) :
     {"category":"synergy","msg_type":"cmd"|"info",
-     "msg_body":{"cmd_type":...,"cmd_body":...,"cmd_value":-1}, ...}
-Le téléphone envoie `reqksc` puis ses infos (`device_name`, `resolution`, …,
-`start_mirror` quand le miroir HeyCast démarre). On répond `rspksc` à `reqksc`
-(sans réponse le téléphone bascule seul après 2 s par son timer interne).
+     "msg_body":{"cmd_type":...,"cmd_body":...,"cmd_value":-1}  (ou info_type/...)
+     "noncestr":..., "signature":268435455, "src_role":"synergy", "timestamp":ms}
+Le téléphone envoie `reqksc` puis ses commandes/infos ; on répond `rspksc` à
+`reqksc`. Les commandes PC→tél du canal B (sens 17.x) sont émises par l'API
+`SynergyServer.send_*` : `start_mirror`, `screen_status` (stop/pause), `file_transfer`
+(`FileTransferCmdBody`), `key_events` (`KeyEventCmdBody`) et commandes d'appel
+(`synergy_accept_phone`/`synergy_end_phone`/`synergy_ignore_phone`/
+`synergy_respond_via_message`), `vdc_audio_enable`/`disable`, `clipboardstatus`,
+`synergy_disconnect`.
+
+Les réponses et infos reçues sont routées vers `on_cmd`/`on_info` (callbacks du
+socle) ; `on_start_mirror` reste le déclencheur 14.x (info `start_mirror` du téléphone).
 """
 
 from __future__ import annotations
@@ -31,6 +39,69 @@ DEFAULT_CERT = "/tmp/synergy_cert.pem"
 DEFAULT_KEY = "/tmp/synergy_key.pem"
 RSPKSC_BODY = "0" * 32
 LOG_BODY_MAX = 120
+
+CATEGORY = "synergy"
+SRC_ROLE = "synergy"
+SIGNATURE = 268435455
+
+# SynergyCmd (com.oplus.linker.synergy.protocol.SynergyCmd, APK 17.20.11)
+CMD_REQUEST_KSC = "reqksc"
+CMD_RESPONSE_KSC = "rspksc"
+CMD_START_MIRROR = "start_mirror"
+CMD_START_MIRROR_RESULT = "start_mirror_result"
+CMD_SCREEN_STATUS = "screen_status"
+CMD_CLIPBOARD_STATUS = "clipboardstatus"
+CMD_KEY_EVENTS = "key_events"
+CMD_FILE_TRANSFER = "file_transfer"
+CMD_VDC_AUDIO_ENABLE = "vdc_audio_enable"
+CMD_VDC_AUDIO_DISABLE = "vdc_audio_disable"
+CMD_DISCONNECT = "synergy_disconnect"
+CMD_CLOSE_MIRAGE_WINDOW = "close_mirage_window"
+CMD_OPEN_MIRAGE_WINDOW = "open_mirage_window"
+CMD_MIRAGE_WINDOW = "mirageWindow"
+CMD_WINDOW_STATE_CHANGED = "window_state_changed"
+CMD_MINIMIZE_WINDOW = "minimize_window"
+CMD_FILE_TRANSFER_MODE = "file_transfer_mode"
+CMD_FILE_OPEN = "file_open"
+CMD_SEND_FILE_TO_PC_RESULT = "sendfiletopcresult"
+CMD_ENABLE_KEY_EVENT = "enable_key_event"
+
+# KEY_CMD_* (traités par PCSynergyReceive comme `mCmdType` direct)
+KEY_ACCEPT_PHONE = "synergy_accept_phone"
+KEY_END_PHONE = "synergy_end_phone"
+KEY_IGNORE_PHONE = "synergy_ignore_phone"
+KEY_SMS_RESPOND = "synergy_respond_via_message"
+KEY_NEED_PRIVACY_TOAST = "synergy_need_privacy_toast"
+KEY_PRIVACY_TOAST_RESULT = "synergy_show_privacy_toast"
+KEY_END_PHONE_RESULT = "synergy_end_phone_result"
+
+# TYPE_INFO_* reçus du téléphone
+INFO_START_MIRROR = "start_mirror"
+INFO_VDC_AUDIO_ENABLE_RESULT = "vdc_audio_enable_result"
+INFO_VDC_AUDIO_DISABLE_RESULT = "vdc_audio_disable_result"
+INFO_VDC_AUDIO_ENABLE_RESULT_NOTIFICATION = "vdc_audio_enable_result_notification"
+INFO_VDC_AUDIO_DISABLE_RESULT_NOTIFICATION = "vdc_audio_disable_result_notification"
+INFO_VDC_AUDIO_DEVICE_INFO = "vdc_audio_device_info"
+INFO_VDC_AUDIO_DEVICE_INFO_INCALLUI = "vdc_audio_device_info_incallui"
+INFO_VDC_PHONE_INIT = "vdc_phone_init"
+
+# FileTransferCmdBody.mCmd (wisetransfer.fileservice.protocol.filetransfer)
+FT_SEND_FILE_PREVIEW_TO_PC = 1001       # PC→tél : liste fichiers au point (x,y)
+FT_SEND_FILE_PREVIEW_TO_PC_DONE = 1002  # tél→PC : réponse liste
+FT_SEND_FILE_PREVIEW_TO_PC_FAIL = 1003
+FT_SEND_FILE_TO_PC = 1004               # tél→PC : envoi fichier
+FT_SEND_FILE_TO_PC_CANCEL = 1005
+FT_SEND_FILE_TO_PC_DONE = 1006
+FT_SEND_FILE_TO_PHONE = 2001            # PC→tél : push fichier (ip:port)
+FT_SEND_FILE_TO_PHONE_CANCEL = 2002
+FT_SEND_FILE_TO_PHONE_DONE = 2003
+FT_PLAY_FILE_ON_PC = 3001
+FT_PLAY_FILE_ON_PC_CANCEL = 3002
+FT_PLAY_FILE_ON_PC_DONE = 3003
+
+# screen_status (PCSynergyReceive : castStreamControl/updateCastState)
+SCREEN_STATUS_STOP = 0
+SCREEN_STATUS_START = 1
 
 
 def accept_key(key: str) -> str:
@@ -75,16 +146,102 @@ async def read_frame(reader: asyncio.StreamReader) -> Optional[tuple[bool, int, 
     return fin, opcode, data
 
 
-def cmd_message(cmd_type: str, body: str = "") -> str:
-    return json.dumps({
-        "category": "synergy",
-        "msg_body": {"cmd_body": body, "cmd_type": cmd_type, "cmd_value": -1},
-        "msg_type": "cmd",
-        "noncestr": int(time.time()),
-        "signature": 268435455,
-        "src_role": "synergy",
-        "timestamp": int(time.time() * 1000),
-    }, separators=(",", ":"))
+def _next_timestamp() -> int:
+    return int(time.time() * 1000)
+
+
+def make_cmd(cmd_type: str, body=None, value: int = -1, reason: Optional[str] = None) -> dict:
+    """Objet `SynergyCmd` (champs sérialisés `cmd_type`, `cmd_body`, `cmd_value`, `reason`)."""
+    cmd = {"cmd_type": str(cmd_type),
+           "cmd_body": "" if body is None else body,
+           "cmd_value": int(value)}
+    if reason:
+        cmd["reason"] = str(reason)
+    return cmd
+
+
+def make_info(info_type: str, body=None, value: int = 0) -> dict:
+    """Objet `SynergyInfo` (champs `info_type`, `info_body`, `info_value`)."""
+    return {"info_type": str(info_type),
+            "info_body": "" if body is None else body,
+            "info_value": int(value)}
+
+
+def envelope(msg_type: str, payload: dict) -> dict:
+    """Objet `SynergyMessage` qui enveloppe un `SynergyCmd` ou `SynergyInfo`."""
+    return {"category": CATEGORY, "msg_body": payload, "msg_type": msg_type,
+            "noncestr": _next_timestamp(), "signature": SIGNATURE,
+            "src_role": SRC_ROLE, "timestamp": _next_timestamp()}
+
+
+def cmd_message(cmd_type: str, body="", value: int = -1,
+                reason: Optional[str] = None) -> str:
+    return json.dumps(envelope("cmd", make_cmd(cmd_type, body, value, reason)),
+                      separators=(",", ":"))
+
+
+def info_message(info_type: str, body="", value: int = 0) -> str:
+    return json.dumps(envelope("info", make_info(info_type, body, value)),
+                      separators=(",", ":"))
+
+
+def key_event_body(key_name: str, event_type: int = 0,
+                   display_id: int = 0) -> dict:
+    """`KeyEventCmdBody` (Gson : `type`, `keyname`, `displayid`)."""
+    return {"displayid": int(display_id), "keyname": str(key_name),
+            "type": int(event_type)}
+
+
+def transfer_file_info(name: str = "", size: int = 0, md5: str = "",
+                       uri: str = "", image_base64: str = "") -> dict:
+    """`TransferFileInfo` (Gson : fileName, fileSize, file_md5, fileUri, img_base64)."""
+    return {"fileName": str(name), "fileSize": int(size), "file_md5": str(md5),
+            "fileUri": str(uri), "img_base64": str(image_base64)}
+
+
+def file_transfer_body(cmd: int, *, files: Optional[list] = None,
+                       file_type: str = "", file_num: Optional[int] = None,
+                       left_num: int = 0, x: int = 0, y: int = 0,
+                       cast_width: int = 0, cast_height: int = 0,
+                       file_server_ip: str = "", file_server_port: int = 0,
+                       session_code: str = "", reason: str = "",
+                       position=None) -> dict:
+    """`FileTransferCmdBody` (Gson `@SerializedName` exacts du téléphone 17.x)."""
+    entries = [dict(entry) if isinstance(entry, dict) else entry
+               for entry in (files or [])]
+    num = len(entries) if file_num is None else int(file_num)
+    body = {
+        "cmd": int(cmd),
+        "fileType": str(file_type),
+        "fileNum": num,
+        "leftnum": int(left_num),
+        "point_x": int(x),
+        "point_y": int(y),
+        "castwidth": int(cast_width),
+        "castheight": int(cast_height),
+        "fileServerIp": str(file_server_ip),
+        "fileServerPort": int(file_server_port),
+        "sessionCode": str(session_code),
+        "reason": str(reason),
+        "files": entries,
+    }
+    if position is not None:
+        body["filePosition"] = position
+    return body
+
+
+def parse_inner_json(body):
+    """`mCmdBody` peut être une chaîne JSON (`file_transfer`, `key_events`) ou un objet."""
+    if isinstance(body, (dict, list)):
+        return body
+    if isinstance(body, str):
+        text = body.strip()
+        if text[:1] in ("{", "["):
+            try:
+                return json.loads(text)
+            except ValueError:
+                return body
+    return body
 
 
 def summarize(obj: dict) -> str:
@@ -106,15 +263,31 @@ def summarize(obj: dict) -> str:
 class SynergyServer:
     def __init__(self, *, host: str, port: int, cert: str, key: str,
                  log: Callable[[str], None],
-                 on_start_mirror: Optional[Callable[[], None]] = None) -> None:
+                 on_start_mirror: Optional[Callable[[], None]] = None,
+                 on_cmd: Optional[Callable[[dict], None]] = None,
+                 on_info: Optional[Callable[[dict], None]] = None,
+                 on_client: Optional[Callable[[str, str], None]] = None) -> None:
         self.host = host
         self.port = int(port)
         self.cert = cert
         self.key = key
         self.log = log
         self.on_start_mirror = on_start_mirror
+        self.on_cmd = on_cmd
+        self.on_info = on_info
+        self.on_client = on_client
         self._server: Optional[asyncio.AbstractServer] = None
+        self._clients: dict[int, dict] = {}
+        self._next_client_id = 0
         self.connections = 0
+
+    @property
+    def client_count(self) -> int:
+        return len(self._clients)
+
+    @property
+    def client_tags(self) -> list[str]:
+        return [client["tag"] for client in self._clients.values()]
 
     async def start(self) -> Optional[int]:
         if not self.cert or not self.key or not (
@@ -145,25 +318,60 @@ class SynergyServer:
             except Exception:  # noqa: BLE001
                 pass
             self._server = None
+        for client in list(self._clients.values()):
+            try:
+                client["writer"].close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._clients.clear()
 
     async def _handle(self, reader: asyncio.StreamReader,
                       writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername") or ("?", 0)
         tag = f"{peer[0]}:{peer[1]}"
         self.connections += 1
+        client_id: Optional[int] = None
         try:
             if not await self._handshake(reader, writer):
                 return
             self.log(f"WS 101 OK {tag}")
+            client_id = self._register_client(peer, tag, writer)
             await self._loop(reader, writer, tag)
         except (ConnectionError, asyncio.IncompleteReadError,
                 ssl.SSLError, OSError) as exc:
             self.log(f"{tag} : erreur {exc!r}")
         finally:
+            if client_id is not None:
+                self._unregister_client(client_id)
             try:
                 writer.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _register_client(self, peer, tag: str, writer: asyncio.StreamWriter) -> int:
+        self._next_client_id += 1
+        client_id = self._next_client_id
+        self._clients[client_id] = {"writer": writer, "tag": tag,
+                                    "peer_ip": peer[0] if peer else ""}
+        self.log(f"wss client connecté {tag} ({len(self._clients)} client(s))")
+        self._notify_client("connected", tag)
+        return client_id
+
+    def _unregister_client(self, client_id: int) -> None:
+        client = self._clients.pop(client_id, None)
+        if client is None:
+            return
+        self.log(f"wss client déconnecté {client['tag']} "
+                 f"({len(self._clients)} client(s))")
+        self._notify_client("closed", client["tag"])
+
+    def _notify_client(self, event: str, tag: str) -> None:
+        if self.on_client is None:
+            return
+        try:
+            self.on_client(event, tag)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"on_client({event}) en échec : {exc!r}")
 
     async def _handshake(self, reader: asyncio.StreamReader,
                          writer: asyncio.StreamWriter) -> bool:
@@ -234,23 +442,144 @@ class SynergyServer:
         body = obj.get("msg_body")
         if not isinstance(body, dict):
             return
-        if obj.get("msg_type") == "cmd" and body.get("cmd_type") == "reqksc":
-            msg = cmd_message("rspksc", RSPKSC_BODY)
+        msg_type = str(obj.get("msg_type") or "")
+        cmd_type = body.get("cmd_type")
+        info_type = body.get("info_type")
+        if (msg_type == "cmd" or cmd_type is not None) \
+                and cmd_type == CMD_REQUEST_KSC:
+            msg = cmd_message(CMD_RESPONSE_KSC, RSPKSC_BODY)
             writer.write(encode_frame(0x1, msg))
             await writer.drain()
             self.log(f"{tag} >> rspksc")
-        if body.get("info_type") == "start_mirror" and self.on_start_mirror:
+            return
+        if (msg_type == "info" or info_type is not None) \
+                and info_type == INFO_START_MIRROR:
+            if self.on_start_mirror is not None:
+                try:
+                    self.on_start_mirror()
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"on_start_mirror en échec : {exc!r}")
+        if cmd_type is not None or msg_type == "cmd":
+            entry = {"msg_type": "cmd", "cmd_type": str(cmd_type or ""),
+                     "cmd_body": body.get("cmd_body"),
+                     "cmd_value": body.get("cmd_value", -1),
+                     "reason": body.get("reason"), "peer": tag}
+            if self.on_cmd is not None:
+                try:
+                    self.on_cmd(entry)
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"on_cmd({cmd_type!r}) en échec : {exc!r}")
+        elif info_type is not None or msg_type == "info":
+            entry = {"msg_type": "info", "info_type": str(info_type or ""),
+                     "info_body": body.get("info_body"),
+                     "info_value": body.get("info_value", 0), "peer": tag}
+            if self.on_info is not None:
+                try:
+                    self.on_info(entry)
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"on_info({info_type!r}) en échec : {exc!r}")
+
+    # --- émission canal B (PC → téléphone) ---------------------------------
+    def _send_to(self, payload: str, target: Optional[str] = None) -> int:
+        data = encode_frame(0x1, payload)
+        sent = 0
+        for client_id, client in list(self._clients.items()):
+            if target and client["tag"] != target:
+                continue
             try:
-                self.on_start_mirror()
-            except Exception as exc:  # noqa: BLE001
-                self.log(f"on_start_mirror en échec : {exc!r}")
+                client["writer"].write(data)
+                sent += 1
+            except (ConnectionError, RuntimeError, OSError) as exc:
+                self.log(f"{client['tag']} écriture impossible : {exc!r}")
+                self._unregister_client(client_id)
+        return sent
+
+    def send_cmd(self, cmd_type: str, body=None, value: int = -1,
+                 reason: Optional[str] = None, target: Optional[str] = None) -> int:
+        """Émet un `SynergyCmd` (`msg_type=cmd`) vers les clients WS connectés."""
+        payload = cmd_message(cmd_type, body, value, reason)
+        sent = self._send_to(payload, target)
+        if sent:
+            self.log(f">> cmd {cmd_type} ({sent} client(s))")
+        return sent
+
+    def send_info(self, info_type: str, body=None, value: int = 0,
+                  target: Optional[str] = None) -> int:
+        payload = info_message(info_type, body, value)
+        sent = self._send_to(payload, target)
+        if sent:
+            self.log(f">> info {info_type} ({sent} client(s))")
+        return sent
+
+    def send_start_mirror(self, body="", target: Optional[str] = None) -> int:
+        """`TYPE_CMD_START_MIRROR` : le téléphone dispatch 42 (RE_CAST) puis répond
+        `start_mirror_result` (body 1) et démarre HeyCast/ODMF."""
+        return self.send_cmd(CMD_START_MIRROR, body, target=target)
+
+    def send_stop_mirror(self, target: Optional[str] = None) -> int:
+        """Arrêt du miroir côté téléphone : `screen_status` 0 (pause/stop cast)."""
+        return self.send_screen_status(SCREEN_STATUS_STOP, target=target)
+
+    def send_screen_status(self, state: int, target: Optional[str] = None) -> int:
+        return self.send_cmd(CMD_SCREEN_STATUS, int(state), target=target)
+
+    def send_clipboard_status(self, status="", target: Optional[str] = None) -> int:
+        return self.send_cmd(CMD_CLIPBOARD_STATUS, str(status), target=target)
+
+    def send_disconnect(self, body="0", target: Optional[str] = None) -> int:
+        return self.send_cmd(CMD_DISCONNECT, body, target=target)
+
+    def send_vdc_audio_enable(self, target: Optional[str] = None) -> int:
+        return self.send_cmd(CMD_VDC_AUDIO_ENABLE, "", target=target)
+
+    def send_vdc_audio_disable(self, target: Optional[str] = None) -> int:
+        return self.send_cmd(CMD_VDC_AUDIO_DISABLE, "", target=target)
+
+    def send_key_events(self, key_name: str, event_type: int = 0,
+                        display_id: int = 0,
+                        target: Optional[str] = None) -> int:
+        """`key_events` + `KeyEventCmdBody` (corps en chaîne JSON comme Gson)."""
+        body = json.dumps(key_event_body(key_name, event_type, display_id),
+                          separators=(",", ":"))
+        return self.send_cmd(CMD_KEY_EVENTS, body, target=target)
+
+    def send_key_command(self, key_name: str, body="0", value: int = -1,
+                         target: Optional[str] = None) -> int:
+        """`KEY_CMD_*` direct (`mCmdType = synergy_accept_phone/...`, cf.
+        PCSynergyReceive 17.x) ; `body` non nul car le téléphone fait `.toString()`."""
+        return self.send_cmd(key_name, body, value, target=target)
+
+    def accept_phone(self, body="0", value: int = -1,
+                     target: Optional[str] = None) -> int:
+        return self.send_key_command(KEY_ACCEPT_PHONE, body, value, target)
+
+    def end_phone(self, target: Optional[str] = None) -> int:
+        return self.send_key_command(KEY_END_PHONE, "", -1, target)
+
+    def ignore_phone(self, target: Optional[str] = None) -> int:
+        return self.send_key_command(KEY_IGNORE_PHONE, "", -1, target)
+
+    def respond_via_message(self, target: Optional[str] = None) -> int:
+        return self.send_key_command(KEY_SMS_RESPOND, "", -1, target)
+
+    def send_file_transfer(self, body, target: Optional[str] = None) -> int:
+        """`file_transfer` + `FileTransferCmdBody` (chaîne JSON dans `cmd_body`)."""
+        if isinstance(body, int):
+            body = file_transfer_body(body)
+        if isinstance(body, dict):
+            body = json.dumps(body, separators=(",", ":"))
+        return self.send_cmd(CMD_FILE_TRANSFER, body, target=target)
 
 
 def synergy_from_env(log: Callable[[str], None], host: str = "0.0.0.0",
-                     on_start_mirror: Optional[Callable[[], None]] = None
+                     on_start_mirror: Optional[Callable[[], None]] = None,
+                     on_cmd: Optional[Callable[[dict], None]] = None,
+                     on_info: Optional[Callable[[dict], None]] = None,
+                     on_client: Optional[Callable[[str, str], None]] = None
                      ) -> SynergyServer:
     port = int(os.environ.get("SYNERGY_WSS_PORT", "8080"))
     cert = os.environ.get("SYNERGY_CERT", DEFAULT_CERT)
     key = os.environ.get("SYNERGY_KEY", DEFAULT_KEY)
     return SynergyServer(host=host, port=port, cert=cert, key=key, log=log,
-                         on_start_mirror=on_start_mirror)
+                         on_start_mirror=on_start_mirror, on_cmd=on_cmd,
+                         on_info=on_info, on_client=on_client)

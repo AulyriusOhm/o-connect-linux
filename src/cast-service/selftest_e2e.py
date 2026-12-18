@@ -514,6 +514,7 @@ def child_env(tmpdir: Path, port: int, timesync_port: int, sink: str) -> dict:
         "CAST_MEDIA_SINK": sink,
         "CAST_LOG_LEVEL": "INFO",
         "OC_EMULATOR_CAST_TRIGGER": "0",
+        "SYNERGY_TRIGGER_FILE": str(tmpdir / "synergy-trigger.json"),
     })
     return env
 
@@ -619,6 +620,14 @@ async def run(args) -> int:
               "B13 : /start_mirror journalise les clés auparavant ignorées",
               next((l.strip() for l in log_text.splitlines()
                     if "/start_mirror device=" in l), "")[-160:])
+        sig_path = Path(env["SYNERGY_TRIGGER_FILE"])
+        check(sig_path.exists(),
+              "signal canal B déposé pour dsp-service (fichier trigger)", str(sig_path))
+        sig = json.loads(sig_path.read_text()) if sig_path.exists() else {}
+        check(sig.get("event") == "start_mirror"
+              and sig.get("source") == "cast-service"
+              and (sig.get("params") or {}).get("deviceId") == "FAKEPHONE01",
+              "signal canal B : start_mirror/deviceId", json.dumps(sig)[:160])
 
         # ------------------------------------------------------- faux téléphone
         section("(d) sockets ODMF loopback, auth ECDH, PairSuccess")

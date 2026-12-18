@@ -24,6 +24,7 @@ import logging
 from typing import Callable, Optional
 
 import emulator_trigger
+import synergy_trigger
 
 from .http_server import HttpError, Request
 
@@ -81,6 +82,11 @@ class CastRoutes:
     # --- endpoints ---------------------------------------------------------
     def route_start_mirror(self, params: dict) -> dict:
         result = self.service.start_mirror(params)
+        try:
+            if synergy_trigger.notify_start_mirror(params):
+                self.log("/start_mirror : signal canal B déposé pour dsp-service")
+        except Exception as exc:                              # noqa: BLE001
+            self.log(f"/start_mirror : signal canal B échoué: {exc!r}")
         try:
             self.trigger()
         except Exception as exc:                              # noqa: BLE001

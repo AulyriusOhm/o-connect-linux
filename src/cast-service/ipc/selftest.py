@@ -18,8 +18,10 @@ import base64
 import json
 import os
 import sys
+from pathlib import Path
 
 os.environ["OC_EMULATOR_CAST_TRIGGER"] = "0"
+os.environ["SYNERGY_TRIGGER_FILE"] = "/tmp/cast-selftest-synergy-trigger.json"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -164,6 +166,14 @@ async def check_http() -> None:
           "les 24 clés de /start_mirror sont décodées", str(reply["data"]["device_id"]))
     check(server.last_start_mirror["remote_device_ip"] == "192.168.42.20",
           "les paramètres arrivent intacts au plan de contrôle")
+    signal_path = os.environ["SYNERGY_TRIGGER_FILE"]
+    check(os.path.exists(signal_path),
+          "signal canal B déposé pour dsp-service sur /start_mirror", signal_path)
+    signal = json.loads(Path(signal_path).read_text()) if os.path.exists(signal_path) else {}
+    check(signal.get("event") == "start_mirror"
+          and signal.get("source") == "cast-service"
+          and (signal.get("params") or {}).get("deviceId") == "dev-42",
+          "signal canal B : event/source/params", json.dumps(signal)[:160])
     cfg = server.cfg
     check(reply["data"].get("component_name") == "" and cfg.application_name == ""
           and cfg.cast_mode == 0 and cfg.welt_auto_hide is True
@@ -386,7 +396,15 @@ def check_helpers() -> None:
 
 
 async def main_async() -> None:
+    try:
+        os.unlink(os.environ["SYNERGY_TRIGGER_FILE"])
+    except OSError:
+        pass
     await check_http()
+    try:
+        os.unlink(os.environ["SYNERGY_TRIGGER_FILE"])
+    except OSError:
+        pass
 
 
 def main() -> int:

@@ -189,9 +189,18 @@ class DspEngine:
             on_peer=self._on_peer)
         self._wss = synergy.synergy_from_env(
             log=lambda text: self.log(f"[wss] {text}"), host=self.host,
-            on_start_mirror=self._on_wss_start_mirror)
+            on_start_mirror=self._on_wss_start_mirror,
+            on_cmd=self._on_synergy_cmd, on_info=self._on_synergy_info,
+            on_client=self._on_wss_client)
         self.wss_start_mirror = False
         self._wfd_sink_proc: Optional[subprocess.Popen] = None
+        self.synergy_events: list[dict] = []
+        self.synergy_last_cmd: Optional[dict] = None
+        self.synergy_mirror_ready: Optional[bool] = None
+        self.wss_start_mirror_sent = 0
+        self._synergy_trigger_file = os.environ.get(
+            "SYNERGY_TRIGGER_FILE", "/tmp/oplus-synergy-start-mirror")
+        self._synergy_trigger_task: Optional[asyncio.Task] = None
 
     # ------------------------------------------------------------ cycle de vie
     async def start(self) -> None:
@@ -204,6 +213,9 @@ class DspEngine:
         wss_port = await self._wss.start()
         self.ports = {"sdp": sdp_port, "scp": scp_port, "epi": epi_ports,
                       "wss": wss_port}
+        if os.environ.get("SYNERGY_TRIGGER_WATCH", "1") != "0":
+            self._synergy_trigger_task = asyncio.ensure_future(
+                self._synergy_trigger_loop())
         self._started = True
         self.log(f"moteur protocole prêt : SDP {sdp_port}, SCP {scp_port}, "
                  f"EPI {', '.join(map(str, epi_ports))} "
@@ -215,6 +227,9 @@ class DspEngine:
             self._announce_task = asyncio.ensure_future(self._announce_loop(targets))
 
     async def stop(self) -> None:
+        if self._synergy_trigger_task is not None:
+            self._synergy_trigger_task.cancel()
+            self._synergy_trigger_task = None
         if self._announce_task is not None:
             self._announce_task.cancel()
             self._announce_task = None
@@ -239,6 +254,213 @@ class DspEngine:
         self.wss_start_mirror = True
         self.log("[wss] start_mirror reçu du téléphone (miroir HeyCast 14.x)")
         self._launch_wfd_sink()
+
+    def _on_wss_client(self, event: str, tag: str) -> None:
+        self.log(f"[wss] telephones canal B : {event} {tag} "
+                 f"({self._wss.client_count} connecté(s))")
+
+    # ------------------------------------------------- canal B SynergyCmd
+    def _synergy_record(self, kind: str, payload: dict) -> None:
+        entry = {"kind": kind, **payload}
+        self.synergy_events.append(entry)
+        if len(self.synergy_events) > 256:
+            del self.synergy_events[:128]
+        self._emit("synergy", entry)
+
+    def _on_synergy_cmd(self, payload: dict) -> None:
+        cmd_type = str(payload.get("cmd_type") or "")
+        body = payload.get("cmd_body")
+        self.synergy_last_cmd = dict(payload)
+        if cmd_type == synergy.CMD_START_MIRROR_RESULT:
+            ok = body in (1, "1", True) or str(body).strip().lower() in (
+                "1", "true")
+            self.synergy_mirror_ready = ok
+            self.log(f"[wss] start_mirror_result -> {'OK' if ok else 'ÉCHEC'} "
+                     f"(body={body!r}, value={payload.get('cmd_value')!r})")
+            self._synergy_record("cmd", {**payload, "ok": ok})
+            return
+        if cmd_type == synergy.CMD_FILE_TRANSFER:
+            parsed = synergy.parse_inner_json(body)
+            code = parsed.get("cmd") if isinstance(parsed, dict) else None
+            count = len(parsed.get("files") or []) if isinstance(parsed, dict) else 0
+            self.log(f"[wss] file_transfer reçu cmd={code!r} files={count}")
+            self._synergy_record("cmd", {**payload, "file_transfer": parsed,
+                                         "file_cmd": code})
+            return
+        if cmd_type == synergy.CMD_KEY_EVENTS:
+            parsed = synergy.parse_inner_json(body)
+            key = parsed.get("keyname") if isinstance(parsed, dict) else None
+            self.log(f"[wss] key_events reçu keyname={key!r}")
+            self._synergy_record("cmd", {**payload, "key_event": parsed})
+            return
+        self.log(f"[wss] SynergyCmd reçu {cmd_type} body={str(body)[:120]!r}")
+        self._synergy_record("cmd", payload)
+
+    def _on_synergy_info(self, payload: dict) -> None:
+        info_type = str(payload.get("info_type") or "")
+        body = payload.get("info_body")
+        if info_type in (synergy.INFO_VDC_AUDIO_ENABLE_RESULT,
+                         synergy.INFO_VDC_AUDIO_DISABLE_RESULT,
+                         synergy.INFO_VDC_AUDIO_ENABLE_RESULT_NOTIFICATION,
+                         synergy.INFO_VDC_AUDIO_DISABLE_RESULT_NOTIFICATION,
+                         synergy.INFO_VDC_AUDIO_DEVICE_INFO,
+                         synergy.INFO_VDC_AUDIO_DEVICE_INFO_INCALLUI):
+            self.log(f"[wss] info {info_type} body={body!r}")
+        elif info_type == synergy.INFO_START_MIRROR:
+            self.log("[wss] info start_mirror (déclencheur 14.x)")
+        else:
+            self.log(f"[wss] SynergyInfo reçu {info_type} body={str(body)[:120]!r}")
+        self._synergy_record("info", payload)
+
+    def _emit_synergy_sent(self, event: str, count: int,
+                           **extra) -> None:
+        self._synergy_record("sent", {"event": event, "clients": count,
+                                      **extra})
+
+    def send_synergy_cmd(self, cmd_type: str, body=None, value: int = -1,
+                         reason: Optional[str] = None,
+                         target: Optional[str] = None) -> int:
+        """API sortante générique du canal B (`SynergyCmd` JSON, wss 8080)."""
+        sent = self._wss.send_cmd(cmd_type, body, value, reason, target)
+        self.log(f"[wss] SynergyCmd -> {cmd_type} : {sent} client(s)")
+        if sent:
+            self._emit_synergy_sent("cmd_sent", sent, cmd_type=cmd_type,
+                                    cmd_body=body if isinstance(body, (int, float, bool))
+                                    else str(body)[:200])
+        return sent
+
+    def send_synergy_info(self, info_type: str, body=None, value: int = 0,
+                          target: Optional[str] = None) -> int:
+        sent = self._wss.send_info(info_type, body, value, target)
+        self.log(f"[wss] SynergyInfo -> {info_type} : {sent} client(s)")
+        if sent:
+            self._emit_synergy_sent("info_sent", sent, info_type=info_type)
+        return sent
+
+    def start_mirror_from_pc(self, params: Optional[dict] = None) -> int:
+        """Envoie `TYPE_CMD_START_MIRROR` au téléphone (17.x) sur le canal B.
+
+        Le téléphone répond `start_mirror_result` puis démarre HeyCast/ODMF ; les
+        trames ODMF arrivent ensuite à cast-service (onCastSuccess). Sans client
+        WebSocket connecté (téléphone 14.x / non connecté au canal B), aucun envoi.
+        """
+        sent = self._wss.send_start_mirror()
+        if sent:
+            self.wss_start_mirror_sent += 1
+            self.log(f"[wss] start_mirror envoyé au téléphone ({sent} client(s))")
+            self._emit_synergy_sent("start_mirror_sent", sent,
+                                    params=params or {})
+        else:
+            self.log("[wss] start_mirror non envoyé : aucun téléphone connecté "
+                     "sur le canal B (wss)")
+        return sent
+
+    def stop_mirror_from_pc(self, target: Optional[str] = None) -> int:
+        sent = self._wss.send_stop_mirror(target)
+        self.log(f"[wss] stop_mirror (screen_status 0) : {sent} client(s)")
+        return sent
+
+    def send_screen_status(self, state: int,
+                           target: Optional[str] = None) -> int:
+        return self.send_synergy_cmd(synergy.CMD_SCREEN_STATUS, int(state),
+                                     target=target)
+
+    def send_clipboard_status(self, status="",
+                              target: Optional[str] = None) -> int:
+        return self.send_synergy_cmd(synergy.CMD_CLIPBOARD_STATUS, str(status),
+                                     target=target)
+
+    def send_file_transfer(self, body, target: Optional[str] = None) -> int:
+        if isinstance(body, int):
+            body = synergy.file_transfer_body(body)
+        if isinstance(body, dict):
+            body = json.dumps(body, separators=(",", ":"))
+        return self.send_synergy_cmd(synergy.CMD_FILE_TRANSFER, body,
+                                     target=target)
+
+    def send_key_events(self, key_name: str, event_type: int = 0,
+                        display_id: int = 0,
+                        target: Optional[str] = None) -> int:
+        body = json.dumps(synergy.key_event_body(key_name, event_type,
+                                                 display_id),
+                          separators=(",", ":"))
+        return self.send_synergy_cmd(synergy.CMD_KEY_EVENTS, body,
+                                     target=target)
+
+    def send_key_command(self, key_name: str, body="0", value: int = -1,
+                         target: Optional[str] = None) -> int:
+        return self.send_synergy_cmd(key_name, body, value, target=target)
+
+    def accept_phone(self, body="0", value: int = -1,
+                     target: Optional[str] = None) -> int:
+        return self.send_key_command(synergy.KEY_ACCEPT_PHONE, body, value, target)
+
+    def end_phone(self, target: Optional[str] = None) -> int:
+        return self.send_key_command(synergy.KEY_END_PHONE, "", -1, target)
+
+    def ignore_phone(self, target: Optional[str] = None) -> int:
+        return self.send_key_command(synergy.KEY_IGNORE_PHONE, "", -1, target)
+
+    def respond_via_message(self, target: Optional[str] = None) -> int:
+        return self.send_key_command(synergy.KEY_SMS_RESPOND, "", -1, target)
+
+    def send_vdc_audio_enable(self, target: Optional[str] = None) -> int:
+        return self.send_synergy_cmd(synergy.CMD_VDC_AUDIO_ENABLE, "",
+                                     target=target)
+
+    def send_vdc_audio_disable(self, target: Optional[str] = None) -> int:
+        return self.send_synergy_cmd(synergy.CMD_VDC_AUDIO_DISABLE, "",
+                                     target=target)
+
+    def send_disconnect(self, body="0", target: Optional[str] = None) -> int:
+        return self.send_synergy_cmd(synergy.CMD_DISCONNECT, body, target=target)
+
+    async def _synergy_trigger_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(0.05)
+                payload = self._consume_synergy_trigger()
+                if payload is not None:
+                    params = payload.get("params") or {}
+                    self.log("[wss] trigger /start_mirror reçu de cast-service "
+                             f"{params}")
+                    sent = self.start_mirror_from_pc(params)
+                    if sent:
+                        self._trigger_cast_pc_start(params)
+        except asyncio.CancelledError:
+            return
+
+    def _trigger_cast_pc_start(self, params: dict) -> None:
+        """`/start_mirror` initié PC : publier aussi `Oplus_Cast` (rsp_odmf_key)."""
+        wanted = str(params.get("deviceId") or params.get("device_id")
+                     or "").upper()
+        for session in list(self._epi.sessions):
+            if session.closed or not session.qcqs or not session.peer_id:
+                continue
+            did = (session.device_id or session.peer_id or "").upper()
+            if wanted and did != wanted and session.peer_id.upper() != wanted:
+                continue
+            self._trigger_cast(session, "start_mirror canal B")
+
+    def _consume_synergy_trigger(self) -> Optional[dict]:
+        path = self._synergy_trigger_file
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+        except OSError as exc:
+            self.log(f"[wss] trigger illisible ({path}) : {exc!r}")
+            return None
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {"params": {}, "raw": raw[:200]}
+        return parsed if isinstance(parsed, dict) else {"params": parsed}
 
     def _launch_wfd_sink(self) -> None:
         """Lance le récepteur WFD (sink RTSP + décodage) sur `start_mirror`."""

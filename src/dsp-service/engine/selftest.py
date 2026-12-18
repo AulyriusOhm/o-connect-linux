@@ -587,6 +587,7 @@ def setup_env(tmpdir: str) -> None:
         "SYNERGY_WSS_PORT": "0",
         "SYNERGY_CERT": os.path.join(tmpdir, "wss-cert.pem"),
         "SYNERGY_KEY": os.path.join(tmpdir, "wss-key.pem"),
+        "SYNERGY_TRIGGER_FILE": os.path.join(tmpdir, "synergy-trigger.json"),
     })
 
 
@@ -601,6 +602,37 @@ async def _wss_client_frame(opcode: int, payload: bytes) -> bytes:
     else:
         head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
     return head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+
+
+async def _wss_server_frame(reader, timeout: float = 3.0) -> tuple[int, bytes]:
+    head = await asyncio.wait_for(reader.readexactly(2), timeout)
+    opcode = head[0] & 0x0F
+    n = head[1] & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", await reader.readexactly(2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", await reader.readexactly(8))[0]
+    payload = await reader.readexactly(n) if n else b""
+    return opcode, payload
+
+
+async def _wss_send_json(writer, obj: dict) -> None:
+    writer.write(await _wss_client_frame(0x1, json.dumps(obj).encode()))
+    await writer.drain()
+
+
+async def _wss_connect(port: int, *, expected_key: str = "dGhlIHNhbXBsZSBub25jZQ=="):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
+    writer.write((
+        f"GET / HTTP/1.1\r\nHost: 192.168.42.1:8080\r\nUpgrade: websocket\r\n"
+        f"Connection: Upgrade\r\nSec-WebSocket-Key: {expected_key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+    await writer.drain()
+    head = await reader.readuntil(b"\r\n\r\n")
+    return reader, writer, head
 
 
 async def check_synergy_wss(tmpdir: str) -> None:
@@ -619,25 +651,27 @@ async def check_synergy_wss(tmpdir: str) -> None:
         return
     logs: list[str] = []
     hits: list[str] = []
+    cmds: list[dict] = []
+    infos: list[dict] = []
+    client_events: list[tuple[str, str]] = []
     srv = synergy.SynergyServer(host="127.0.0.1", port=0, cert=cert, key=key,
                                 log=logs.append,
-                                on_start_mirror=lambda: hits.append("start_mirror"))
+                                on_start_mirror=lambda: hits.append("start_mirror"),
+                                on_cmd=cmds.append, on_info=infos.append,
+                                on_client=lambda event, tag: client_events.append(
+                                    (event, tag)))
     port = await srv.start()
     check(bool(port), "serveur wss lié", str(port))
     if not port:
         return
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
-    writer.write((
-        "GET / HTTP/1.1\r\nHost: 192.168.42.1:8080\r\nUpgrade: websocket\r\n"
-        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n").encode())
-    await writer.drain()
-    head = await reader.readuntil(b"\r\n\r\n")
+    reader, writer, head = await _wss_connect(port)
     check(b"101 Switching Protocols" in head
           and b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in head, "handshake WS 101")
+    check(srv.client_count == 1 and len(client_events) == 1
+          and client_events[0][0] == "connected",
+          "client WS enregistré (on_client('connected'))", str(client_events))
+    check(srv.client_tags and srv.client_tags[0].startswith("127.0.0.1:"),
+          "client tag peer ip:port", str(srv.client_tags))
     req = {"category": "synergy", "msg_body": {"cmd_body": "", "cmd_type": "reqksc",
            "cmd_value": -1}, "msg_type": "cmd", "src_role": "synergy"}
     writer.write(await _wss_client_frame(0x1, json.dumps(req).encode()))
@@ -664,10 +698,208 @@ async def check_synergy_wss(tmpdir: str) -> None:
     ok_hit = await wait_for(lambda: bool(hits), 2)
     check(ok_hit, "info start_mirror -> on_start_mirror()")
     check(any("start_mirror" in line for line in logs), "start_mirror journalisé")
+    check(any(entry.get("info_type") == "start_mirror" for entry in infos),
+          "info start_mirror routé vers on_info", str(infos[-1:]))
     big = {"category": "synergy", "msg_body": {"info_body": "x" * 5000,
            "info_type": "wallpaper", "info_value": 0}, "msg_type": "info"}
     check(len(synergy.summarize(big)) < 200, "summarize tronque les gros corps (wallpaper)")
+
+    # ------------------------------------------------ API sortante canal B
+    section("canal B SynergyCmd : API sortante (start_mirror, file_transfer, key_events, …)")
+    sent = srv.send_start_mirror()
+    check(sent == 1, "send_start_mirror -> 1 client WS", str(sent))
+    opcode, payload = await _wss_server_frame(reader)
+    start_obj = json.loads(payload.decode())
+    start_body = start_obj.get("msg_body") or {}
+    check(opcode == 1 and start_obj.get("category") == "synergy"
+          and start_obj.get("msg_type") == "cmd"
+          and start_obj.get("src_role") == "synergy"
+          and isinstance(start_obj.get("timestamp"), int)
+          and start_obj.get("signature") == 268435455
+          and isinstance(start_obj.get("noncestr"), int),
+          "enveloppe SynergyMessage cmd (category/src_role/timestamp ms/signature)",
+          payload[:100].decode("utf-8", "replace"))
+    check(start_body.get("cmd_type") == "start_mirror"
+          and start_body.get("cmd_body") == ""
+          and start_body.get("cmd_value") == -1,
+          "start_mirror : SynergyCmd{cmd_type:'start_mirror', cmd_body:'', cmd_value:-1}",
+          json.dumps(start_body))
+
+    ft_body = synergy.file_transfer_body(
+        1001, file_type="image", x=100, y=200, cast_width=1272, cast_height=2772,
+        files=[synergy.transfer_file_info("cat.jpg", 4321, "deadbeef",
+                                          "content://media/1", "aGk=")])
+    check(set(ft_body) == {"cmd", "fileType", "fileNum", "leftnum", "point_x",
+                           "point_y", "castwidth", "castheight", "fileServerIp",
+                           "fileServerPort", "sessionCode", "reason", "files"}
+          and ft_body["files"][0]["fileSize"] == 4321
+          and ft_body["files"][0]["file_md5"] == "deadbeef"
+          and ft_body["files"][0]["img_base64"] == "aGk=",
+          "FileTransferCmdBody : clés @SerializedName exactes (point_x, castwidth, fileSize, file_md5…)",
+          json.dumps(ft_body))
+    check(srv.send_file_transfer(ft_body) == 1, "send_file_transfer 1001 -> 1 client")
+    opcode, payload = await _wss_server_frame(reader)
+    ft_obj = json.loads(payload.decode())
+    ft_msg = ft_obj.get("msg_body") or {}
+    inner_text = ft_msg.get("cmd_body")
+    check(ft_msg.get("cmd_type") == "file_transfer"
+          and isinstance(inner_text, str)
+          and json.loads(inner_text) == ft_body,
+          "file_transfer 1001 : cmd_body = chaîne JSON du FileTransferCmdBody",
+          str(inner_text)[:120])
+    inner = json.loads(inner_text)
+    check(inner.get("cmd") == 1001 and inner.get("point_x") == 100 and inner.get("point_y") == 200
+          and inner.get("castwidth") == 1272 and inner.get("castheight") == 2772
+          and inner.get("fileType") == "image" and inner.get("files")[0].get("fileName") == "cat.jpg",
+          "file_transfer 1001 : cmd/fileType/point/cast/files", inner_text[:120])
+
+    srv.send_key_events("KEYCODE_HOME", display_id=0)
+    opcode, payload = await _wss_server_frame(reader)
+    key_obj = json.loads(payload.decode())
+    key_msg = key_obj.get("msg_body") or {}
+    check(key_msg.get("cmd_type") == "key_events"
+          and isinstance(key_msg.get("cmd_body"), str)
+          and json.loads(key_msg["cmd_body"]) == {
+              "displayid": 0, "keyname": "KEYCODE_HOME", "type": 0},
+          "key_events : KeyEventCmdBody{type,keyname,displayid} en chaîne JSON",
+          json.dumps(key_msg))
+
+    call_expect = [
+        ("accept_phone", srv.accept_phone, "synergy_accept_phone", "0"),
+        ("end_phone", srv.end_phone, "synergy_end_phone", ""),
+        ("ignore_phone", srv.ignore_phone, "synergy_ignore_phone", ""),
+        ("respond_via_message", srv.respond_via_message,
+         "synergy_respond_via_message", ""),
+    ]
+    ok_calls = True
+    for name, method, expected_type, expected_body in call_expect:
+        if method() != 1:
+            ok_calls = False
+        _, payload = await _wss_server_frame(reader)
+        msg_body = (json.loads(payload.decode()).get("msg_body") or {})
+        if not (msg_body.get("cmd_type") == expected_type
+                and msg_body.get("cmd_body") == expected_body):
+            ok_calls = False
+            print(f"    {name}: {msg_body}", flush=True)
+    check(ok_calls, "commandes d'appel : KEY_CMD_* direct (mCmdType, body non nul)",
+          str([e[2] for e in call_expect]))
+
+    for name, method, expected_type in (
+            ("vdc_audio_enable", srv.send_vdc_audio_enable, "vdc_audio_enable"),
+            ("vdc_audio_disable", srv.send_vdc_audio_disable, "vdc_audio_disable"),
+            ("stop_mirror", srv.send_stop_mirror, "screen_status"),
+            ("disconnect", srv.send_disconnect, "synergy_disconnect")):
+        if method() != 1:
+            check(False, f"{name} -> 1 client")
+            continue
+        _, payload = await _wss_server_frame(reader)
+        msg_body = (json.loads(payload.decode()).get("msg_body") or {})
+        check(msg_body.get("cmd_type") == expected_type,
+              f"{name} : cmd_type {expected_type}", json.dumps(msg_body))
+    srv.send_screen_status(2)
+    _, payload = await _wss_server_frame(reader)
+    check((json.loads(payload.decode()).get("msg_body") or {})
+          == {"cmd_type": "screen_status", "cmd_body": 2, "cmd_value": -1},
+          "screen_status(2) : cmd_body entier", payload.decode()[:100])
+    srv.send_clipboard_status("1")
+    _, payload = await _wss_server_frame(reader)
+    check((json.loads(payload.decode()).get("msg_body") or {})
+          .get("cmd_body") == "1"
+          and (json.loads(payload.decode()).get("msg_body") or {})
+          .get("cmd_type") == "clipboardstatus",
+          "clipboardstatus : cmd_body chaîne", payload.decode()[:100])
+
+    # ------------------------------------------------ API entrante canal B
+    section("canal B SynergyCmd : routage entrant (start_mirror_result, file_transfer, key_events, infos)")
+    result_cmd = {"category": "synergy", "msg_type": "cmd",
+                  "msg_body": {"cmd_type": "start_mirror_result", "cmd_body": 1,
+                               "cmd_value": -1}, "src_role": "synergy",
+                  "timestamp": int(time.time() * 1000)}
+    await _wss_send_json(writer, result_cmd)
+    ok_res = await wait_for(lambda: any(
+        c.get("cmd_type") == "start_mirror_result" for c in cmds), 2)
+    hit = next((c for c in cmds if c.get("cmd_type") == "start_mirror_result"), {})
+    check(ok_res and hit.get("cmd_body") == 1 and hit.get("cmd_value") == -1
+          and bool(hit.get("peer")),
+          "start_mirror_result routé vers on_cmd (body=1, peer)", json.dumps(hit))
+
+    ft_reply = json.dumps(synergy.file_transfer_body(
+        synergy.FT_SEND_FILE_PREVIEW_TO_PC_DONE, file_type="image",
+        files=[synergy.transfer_file_info("a.jpg", 123, "abc", "content://a", "")]))
+    await _wss_send_json(writer, {"category": "synergy", "msg_type": "cmd",
+                                  "msg_body": {"cmd_type": "file_transfer",
+                                               "cmd_body": ft_reply,
+                                               "cmd_value": -1},
+                                  "src_role": "synergy",
+                                  "timestamp": int(time.time() * 1000)})
+    ok_1002 = await wait_for(lambda: any(
+        c.get("cmd_type") == "file_transfer" for c in cmds), 2)
+    ft_hit = next((c for c in cmds if c.get("cmd_type") == "file_transfer"), {})
+    ft_parsed = synergy.parse_inner_json(ft_hit.get("cmd_body"))
+    check(ok_1002 and isinstance(ft_parsed, dict)
+          and ft_parsed.get("cmd") == 1002 and ft_parsed.get("fileNum") == 1
+          and ft_parsed.get("files")[0].get("fileName") == "a.jpg",
+          "file_transfer 1002 routé (liste fichiers parsée)", str(ft_parsed)[:120])
+
+    ft_1004 = json.dumps(synergy.file_transfer_body(
+        synergy.FT_SEND_FILE_TO_PC, file_type="video",
+        files=[synergy.transfer_file_info("clip.mp4", 999, "md5", "content://v", "")]))
+    await _wss_send_json(writer, {"category": "synergy", "msg_type": "cmd",
+                                  "msg_body": {"cmd_type": "file_transfer",
+                                               "cmd_body": ft_1004,
+                                               "cmd_value": -1},
+                                  "src_role": "synergy",
+                                  "timestamp": int(time.time() * 1000)})
+    ok_1004 = await wait_for(lambda: any(
+        isinstance(synergy.parse_inner_json(c.get("cmd_body")), dict)
+        and synergy.parse_inner_json(c.get("cmd_body")).get("cmd") == 1004
+        for c in cmds if c.get("cmd_type") == "file_transfer"), 2)
+    check(ok_1004, "file_transfer 1004 (tél→PC) routé")
+
+    await _wss_send_json(writer, {"category": "synergy", "msg_type": "cmd",
+                                  "msg_body": {"cmd_type": "key_events",
+                                               "cmd_body": json.dumps(
+                                                   {"type": 0, "keyname": "KEYCODE_BACK",
+                                                    "displayid": 0}),
+                                               "cmd_value": -1},
+                                  "src_role": "synergy",
+                                  "timestamp": int(time.time() * 1000)})
+    ok_key = await wait_for(lambda: any(
+        c.get("cmd_type") == "key_events" for c in cmds), 2)
+    key_hit = next((c for c in cmds if c.get("cmd_type") == "key_events"), {})
+    key_inner = synergy.parse_inner_json(key_hit.get("cmd_body"))
+    check(ok_key and isinstance(key_inner, dict)
+          and key_inner.get("keyname") == "KEYCODE_BACK",
+          "key_events entrant routé (KeyEventCmdBody parsé)", str(key_inner))
+
+    info_reply = {"category": "synergy", "msg_type": "info",
+                  "msg_body": {"info_type": "vdc_audio_enable_result",
+                               "info_body": True, "info_value": 0},
+                  "src_role": "synergy",
+                  "timestamp": int(time.time() * 1000)}
+    await _wss_send_json(writer, info_reply)
+    ok_info = await wait_for(lambda: any(
+        i.get("info_type") == "vdc_audio_enable_result" for i in infos), 2)
+    info_hit = next((i for i in infos
+                     if i.get("info_type") == "vdc_audio_enable_result"), {})
+    check(ok_info and info_hit.get("info_body") is True,
+          "info vdc_audio_enable_result routé vers on_info", json.dumps(info_hit))
+    await _wss_send_json(writer, {
+        "category": "synergy", "msg_type": "info",
+        "msg_body": {"info_type": "vdc_audio_device_info",
+                     "info_body": {"set_device_info": "pc", "isChange": "1",
+                                   "current_device_info": "phone"},
+                     "info_value": 0},
+        "src_role": "synergy", "timestamp": int(time.time() * 1000)})
+    ok_dev = await wait_for(lambda: any(
+        i.get("info_type") == "vdc_audio_device_info" for i in infos), 2)
+    check(ok_dev, "info vdc_audio_device_info routé")
+
     writer.close()
+    ok_closed = await wait_for(lambda: srv.client_count == 0, 2)
+    check(ok_closed and any(event == "closed" for event, _ in client_events),
+          "déconnexion WS -> client retiré + on_client('closed')",
+          str(client_events))
     await srv.stop()
     from engine import wfd
     argv = wfd.wfd_sink_argv({"DSP_ANNOUNCE_TARGETS": "192.168.42.10"})
@@ -710,6 +942,165 @@ async def check_synergy_wss(tmpdir: str) -> None:
           and argv[argv.index("--geometry") + 1] == "800x600+10+20",
           "wfd_sink_argv : WFD_SINK_EMBED_TITLE / WINDOW_XID / GEOMETRY propagés",
           str(argv))
+
+    # --------------- DspEngine : trigger cast-service -> start_mirror 17.x
+    section("canal B via DspEngine : trigger /start_mirror (cast-service) -> start_mirror_result")
+    trigger_file = os.environ.get("SYNERGY_TRIGGER_FILE", "")
+    logs3: list[str] = []
+    events3: list[tuple[str, dict]] = []
+    engine3 = DspEngine(device_id=ENGINE_ID, device_name="DeepPurple",
+                        device_type=6, local_ip="127.0.0.1",
+                        identity_path=os.path.join(tmpdir, "oplus-cast-identity.json"),
+                        log=logs3.append,
+                        on_event=lambda e, b: events3.append((e, b)))
+    await engine3.start()
+    port3 = engine3.ports.get("wss")
+    check(bool(port3), "DspEngine wss lié (certificat présent)", str(port3))
+    if port3:
+        reader3, writer3, head3 = await _wss_connect(port3)
+        check(b"101 Switching Protocols" in head3, "DspEngine : handshake WS 101")
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "reqksc", "cmd_body": "",
+                         "cmd_value": -1}, "src_role": "synergy",
+            "timestamp": int(time.time() * 1000)})
+        _, payload = await _wss_server_frame(reader3)
+        check((json.loads(payload.decode()).get("msg_body") or {})
+              .get("cmd_type") == "rspksc", "DspEngine : reqksc -> rspksc")
+        check(engine3._wss.client_count == 1, "DspEngine : 1 client canal B")
+
+        # cast-service dépose le trigger (même format que synergy_trigger.py)
+        with open(trigger_file, "w", encoding="utf-8") as handle:
+            json.dump({"event": "start_mirror", "source": "cast-service",
+                       "ts": int(time.time() * 1000),
+                       "params": {"deviceId": PHONE_ID,
+                                  "phone_width": 1272,
+                                  "phone_height": 2772}},
+                      handle, separators=(",", ":"))
+        _, payload = await _wss_server_frame(reader3, timeout=3.0)
+        got = json.loads(payload.decode())
+        got_body = got.get("msg_body") or {}
+        check(got_body.get("cmd_type") == "start_mirror",
+              "fichier trigger cast-service -> SynergyCmd start_mirror émis",
+              json.dumps(got_body))
+        check(not os.path.exists(trigger_file),
+              "fichier trigger consommé (supprimé)")
+        check(engine3.wss_start_mirror_sent == 1,
+              "compteur wss_start_mirror_sent == 1")
+        check(any(e == "synergy" and b.get("event") == "start_mirror_sent"
+                  for e, b in events3),
+              "événement socle synergy {event:start_mirror_sent}")
+
+        # le faux téléphone répond start_mirror_result puis file_transfer/key_events/infos
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "start_mirror_result", "cmd_body": 1,
+                         "cmd_value": -1}, "src_role": "synergy",
+            "timestamp": int(time.time() * 1000)})
+        ok_ready = await wait_for(lambda: engine3.synergy_mirror_ready is True, 2)
+        check(ok_ready and any(
+            e == "synergy" and b.get("cmd_type") == "start_mirror_result"
+            and b.get("ok") is True for e, b in events3),
+            "start_mirror_result(1) -> synergy_mirror_ready + événement socle",
+            str(events3[-2:]))
+
+        ft_1004 = json.dumps(synergy.file_transfer_body(
+            synergy.FT_SEND_FILE_TO_PC, file_type="image",
+            files=[synergy.transfer_file_info("b.jpg", 10, "md5", "content://b", "")]))
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "file_transfer", "cmd_body": ft_1004,
+                         "cmd_value": -1}, "src_role": "synergy",
+            "timestamp": int(time.time() * 1000)})
+        ok_ft = await wait_for(lambda: any(
+            e == "synergy" and b.get("file_cmd") == 1004 for e, b in events3), 2)
+        ft_event = next((b for e, b in events3 if b.get("file_cmd") == 1004), {})
+        check(ok_ft and (ft_event.get("file_transfer") or {}).get("files")
+              [0].get("fileName") == "b.jpg",
+              "DspEngine : file_transfer 1004 -> événement structuré (file_cmd, files)",
+              str(ft_event.get("file_cmd")))
+
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "info",
+            "msg_body": {"info_type": "vdc_audio_disable_result",
+                         "info_body": True, "info_value": 0},
+            "src_role": "synergy", "timestamp": int(time.time() * 1000)})
+        ok_vdc = await wait_for(lambda: any(
+            e == "synergy" and b.get("info_type") == "vdc_audio_disable_result"
+            for e, b in events3), 2)
+        check(ok_vdc, "DspEngine : info vdc_audio_disable_result -> événement socle")
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "key_events",
+                         "cmd_body": json.dumps({"type": 0, "keyname": "HOME",
+                                                 "displayid": 0}),
+                         "cmd_value": -1}, "src_role": "synergy",
+            "timestamp": int(time.time() * 1000)})
+        ok_ke = await wait_for(lambda: any(
+            e == "synergy" and (b.get("key_event") or {}).get("keyname") == "HOME"
+            for e, b in events3), 2)
+        check(ok_ke, "DspEngine : key_events entrant -> événement structuré")
+
+        # API wrappers DspEngine (émission réelle sur le WS)
+        check(engine3.send_file_transfer(1001) == 1,
+              "DspEngine.send_file_transfer(1001) -> 1 client")
+        _, payload = await _wss_server_frame(reader3)
+        msg = (json.loads(payload.decode()).get("msg_body") or {})
+        check(msg.get("cmd_type") == "file_transfer"
+              and json.loads(msg.get("cmd_body")).get("cmd") == 1001,
+              "DspEngine.send_file_transfer : FileTransferCmdBody 1001 émis")
+        check(engine3.send_vdc_audio_disable() == 1,
+              "DspEngine.send_vdc_audio_disable -> 1 client")
+        _, payload = await _wss_server_frame(reader3)
+        check((json.loads(payload.decode()).get("msg_body") or {})
+              .get("cmd_type") == "vdc_audio_disable",
+              "DspEngine : cmd vdc_audio_disable émis")
+        check(list(engine3.synergy_events) and engine3.synergy_last_cmd is not None,
+              "DspEngine : journal synergy_events / synergy_last_cmd alimenté")
+
+        # /start_mirror initié PC : SynergyCmd + cast_sequence (rsp_odmf_key)
+        class _StubSession:
+            closed = False
+            qcqs = b"\x01" * 16
+            peer_id = PHONE_ID
+            device_id = PHONE_ID
+
+        stub = _StubSession()
+        engine3._epi.sessions.add(stub)
+        triggered: list[tuple[object, str]] = []
+        orig_trigger = engine3._trigger_cast
+        engine3._trigger_cast = lambda session, why: triggered.append(
+            (session, why))
+        with open(trigger_file, "w", encoding="utf-8") as handle:
+            json.dump({"event": "start_mirror", "source": "cast-service",
+                       "params": {"deviceId": PHONE_ID}}, handle)
+        _, payload = await _wss_server_frame(reader3, timeout=3.0)
+        check((json.loads(payload.decode()).get("msg_body") or {})
+              .get("cmd_type") == "start_mirror",
+              "2e start_mirror canal B émis")
+        ok_cast = await wait_for(lambda: bool(triggered), 2)
+        engine3._trigger_cast = orig_trigger
+        engine3._epi.sessions.discard(stub)
+        check(ok_cast and triggered[0][0] is stub
+              and "start_mirror" in triggered[0][1],
+              "trigger cast-service -> cast_sequence (rsp_odmf_key) déclenché",
+              str(triggered))
+        check(engine3.wss_start_mirror_sent == 2,
+              "compteur wss_start_mirror_sent == 2")
+
+        writer3.close()
+        await wait_for(lambda: engine3._wss.client_count == 0, 2)
+        with open(trigger_file, "w", encoding="utf-8") as handle:
+            json.dump({"event": "start_mirror", "params": {}}, handle)
+        await wait_for(lambda: any(
+            "aucun téléphone connecté" in line for line in logs3), 2)
+        check(engine3.wss_start_mirror_sent == 2,
+              "sans client WS : trigger ne relance pas l'envoi (journal explicite)")
+    await engine3.stop()
+    try:
+        os.unlink(trigger_file)
+    except OSError:
+        pass
 
 
 async def run() -> int:
