@@ -377,8 +377,14 @@ class CastSession:
             # sa fenêtre (1252x710 -> palier 720p- -> 500..2000 kbps), pas sur la
             # résolution native du tél (1272x2772 -> palier 2K -> 10 000 kbps, qui
             # sature le Wi-Fi et produit 20-30 s de tampon).
-            width, height, fallback = bw, bh, False
+            width, height = bw, bh
             origine = "fenêtre main_window_bounds"
+        elif fallback:
+            # Sans bounds connus (session ODMF ouverte avant /start_mirror, cas
+            # réel 17.x) : plafonner comme une fenêtre 1280x720 plutôt que la
+            # résolution native du tél (sinon 10 000 kbps).
+            width, height = 1280, 720
+            origine = "repli 1280x720 (fenêtre inconnue)"
         if width <= 0 or height <= 0:
             self.log(f"SetVideoResolutionAndBitrate: résolution inconnue "
                      f"({width}x{height}), plage de débit non imposée — "

@@ -372,8 +372,8 @@ async def check_signaling() -> None:
     media2 = factory2.last()
     media2_calls = [call[0] for call in media2.calls]
     check(media2_calls[:2] == ["set_bitrate_range", "create_offer"]
-          and media2.calls[0][1:] == (10000, 10000),
-          "sans /start_mirror : plage 2K du repli imposée AVANT create_offer",
+          and media2.calls[0][1:] == (500, 2000),
+          "sans /start_mirror : plage repli fenêtre 1280x720 (500..2000) AVANT create_offer",
           f"{media2.calls[:1]}")
     check(any("MEDIA STATS (consult t+0.05s)" in line for line in logs2),
           "B7 : MediaStats (frames/fps/bitrate) journalisés au consult",
