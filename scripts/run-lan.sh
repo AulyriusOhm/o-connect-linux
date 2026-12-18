@@ -15,7 +15,7 @@
 #   OC_LAN_DEVICE_TYPE=6            deviceType annoncé (DT: 6 = SYNERGY_PC, valeur du legacy validé)
 #   OC_LAN_GST=1                    source scripts/oc_gst_env.sh (GstWebRTC/GstSdp locaux) ; 0 pour ne pas le faire
 #   OC_LAN_DURATION=0               durée totale en secondes (0 = jusqu'à SIGINT/--stop)
-#   HARNESS_EXIT_MS=180000          durée d'un run Electron (la boucle de relance reprend après)
+#   HARNESS_EXIT_MS=180000          durée d'un run Electron (la boucle de relance reprend après) ; 0 = UI sans limite
 #   OC_LAN_LOOP=1                   relance l'UI officielle quand elle sort (1) ; sinon un seul run
 #   WFD_SINK_EMBED=1                miroir 14.x dans un conteneur X11 calé sur l'app (0=fenêtre autonome)
 #   WFD_SINK_EMBED_TITLE='O+ Connect' titre exact de la fenêtre app suivie
@@ -441,7 +441,11 @@ while :; do
   sleep 0.5
   printf '===== %s UI officielle (HARNESS_EXIT_MS=%s DISPLAY=%s) =====\n' "$(date -Is)" "$EXIT_MS" "$DISPLAY" >> "$LOG_DIR/harness.log"
   say "lancement UI officielle (run borné ${EXIT_MS}ms)"
-  timeout "$HARD" "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
+  if [ "$EXIT_MS" -gt 0 ]; then
+    timeout "$HARD" "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
+  else
+    "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
+  fi
   echo $! > "$LOG_DIR/electron.pid"
   wait "$(cat "$LOG_DIR/electron.pid")"
   rc=$?
