@@ -2,9 +2,10 @@
 
 Portage 1:1 : le **main process officiel** (`official/asar/background.js`, 10 408 627 o,
 8 628 779 caractères, 1 557 modules webpack, non modifié) est exécuté par Electron 26.6.10
-sous Linux après **6 micro-patchs** sur la **copie** `harness/app/resources/app/`
-(`verify.js` prouve que chaque copie patchée = officiel + patchs uniquement : `background.js`
-sha256(16) `bb14ce96a17f73da`, `js/chunk-common.c5d81261.js` sha256(16) `79d86d322e03308a`).
+sous Linux après **10 micro-patchs** sur la **copie** `harness/app/resources/app/`
+(`verify.js` prouve que chaque copie patchée = officiel + patchs uniquement :
+`background.js` sha256(16) `69bcbea16ec00980`, `js/chunk-common.c5d81261.js` `89c25cf7c67119f8`,
+`js/index.185d3f9c.js` `4eaa590c584b7edc`, `js/851.1d268360.js` `4d48a5066c7f9bb5`).
 
 **Résultat : les deux fenêtres s'ouvrent et chargent l'UI officielle.**
 `win#1` (`index.html#/`, titre `O+ Connect`, 452×619 à la création) affiche l'écran
@@ -53,11 +54,24 @@ s'il manque (jamais commité).
 | **P06** | `WsClientManager.initNetworkListener()` | 878/`WsClientManager` | `setTimeout(…,0)` avant `initLog()` : `i.logger` est `null` au boot → `TypeError: Cannot read properties of null (reading 'info')` **non capturé** (Electron afficherait sa boîte d'erreur). Garde `i.logger&&i.logger.info(…)` | S | **résolu** |
 | **P07** | `handleNotificationInit()` | 878/`databusManager` | bug officiel 16.0.33 : appelle `Object(c.getLoclIp)()` alors que le module 15 n'exporte plus `getLoclIp` → `TypeError: Object(...) is not a function` (rejet non géré) dès `on_dbs_status_result`. Garde `"function"==typeof c.getLoclIp&&await Object(c.getLoclIp)()` | S | **résolu** |
 | **P08** | `getDspUrl/getRcUrl/getCastUrl/getRcUiUrl()` du **renderer** | `js/chunk-common.c5d81261.js` (module 4) | copie renderer non patchée : seuls mac/win → `undefined` sur linux → toutes les RPC renderer (carte, découverte, QR, USB, permissions) partaient vers `http://127.0.0.1:80` (`ECONNREFUSED`, 6 372 erreurs `render.log` 2026-12-18). Branche linux + surcharges `DSP_IPC_SOCKET`/`RC_IPC_SOCKET`/`CAST_IPC_SOCKET`/`RCUI_IPC_SOCKET` | S | **résolu** |
+| **P09** | `getWifiSSID()` du **main** | `background.js` (module 4) | `(await systeminformation.wifiConnections())[0].ssid` : sur ce Linux sans Wi-Fi gérée, `wifiConnections()` rend `[]` → `undefined.ssid` (`render.log 12:02:31 getWifiSSID error: Cannot read properties of undefined (reading 'ssid')`). Linux : liste vide tolérée → `""` (pas de repli `networksetup`, macOS seulement) | S | **résolu** (ce PC n'a pas de Wi-Fi gérée ; `currentDeviceWlan` reste vide, sans erreur) |
+| **P09b** | `getWifiSSID()` du **renderer** | `js/chunk-common.c5d81261.js` (module 4) | même fonction dans le bundle renderer (`home/index.vue` appelle `Ma.A.getWifiSSID()` → cette copie) : même crash `render.log`. Même garde linux | S | **résolu** |
+| **P10** | mutations Vuex `setWallpaper`/`setAppList`/`setRecentList` | `js/index.185d3f9c.js` | course officielle : `mergeData(Ke.get("deviceId"), …)` avec `deviceId` encore absent de l'electron-store du renderer (le main ne le pose qu'à `registerAgentCallback`) → enregistrement `{key: undefined}` → `DataError: Failed to execute 'put' on 'IDBObjectStore'` (rejet non géré du `throw` de `setAppList`), 1× par connexion/relance (`render.log 10:47:08`, `12:03:26`). Garde : ne pas appeler `mergeData` si `deviceId` est vide | S | **résolu** |
+| **P11** | `miniwindow/index.vue` (`FM_MINI_FailureMessage`) | `js/851.1d268360.js` | le renderer lit `e.connectCallbackInfo.device_name` sans garde sur `GET_AND_UPDATE_DEVICEINFO` → `TypeError: Cannot read properties of null (reading 'device_name')` quand le tél est déconnecté. Le rejeu B14 du dsp-service fournit l'objet quand le tél est connecté ; garde `(e||{}).connectCallbackInfo||{}` en plus | S | **résolu** |
 
-Vérification : `node harness/patches/apply.js` → 6 APPLY (idempotent : SKIP ensuite) ;
-`node harness/patches/verify.js` → `REVERT … occurrences=1` par fichier,
-sha256 identiques → `OK: background.js == official + patches only` et
-`OK: js/chunk-common.c5d81261.js == official + patches only`.
+Vérification : `node harness/patches/apply.js` → 10 APPLY (idempotent : SKIP ensuite) ;
+`node harness/patches/verify.js` → `REVERT … occurrences=1` par fichier (5 sur
+`background.js`, 2 sur `js/chunk-common.c5d81261.js`, 1 sur `js/index.185d3f9c.js`, 1 sur
+`js/851.1d268360.js`), sha256 patched/official/reverted imprimés par fichier :
+
+| Fichier | sha256(16) officiel = réverté | sha256(16) patché |
+|---|---|---|
+| `background.js` | `bb14ce96a17f73da` (8 628 779 c.) | `69bcbea16ec00980` (8 629 316 c.) |
+| `js/chunk-common.c5d81261.js` | `79d86d322e03308a` (4 220 823 c.) | `89c25cf7c67119f8` (4 221 229 c.) |
+| `js/index.185d3f9c.js` | `451c387882534174` (652 729 c.) | `4eaa590c584b7edc` (652 744 c.) |
+| `js/851.1d268360.js` | `5f2174751943a0fb` (473 341 c.) | `4d48a5066c7f9bb5` (473 337 c.) |
+
+Tous les fichiers patchés passent `node --check`.
 
 Notes :
 - `getRcUiUrl()` (mac `""` / win `…\\.\pipe\dsprcuiipc` / linux `undefined`) n'est appelé que
@@ -73,7 +87,7 @@ Notes :
 | Chemin | Rôle |
 |---|---|
 | `harness/reset.sh` | **déplacé** depuis `harness/patches/reset.sh` ; chemins locaux (`official/asar`, Wine `O+Connect`), idempotent : copie l'asar, `index.node` (trace), `assets/`, réécrit `main=harness-main.js`, copie `harness-main.js`, crée `harness/app/app_process/cast_service/phoneCast.exe` (bash : verrou `flock` exclusif sur `${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}` ; si le verrou est déjà tenu par le cast-service permanent, réutilise le socket IPC existant et reste en keepalive `sleep` pour l'UI ; sinon `exec python3 -m main "$@"` en journalisant stdout/stderr dans `${OC_CAST_LOG:-harness/logs/cast-service.log}`), applique + vérifie les patchs. |
-| `harness/patches/patches.js` | P01, P04, P05, P06, P07, P08 (ci-dessus), multi-fichiers (`background.js` + `js/chunk-common.c5d81261.js`). |
+| `harness/patches/patches.js` | P01, P04, P05, P06, P07, P08, P09, P09b, P10, P11 (ci-dessus), 4 fichiers (`background.js`, `js/chunk-common.c5d81261.js`, `js/index.185d3f9c.js`, `js/851.1d268360.js`). |
 | `harness/patches/apply.js` / `verify.js` | idempotence côte à côte ; `verify.js` vérifie **chaque** fichier patché (copie = officiel + patchs uniquement, sha256 par fichier). |
 | `harness/harness-main.js` | intercepte `Module._extensions['.node']` **et** `process.dlopen`… ; `HARNESS_USER_DATA` isole `userData`/`sessionData` (test sans toucher `~/.config/O+Connect`) ; spawn `phoneCast.exe` court-circuité si le socket IPC répond **ou** si le verrou `flock` est tenu (keepalive, pas de 2e instance) ; logs `[HARNESS]`, captures, auto-exit. |
 | `harness/run.sh` | borné : `timeout` dur, auto-exit, `pkill` Electron avant/après **limité à ce worktree** (cmdline `$PWD/harness/app` ou cwd `$PWD`), purge des sockets **selon `DSP_IPC_SOCKET`/`DSP_EVENT_SOCKET`/`CAST_IPC_SOCKET`/`CAST_EVENT_SOCKET`** (défauts `/tmp/oplus-*`), arrêt des `python3 -m main` dont le cwd est dans **ce** worktree (`src/cast-service|src/dsp-service`), `--no-sandbox` par défaut. Un run isolé (`HARNESS_USER_DATA` + sockets + ports + `XDG_CONFIG_HOME`) ne touche pas une pile live. |

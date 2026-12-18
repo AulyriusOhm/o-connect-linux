@@ -17,6 +17,7 @@ const files = [...new Set(patches.map((p) => p.file))];
 for (const file of files) {
   const official = fs.readFileSync(path.join(OFFICIAL, file), 'utf8');
   let work = fs.readFileSync(path.join(COPY, file), 'utf8');
+  console.log(file + ' patched sha256(16) = ' + sha(work) + ' len=' + work.length);
   for (const p of patches.filter((x) => x.file === file)) {
     const n = work.split(p.replace).length - 1;
     console.log((n === 1 ? 'REVERT ' : 'ABSENT ') + p.id + ' [' + file + '] occurrences=' + n);

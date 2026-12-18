@@ -43,6 +43,34 @@ const patches = [
     find: "getDspUrl(){return i.A.isMac()?\"/tmp/oplus-dsp-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\dspipc`:void 0}getRcUrl(){return i.A.isMac()?\"/tmp/dsprc-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\dsprcipc`:void 0}getCastUrl(){return i.A.isMac()?\"/tmp/oplus-cast-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\castipc`:void 0}getRcUiUrl(){return i.A.isMac()?\"\":i.A.isWin()?String.raw`\\\\.\\pipe\\dsprcuiipc`:void 0}",
     replace: "getDspUrl(){return \"linux\"===process.platform?(process.env.DSP_IPC_SOCKET||\"/tmp/oplus-dsp-ipc\"):i.A.isMac()?\"/tmp/oplus-dsp-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\dspipc`:void 0}getRcUrl(){return \"linux\"===process.platform?(process.env.RC_IPC_SOCKET||\"/tmp/dsprc-ipc\"):i.A.isMac()?\"/tmp/dsprc-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\dsprcipc`:void 0}getCastUrl(){return \"linux\"===process.platform?(process.env.CAST_IPC_SOCKET||\"/tmp/oplus-cast-ipc\"):i.A.isMac()?\"/tmp/oplus-cast-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\castipc`:void 0}getRcUiUrl(){return \"linux\"===process.platform?(process.env.RCUI_IPC_SOCKET||\"/tmp/dsprcui-ipc\"):i.A.isMac()?\"\":i.A.isWin()?String.raw`\\\\.\\pipe\\dsprcuiipc`:void 0}",
   },
+  {
+    id: 'P09-getWifiSSID-linux-main',
+    file: 'background.js',
+    note: 'getWifiSSID() (main) does (await systeminformation.wifiConnections())[0].ssid: on linux without a managed Wi-Fi interface wifiConnections() returns [] -> undefined.ssid (home/index.vue getWifiSSID error in render.log 12:02:31). On linux: tolerate empty list and resolve "" instead of falling back to the macOS-only networksetup command.',
+    find: 'getWifiSSID(){return E||(E="renderer"===process.type?n(117).default:n(0).logger),new Promise(async(e,t)=>{try{l();let t=(await _.wifiConnections())[0].ssid;0===t.trim().length&&(E.info(s,"ssid get fail, use cmd!"),t=await this.getCurrentWiFiSSID(),console.error("ssid===1: "+t),E.info(s,"ssid is: "+t)),e(t)}catch(e){t(e)}})}',
+    replace: 'getWifiSSID(){return E||(E="renderer"===process.type?n(117).default:n(0).logger),new Promise(async(e,t)=>{try{l();let t=((await _.wifiConnections())[0]||{}).ssid||"";if(0===t.trim().length){if("linux"===process.platform)return void e("");E.info(s,"ssid get fail, use cmd!"),t=await this.getCurrentWiFiSSID(),console.error("ssid===1: "+t),E.info(s,"ssid is: "+t)}e(t)}catch(x){"linux"===process.platform?e(""):t(x)}})}',
+  },
+  {
+    id: 'P09b-getWifiSSID-linux-renderer',
+    file: 'js/chunk-common.c5d81261.js',
+    note: 'Renderer copy of getWifiSSID() (home/index.vue calls Ma.A.getWifiSSID() -> this one): same (await S.wifiConnections())[0].ssid crash on linux (render.log 12:02:31 getWifiSSID error). Same linux guard: empty list -> resolve "".',
+    find: 'getWifiSSID(){return O||(O="renderer"===process.type?e(43383).A:e(26152).v),new Promise(async(_,E)=>{try{N();const E=await S.wifiConnections();let e=E[0].ssid;0===e.trim().length&&(O.info(i,"ssid get fail, use cmd!"),e=await this.getCurrentWiFiSSID(),console.error(`ssid===1: ${e}`),O.info(i,`ssid is: ${e}`)),_(e)}catch(e){E(e)}})}',
+    replace: 'getWifiSSID(){return O||(O="renderer"===process.type?e(43383).A:e(26152).v),new Promise(async(_,E)=>{try{N();const A=await S.wifiConnections();let e=((A||[])[0]||{}).ssid||"";if(0===e.trim().length){if("linux"===process.platform)return void _("");O.info(i,"ssid get fail, use cmd!"),e=await this.getCurrentWiFiSSID(),console.error(`ssid===1: ${e}`),O.info(i,`ssid is: ${e}`)}_(e)}catch(x){"linux"===process.platform?_(""):E(x)}})}',
+  },
+  {
+    id: 'P10-idb-mergeData-without-deviceId',
+    file: 'js/index.185d3f9c.js',
+    note: 'Official 16.0.33 race: Vuex mutations setWallpaper/setAppList/setRecentList call mergeData(Ke.get("deviceId"), …). While the renderer electron-store has no deviceId yet (main sets it only via registerAgentCallback), the IDB record {key: undefined} fails on the "key" keyPath -> DataError "Failed to execute \'put\' on \'IDBObjectStore\'" (unhandled rejection from setAppList rethrow, render.log 10:47:08 and 12:03:26). Guard: skip the IndexedDB merge when deviceId is absent.',
+    find: 'async setWallpaper(e,t){e.wallpaper=t;const n=Ke.get("deviceId");try{await Xe.A.mergeData(n,{wallpaper:t})}catch(i){console.error("壁纸保存到 IndexedDB 失败:",i)}},async setAppList(e,t){e.appList=t;const n=Ke.get("deviceId");try{await Xe.A.mergeData(n,{appList:t})}catch(i){throw console.error("应用列表保存到 IndexedDB 失败:",i),i}},async setRecentList(e,t){e.recentList=t;const n=Ke.get("deviceId");try{await Xe.A.mergeData(n,{recentList:t})}catch(i){console.error("最近应用列表保存到 IndexedDB 失败:",i)}}',
+    replace: 'async setWallpaper(e,t){e.wallpaper=t;const n=Ke.get("deviceId");if(n)try{await Xe.A.mergeData(n,{wallpaper:t})}catch(i){console.error("壁纸保存到 IndexedDB 失败:",i)}},async setAppList(e,t){e.appList=t;const n=Ke.get("deviceId");if(n)try{await Xe.A.mergeData(n,{appList:t})}catch(i){throw console.error("应用列表保存到 IndexedDB 失败:",i),i}},async setRecentList(e,t){e.recentList=t;const n=Ke.get("deviceId");if(n)try{await Xe.A.mergeData(n,{recentList:t})}catch(i){console.error("最近应用列表保存到 IndexedDB 失败:",i)}}',
+  },
+  {
+    id: 'P11-fm-mini-device-name-null-guard',
+    file: 'js/851.1d268360.js',
+    note: 'Official 16.0.33 renderer bug: miniwindow/index.vue (FM_MINI_FailureMessage) reads e.connectCallbackInfo.device_name without a null check on GET_AND_UPDATE_DEVICEINFO (render.log 2026-12-18 00:02-...). With the dsp-service B14 replay the object is present when a phone is connected; guard it anyway so a disconnected phone no longer throws.',
+    find: 'try{ge.A.info(co,e.connectCallbackInfo.device_name),null==e.connectCallbackInfo.device_name?ae.value="":ae.value=e.connectCallbackInfo.device_name,',
+    replace: 'try{const __cci=(e||{}).connectCallbackInfo||{};ge.A.info(co,__cci.device_name),null==__cci.device_name?ae.value="":ae.value=__cci.device_name,',
+  },
 ];
 
 module.exports = patches;
