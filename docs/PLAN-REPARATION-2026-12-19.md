@@ -1,0 +1,84 @@
+# Plan de réparation — O+ Connect Linux × téléphone ColorOS 17.x (état 19/12 00:20)
+
+## 1. Ce qui marche déjà (validé en réel sur CPH2791)
+
+| Brique | État | Commit |
+|---|---|---|
+| Découverte LAN (SDP), SCP/UKEY2/SYNC, hello, EPI/TL, databus | OK | session en cours |
+| Miroir H265 1272×2772 dans fenêtre 330×720 | OK par phases | T45/T46 |
+| Clavier PC→tél (KMS cast, VK → uinput : texte, BackSpace, Entrée…) | OK | 8c10bf7 |
+| Ré-armement du canal clavier KMS quand le tél le coupe | OK | 6d5f5a6 / 39db28f |
+| Tactile/souris : pointeur KMS refusé par le tél (verrou « pliant ») → repli adb USB (tap/swipe/scroll) | OK | b4d1ddf / f20802b |
+| Audio tél→PC (bus OPUS séparé T48, 50 trames/s) | OK | 2a6e8b1 |
+| Plafond de débit 500..2000 kbps (calcul comme l'officiel : fenêtre, pas résolution native) | OK | de28f55 / 0d48943 |
+| UI officielle sans fermeture/relance toutes les 3 min (`HARNESS_EXIT_MS=0`) | OK | 9543425 |
+
+## 2. Problèmes ouverts (ce qui reste à réparer)
+
+### P1 — L'ICE n'est pas stable (cause n°1 des glitchs et des arrêts)
+- Mesures : `ice-connection-state` oscille `connected ↔ checking` toutes les ~2 s et tombe en `failed` (état 4) après 8-10 bascules ; STUN public coupé n'a rien changé (`stun=`). Candidats encore annoncés : IPv6, TCP, srflx.
+- Conséquences : pertes de paquets à chaque bascule → artefacts, puis arrêt complet du flux (frames figées, `fps=0`).
+- À faire :
+  1. Instrumenter une session réelle avec `GST_DEBUG=webrtcbin:6,libnice:6` → identifier ce qui déclenche `checking`/`failed` (consent freshness ? STUN auxquels le tél ne répond pas ? bascule de pair ?).
+  2. **Filtrer les candidats locaux à l'offre** : ne garder que l'IPv4 LAN UDP (supprimer IPv6/TCP/relay) — un candidat inutile qui « passe » puis échoue suffit à faire basculer l'ICE. Vérifier ce que l'UI/le binaire officiel annonce.
+  3. Comparer les propriétés webrtcbin avec l'officiel : `ice-transport-policy`, keepalive/consent, `bundle-policy` (déjà `max-bundle`).
+  4. Option de repli : forcer/figer la paire ICE retenue (ou couper les checks de consentement côté libnice) si le tél ne répond pas aux STUN.
+- Validation : session 10 min → bascules ICE ≤ 1, aucune `failed`, `dropped=0`.
+
+### P2 — Latence qui grandit (10 → 17 → 30 s en une session)
+- Le retard suit la durée : c'est un tampon qui s'accumule, pas un délai fixe.
+- À faire :
+  1. Outil de mesure automatique : afficher l'heure/seconde sur le tél (ou photo) et comparer capture tél (adb) vs capture de la fenêtre miroir (xwd) → chiffrer le retard à T+10s / T+30s / T+60s.
+  2. Mettre des compteurs par étage : paquets reçus (RTP) vs buffers décodés (vah265dec) vs affichés (glimagesink) → localiser l'étage qui enfle.
+  3. Candidats à examiner : tampon interne webrtcbin (propriété `latency`), absence de `rtpjitterbuffer` (réordonnancement/retransmission), `vah265dec` (surface pool / output delay), resynchronisation PTS sur des rafales post-bascule ICE.
+  4. Correctif selon le résultat : `webrtcbin latency` basse, `rtpjitterbuffer latency=0`, vah265dec low-latency, éventuellement demander 30 i/s au lieu de 60.
+  5. Test A/B : `SET_PARAMETER` 720×1568@30 au lieu de 1272×2772@60 → si la latence chute, c'est le décodeur/le débit ; sinon c'est le tampon transport.
+
+### P3 — Glitchs visuels (artefacts, images corrompues)
+- Lié à P1 (paquets perdus) + absence de réparation : vérifier l'offre SDP → si elle ne contient pas `a=rtcp-fb:96 nack` / `nack pli` / `ccm fir` (retransmission + demande d'image clé), les pertes ne sont jamais réparées.
+- À faire :
+  1. Ajouter `rtcp-fb nack/pli` (et RTX si supporté) à l'offre ; activer NACK sur webrtcbin.
+  2. Demander une keyframe (`request_keyframe`) dès qu'une perte est détectée / après une bascule ICE.
+  3. Tester un décodage logiciel (libde265 / avdec_h265) vs VAAPI pour discriminer décodeur vs transport.
+  4. Vérifier le format couleur (NV12/P010) et `glcolorconvert` (l'utilisateur a vu des zones vertes parfois).
+- Validation : 5 min de mouvement (vidéo TikTok) sans artefact.
+
+### P4 — Le flux s'arrête quand l'app O+ Connect n'est plus au premier plan
+- Observé : app → arrière-plan → `fps` tombe à 1 puis 0, `bitrate=0`, l'image reste figée sur la dernière vue.
+- À faire :
+  1. Déterminer si c'est un comportement du tél (capture liée à l'activité de l'app) ou du PC. Si le tél : documenter (limite), ou chercher une capture « écran » indépendante de l'app (VirtualDisplay / service).
+  2. Si côté PC : maintenir la session/capture active (rien à changer côté tél).
+- Validation : miroir en direct sur l'écran d'accueil puis dans une app vidéo (TikTok) au premier plan ; et hors app si possible.
+
+### P5 — Audio : revalidation après P1/P2
+- T48 validé (3572 trames) mais coupé avec le transport. Après P1 : vérifier continuité 10 min, latence audio, volume, et que le miroir ne coupe pas le son.
+- Réglages : `audio_output_source=0` (REMOTE) — garder l'offre audio séparée (bus ONLY_AUDIO).
+
+### P6 — Robustesse et exploitation
+- Ré-armement KMS cast : passer de 5 essais à un réarmement illimité avec backoff (1 s → 5 s → 15 s), + watchdog périodique (si session active et cast non connecté).
+- Auto-accept : sortir du script `/tmp/autoaccept.py` et l'intégrer à la pile (service) pour qu'une session ne dépende plus d'un job manuel.
+- Lancer « normal » en un script : pile + UI sans timeout (`HARNESS_EXIT_MS=0`) + auto-accept, au lieu du mode harnais de test.
+- Repli pointeur adb : détecter `adb` absent/débranché proprement ; le documenter (USB seulement).
+- Vérifier la reconnexion après `ICE failed` : redémarrer le miroir automatiquement quand le transport tombe.
+
+### P7 — Qualité d'image et réglages utilisateur
+- L'UI officielle envoie `image_quality` (`auto`/HD/SD) — notre cast-service l'ignore : le prendre en compte (choisir la résolution cible / fps).
+- Exposer un réglage simple « basse définition / fluidité » (720p, 30 i/s) pour les liens Wi-Fi lents.
+- `SET_PARAMETER` fps : 60 par défaut aujourd'hui ; envisager 30 si P2 reste sensible.
+
+### P8 — Documentation & non-régression
+- Mettre à jour `docs/CONTROLE-PC-TEL-17.md`, `docs/CAST-E2E.md`, `docs/ODMF-SINK-SPEC.md` avec : filtre de candidats, plage de débit par fenêtre, audio 2 bus, ré-armements.
+- Tests : odmf (91), e2e (58), média, engine (255), dsp (156) à chaque lot ; test réel de 10 min en fin de chaque lot.
+
+## 3. Ordre conseillé et critères de sortie
+
+1. **Lot A — ICE stable** (P1, P3) : c'est le prérequis. Sortie : 10 min, 0 bascule, 0 `failed`, 0 artefact.
+2. **Lot B — Latence** (P2) : sortie : retard < 500 ms sur 10 min (mesure horloge), débit 2 Mbps, dropped=0.
+3. **Lot C — Transformations d'arrière-plan** (P4) : sortie : le miroir suit l'écran quelle que soit l'app au premier plan (ou limite documentée).
+4. **Lot D — Audio + robustesse** (P5, P6) : sortie : audio continu 10 min, ré-armement/reprise auto après coupure, lancement « normal » documenté.
+5. **Lot E — Qualité/réglages + doc** (P7, P8) : sortie : réglage fluidité utilisable, doc à jour, tous les tests verts.
+
+## 4. Ce qu'il faut pour démarrer le lot A
+- Le tél branché (adb `DEMO000000000001`) + une session miroir active (app O+ Connect au premier plan).
+- Un log GStreamer debug de 3-4 minutes : `GST_DEBUG=webrtcbin:6,libnice:6` sur le cast-service, + `docs/` pour comparer avec les captures officielles.
+- Rien à faire côté utilisateur pendant ce temps (l'auto-accept est armé, le tél peut rester branché).
