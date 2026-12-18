@@ -250,3 +250,23 @@ est sérialisé en chaîne JSON (format natif) depuis T47.
 - **T47 (payload databus)** confirmé en réel : `CastDbsReceiver` logue
   `payload "{\"key\":\"cast_ability_sync\",\"value\":\"…\"}"` (chaîne JSON) et
   aucune `JsonSyntaxException` depuis.
+
+## 8. Repli souris/tactile par adb USB (pointeur KMS refusé par le tél)
+
+- `engine/adb_input.py` (`AdbTouch`) : quand `KmsInputServer.connected("pointer")`
+  est faux (cas CPH2791 non pliant, garde `isLocalDeviceSupportKMShare`), les
+  événements pointeur de la fenêtre miroir sont rejoués par
+  `adb [-s serial] shell input` : `press`+`release` bouton gauche → `tap`
+  (ou `swipe` si déplacement ≥ 24 px), `scroll` → `swipe` court.
+  - Binaire : `DSP_ADB_BIN`, sinon `adb` du PATH, sinon
+    `~/Android/Sdk/platform-tools/adb` (recherché à la construction de l'objet).
+  - Désactivable avec `DSP_ADB_INPUT=0` ; serial forcé par `DSP_ADB_SERIAL`.
+  - Échec adb → inhibé 10 s (log `[adb-input] adb échoue …`).
+- Validé en réel (21:49–21:50, tél branché USB) : clic sur la flèche retour
+  dans le miroir → `EntranceHomeActivity` ; clic sur la carte « PC » →
+  `ComputerLinkActivity` ; glissement vers le haut → la page défile
+  (Screencast, notifications, presse-papiers…). Le clavier reste sur le canal
+  KMS cast (VK/uinput) — tester avec `xdotool mousedown 1; sleep 0.15;
+  mouseup 1` (la capture poll à 60 Hz : un clic < 30 ms peut être manqué).
+- Sans câble USB/débogage, seul le clavier (cast) reste disponible ; le
+  pointeur dépend du verrou tél (pliant).

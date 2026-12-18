@@ -976,6 +976,28 @@ async def check_kms(engine, phone, events) -> None:
           "mirror-input texte : touches VK (INJECT type 3) prioritaires sur key_events",
           str(seen_e))
 
+    from engine import adb_input as ai
+    with tempfile.TemporaryDirectory() as td:
+        fake = os.path.join(td, "adb")
+        out = os.path.join(td, "args.txt")
+        with open(fake, "w") as fh:
+            fh.write(f"#!/bin/sh\necho \"$@\" >> {out}\n")
+        os.chmod(fake, 0o755)
+        touch = ai.AdbTouch(1272, 2772, lambda _m: None, adb=fake,
+                            serial="SER", enabled=True, timeout=5.0)
+        await touch.handle({"kind": "move", "fx": 0.5, "fy": 0.5})
+        await touch.handle({"kind": "press", "button": 0, "fx": 0.5, "fy": 0.5})
+        await touch.handle({"kind": "release", "button": 0})
+        await touch.handle({"kind": "press", "button": 0, "fx": 0.25, "fy": 0.25})
+        await touch.handle({"kind": "move", "fx": 0.5, "fy": 0.5})
+        await touch.handle({"kind": "release", "button": 0})
+        with open(out) as fh:
+            cmds = [line.strip() for line in fh if line.strip()]
+        check(cmds == ["-s SER shell input tap 636 1386",
+                       "-s SER shell input swipe 318 693 636 1386 200"],
+              "adb_input : repli pointeur (tap / swipe) via adb shell input",
+              str(cmds))
+
     # ---- trames entrantes tél→PC : MOVE_IN (2), CAST_APP_MESSAGE (7)
     await kms_client_send(ptr_writer, 2, {"pctX": 0.25, "pctY": 0.75}, sequence=2)
     ok_move_in = await wait_for(lambda: any(

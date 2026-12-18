@@ -107,7 +107,8 @@ import subprocess
 from typing import Callable, Optional
 
 from . import cast as cast_mod
-from . import epi, filehttp, filetransfer, kms, mirror_input, scp, sdp, synergy, wfd
+from . import (adb_input, epi, filehttp, filetransfer, kms, mirror_input, scp,
+               sdp, synergy, wfd)
 from .cast import CastConfigError
 
 __all__ = ["DspEngine", "CastConfigError", "switch_status"]
@@ -239,6 +240,8 @@ class DspEngine:
             log=lambda text: self.log(f"[kms] {text}"),
             on_event=lambda event, body: self._emit(event, body),
             enabled=os.environ.get("DSP_KMS_ENABLE", "1") != "0")
+        self._adb_touch = adb_input.AdbTouch(
+            self._kms.width, self._kms.height, self.log)
 
         self._devices: dict[str, dict] = {}
         self._announce_task: Optional[asyncio.Task] = None
@@ -450,6 +453,10 @@ class DspEngine:
     async def _handle_mirror_event(self, event: dict) -> None:
         kind = event.get("kind")
         try:
+            if kind in ("move", "press", "release", "scroll"):
+                if not self._kms.connected("pointer"):
+                    await self._adb_touch.handle(event)
+                    return
             if kind == "move":
                 await self.kms_move(fx=event.get("fx"), fy=event.get("fy"),
                                     drag=bool(event.get("drag")))
