@@ -217,6 +217,8 @@ class DspEngine:
                             "kms": None, "kms_pointer": None,
                             "file_http": None}
         self._kms_tasks: set[asyncio.Task] = set()
+        self._kms_rearm: Optional[asyncio.Task] = None
+        self._kms_rearm_tries = 0
         self._mirror_input = None
         self._mirror_queue: Optional[asyncio.Queue] = None
         self._mirror_worker: Optional[asyncio.Task] = None
@@ -238,7 +240,7 @@ class DspEngine:
                                           "oconnect_linux"),
             codec=kms.codec_from_env(),
             log=lambda text: self.log(f"[kms] {text}"),
-            on_event=lambda event, body: self._emit(event, body),
+            on_event=self._on_kms_event,
             enabled=os.environ.get("DSP_KMS_ENABLE", "1") != "0")
         self._adb_touch = adb_input.AdbTouch(
             self._kms.width, self._kms.height, self.log,
@@ -1519,19 +1521,10 @@ class DspEngine:
             session.log("KMS : aucun port cast lié, input_service non publié")
             return
         display_id = int(os.environ.get("DSP_KMS_DISPLAY_ID", "-1"))
-        random_pwd = ""
-        test_data = ""
-        if getattr(self._kms.codec, "validated", False):
-            random_pwd = os.environ.get("DSP_KMS_PASSWORD", "")
-            test_data = os.environ.get("DSP_KMS_TEST_DATA", "")
         try:
             if session.closed or not self._started:
                 return
-            msg = kms.input_service_message(
-                self.local_ip, port, display_id=display_id,
-                event_type="connect", random_pwd=random_pwd, test_data=test_data)
-            cast_mod.send_first_rank(session, "input_service", msg,
-                                     tag="KMS-INPUT", log=session.log)
+            self._send_kms_cast(session)
             await asyncio.sleep(0.01)
             if session.closed or not self._started:
                 return
@@ -1544,6 +1537,56 @@ class DspEngine:
                                "display_id": display_id})
         except (OSError, kms.KmsCryptoError) as exc:
             session.log(f"KMS armement échoué : {exc!r}")
+
+    def _send_kms_cast(self, session: epi.EpiSession) -> bool:
+        """`input_service` (Oplus_Cast, dispatch 61) : ouvre le socket KMS cast."""
+        port = self._kms.port
+        if not port:
+            return False
+        display_id = int(os.environ.get("DSP_KMS_DISPLAY_ID", "-1"))
+        random_pwd = ""
+        test_data = ""
+        if getattr(self._kms.codec, "validated", False):
+            random_pwd = os.environ.get("DSP_KMS_PASSWORD", "")
+            test_data = os.environ.get("DSP_KMS_TEST_DATA", "")
+        msg = kms.input_service_message(
+            self.local_ip, port, display_id=display_id,
+            event_type="connect", random_pwd=random_pwd, test_data=test_data)
+        cast_mod.send_first_rank(session, "input_service", msg,
+                                 tag="KMS-INPUT", log=session.log)
+        return True
+
+    def _on_kms_event(self, event: str, body: dict) -> None:
+        if event == "disconnected" and body.get("channel") == "cast":
+            self._schedule_kms_rearm()
+        elif event == "connected" and body.get("channel") == "cast":
+            self._kms_rearm_tries = 0
+        self._emit(event, body)
+
+    def _schedule_kms_rearm(self, delay: float = 1.0) -> None:
+        if not self._kms.enabled or not self._started:
+            return
+        if self._kms_rearm is not None and not self._kms_rearm.done():
+            return
+        if self._kms_rearm_tries >= 5:
+            return
+        self._kms_rearm_tries += 1
+        self._kms_rearm = asyncio.ensure_future(self._kms_rearm_cast(delay))
+
+    async def _kms_rearm_cast(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        if (not self._started or self._kms.connected("cast")
+                or not self._kms.port):
+            return
+        sessions = [s for s in self._epi.sessions if not s.closed]
+        for session in sessions:
+            try:
+                if self._send_kms_cast(session):
+                    session.log("KMS cast fermé par le tél : input_service ré-émis")
+            except (OSError, kms.KmsCryptoError) as exc:
+                session.log(f"KMS ré-armement échoué : {exc!r}")
+        if sessions and not self._kms.connected("cast"):
+            self._schedule_kms_rearm(5.0)
 
     def _send_kms_pointer(self, session: epi.EpiSession) -> None:
         pointer_port = self._kms.pointer_port
