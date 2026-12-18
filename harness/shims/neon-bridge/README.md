@@ -15,7 +15,7 @@ comme le `.node` d'origine (module webpack 1024 → module 8 `default`).
 |---|---|
 | `index.js` | API : `subscribe*`, `unsubscribe*`, méthodes Linux réelles, Proxy de repli |
 | `events.js` | clients Unix ligne-JSON (`{event, msg}`), parsing, routage, reconnexion backoff + ré-abonnement |
-| `linux.js` | implémentations Linux (système, pactl, registre JSON, notifications no-op, nmcli/iw, `/proc`, disque) |
+| `linux.js` | implémentations Linux (système, pactl, registre JSON, notifications natives, presse-papiers réel, agent, nmcli/iw, `/proc`, disque) |
 | `selftest.js` | faux serveurs Unix + vérifications (`node harness/shims/neon-bridge/selftest.js`) |
 
 ## Sockets d'événements
@@ -84,19 +84,81 @@ Le shim adapte pour que chaque callback officiel reçoive **ce qu'il parse** :
   (`{state:"running"}`), `get_volume_free_space` (`statfsSync`/`df`),
   audio `pactl` (`get/setSystemVolume`, `get/setSystemMute`,
   `store/restoreVolumeSnapshot`, `listAudioDevices`), `play_mp3`/`playAudioFile`
-  (ffplay/mpg123/paplay), notifications/permissions no-op (callbacks accordés),
-  `openNotificationCenter` (Promise `"error"`), `uploadLoggerFile` (Promise),
-  `getAgentState` (`"disconnected"`), `registerAgentCallback`, `createAgent`/
-  `connectAgent`/`reSetAgent`/`sendMsg`/`create/connectAgent`, presse-papier
-  (lecture `getClipboardCopyFilePaths` → `{"filename":""}`, écriture best-effort
-  `wl-copy`/`xclip`/`xsel`).
+  (ffplay/mpg123/paplay),
+  `uploadLoggerFile` (Promise), `initLog`, `setFileTimestamps`,
+  `getDesktopWallpaper` (`{code:0,data:''}`), `getSystemFileThumbnail` (`''`),
+  `getOpenAppsByPath` (`[]`), `openFileBySpecificApp` (`false`).
+- **Notifications natives** (plus de no-op) :
+  backend `gdbus` (`org.freedesktop.Notifications.Notify`/`CloseNotification`,
+  arguments positionnels précédés de `--` pour que `expire_timeout=-1` ne soit
+  pas lu comme une option ; `replace_id` uint32 et `expire_timeout` int32 borné),
+  repli `notify-send -p` (`-u`, `-t`, `-r`, `-a`, `-i`), détection par présence
+  des binaires. `notificationShowToast`/`notificationSilentShowToast` (urgence
+  basse)/`createNotification`/`createVerificationCodenotification` (actions
+  default + copier)/`createIncallNotification` (raccrocher + réponses SMS)/
+  `appNotificationMessage` (bouton) envoient un toast réel, conservent l'id de
+  remplacement par clé/alias et le ferment via `CloseNotification` sur
+  `notificationDeleteToast`/`removeSingleNotification`/`clearAllNotification`.
+  `hasUnreadNotification` reflète les notifications actives (`"true"`/`"false"`).
+  `requestNotificationPermission[Realtime]` → cb(booléen, accordé ssi un backend
+  existe). `openNotificationCenter` → `"success"` si backend présent (ou
+  `NEON_BRIDGE_NOTIFICATION_CENTER_CMD`), `"error"` sinon ;
+  `openNotificationPerferences` lance `gnome-control-center notifications`
+  (repli `systemsettings5 kcm_notifications`). `notificationRegisterCallback`
+  arme un `gdbus monitor` sur le service : les signaux `ActionInvoked` et
+  `NotificationClosed` déclenchent les callbacks (par notification :
+  `click`/`action`/`hangup`/`reply`/`close` ; global : `{NotificationType,
+  ActionType, key[, msg]}`).
+- **Presse-papiers réel** : écoute `wl-paste --type text --watch` (Wayland) ou
+  polling `xclip -selection clipboard -o` / `xsel --clipboard --output` (X11,
+  période `NEON_BRIDGE_CLIPBOARD_POLL_MS`, 250 ms par défaut) ; chaque
+  changement réel rappelle le cb de `startClipboardListening` avec un
+  `ClipboardBean` JSON `{crossdeviceClipboardVersion:"1000", source, data:{text:
+  {content, encoding:"utf-8"}}}` (`source` par défaut `"windows"`,
+  `NEON_BRIDGE_CLIPBOARD_SOURCE`). Anti-écho du texte écrit par le PC
+  (`setClipboardData`, qui accepte chaîne ou `ClipboardBean` et écrit via
+  `wl-copy`/`xclip`/`xsel`). `getClipboardCopyFilePaths` lit `text/uri-list`
+  (repli `x-special/gnome-copied-files`) et renvoie `{"filename":"a;b"}`.
+  `stopClipboardListening` arrête le timer/processus. `initclipboard`
+  réinitialise l'état. Backend sans binaire/display → `startClipboardListening`
+  renvoie `false` et journalise.
+- **Agent** : `createAgent`/`connectAgent(deviceId[, type, address])` établit
+  l'état connecté (`getAgentState` → `"connected"`, sinon `"disconnected"`),
+  `reSetAgent` le repasse à `"disconnected"` ; `registerAgentCallback`
+  enregistre `onConnect(deviceId)`/`onDisconnect(deviceId)`/`onMsg`, rejoue
+  `onConnect` si déjà connecté et est rappelé à chaque transition.
+  `sendMsg` journalise seulement (transport agent de T33/T30 non implémenté ici).
+- **Nettoyage** : `__shutdown()` (et `process.once('exit')`) ferme le moniteur
+  D-Bus et le processus d'écoute presse-papiers ; plus de processus orphelin.
 - Le reste des méthodes connues (drag & drop, File Provider, oshare, recherche
   de fichiers…) : Proxy de repli qui journalise `BRIDGE_ACCESS <nom>` sur stderr
   (une fois par nom) et renvoie une valeur inoffensive appelable/awaitable.
   Aucune méthode ne lève : chaque implémentation est ceinturée.
 
+## Variables d'environnement utiles
+
+| Variable | Effet |
+|---|---|
+| `NEON_BRIDGE_DRY_RUN=1` | mode test/mock : aucune commande externe réelle, journal dans `NEON_BRIDGE_DRY_RUN_LOG` (fichier JSONL) ou stderr |
+| `NEON_BRIDGE_NOTIFY_BACKEND` | force `gdbus` / `notify-send` / `none` |
+| `NEON_BRIDGE_NOTIFY_APP` | nom d'application affiché (défaut `O+ Connect`) |
+| `NEON_BRIDGE_GDBUS_BIN` / `NEON_BRIDGE_NOTIFY_SEND_BIN` | chemins des binaires |
+| `NEON_BRIDGE_NOTIFICATION_CENTER_CMD` | commande shell lancée par `openNotificationCenter` |
+| `NEON_BRIDGE_CLIPBOARD_BACKEND` | force `wayland` / `x11` / `none` |
+| `NEON_BRIDGE_CLIPBOARD_SOURCE` | champ `source` du `ClipboardBean` (défaut `windows`) |
+| `NEON_BRIDGE_CLIPBOARD_POLL_MS` | période de polling X11 (défaut 250) |
+| `NEON_BRIDGE_WL_PASTE_BIN` / `NEON_BRIDGE_WL_COPY_BIN` / `NEON_BRIDGE_XCLIP_BIN` / `NEON_BRIDGE_XSEL_BIN` | chemins des outils presse-papiers |
+
 ## Vérification
 
 ```console
-node harness/shims/neon-bridge/selftest.js   # SELFTEST OK (…)
+node harness/shims/neon-bridge/selftest.js   # SELFTEST OK (147 vérifications, 147 ok)
 ```
+
+Le selftest s'exécute en `NEON_BRIDGE_DRY_RUN=1` (aucun serveur X/Wayland/D-Bus
+réel requis). Un toast réel non intrusif (gdbus) + fermeture immédiate a aussi
+été vérifié manuellement sur la session GNOME Wayland ; les parcours restant à
+valider avec l'UI 16.0.33 réelle : réception d'un vrai `SYNERGY_NOTIFICATION_ADD`
+tél→PC, action utilisateur sur un toast (bouton/corps → `ActionInvoked`),
+notification d'appel entrant + réponse SMS, synchronisation presse-papiers dans
+les deux sens avec le téléphone.

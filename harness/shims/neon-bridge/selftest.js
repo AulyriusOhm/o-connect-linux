@@ -16,8 +16,25 @@ process.env.EX_EVENT_SOCKET = absentBase + '-ex.sock';
 process.env.RC_EVENT_SOCKET = absentBase + '-rc.sock';
 process.env.RCUI_EVENT_SOCKET = absentBase + '-rcui.sock';
 process.env.NEON_BRIDGE_REGISTRY_PATH = path.join(tmpBase, 'registry.json');
+// Mode test/mock : aucun serveur X/Wayland/D-Bus réel n'est appelé, les commandes sont journalisées.
+process.env.NEON_BRIDGE_DRY_RUN = '1';
+const dryLogPath = path.join(tmpBase, 'dryrun.log');
+process.env.NEON_BRIDGE_DRY_RUN_LOG = dryLogPath;
+process.env.NEON_BRIDGE_CLIPBOARD_POLL_MS = '20';
 
 const bridge = require('./index');
+const linuxShim = require('./linux');
+
+function clearDryLog() {
+  try { fs.writeFileSync(dryLogPath, ''); } catch (_) {}
+}
+function readDryLog() {
+  try {
+    return fs.readFileSync(dryLogPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch (_) {
+    return [];
+  }
+}
 
 const results = [];
 function check(condition, label, detail) {
@@ -235,10 +252,8 @@ async function main() {
     check(bridge.StopMonitorPackagesRegistry() === true, 'StopMonitorPackagesRegistry() -> true');
     check(bridge.DeleteCurrentUserRegistAutoRun('/x') === true, 'DeleteCurrentUserRegistAutoRun() -> true');
 
-    check(bridge.notificationShowToast('k', '{}') === true, 'notificationShowToast() no-op');
-    check(bridge.notificationSilentShowToast('k', '{}') === true, 'notificationSilentShowToast() no-op');
-    check(bridge.notificationDeleteToast('k') === true, 'notificationDeleteToast() no-op');
-    check(bridge.notificationRegisterCallback(() => {}) === true, 'notificationRegisterCallback() no-op');
+    process.env.NEON_BRIDGE_NOTIFY_BACKEND = 'gdbus';
+    check(bridge.notificationRegisterCallback(() => {}) === true, 'notificationRegisterCallback() enregistre le callback');
 
     const perm = new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('timeout requestNotificationPermission')), 1000);
@@ -276,10 +291,10 @@ async function main() {
     await delay(60);
     check(checkNet === true, 'checkLocalNetwork() notifie le callback');
 
-    check(bridge.getAgentState() === 'disconnected', 'getAgentState() -> "disconnected"');
-    check(bridge.registerAgentCallback(() => {}, () => {}, () => {}) === true, 'registerAgentCallback() no-op');
-    check(bridge.createAgent() === true && bridge.connectAgent() === true && bridge.reSetAgent() === true, 'createAgent/connectAgent/reSetAgent no-op');
-    check(bridge.sendMsg('{}') === true, 'sendMsg() no-op');
+    check(bridge.getAgentState() === 'disconnected', 'getAgentState() initial -> "disconnected"');
+    check(bridge.registerAgentCallback(() => {}, () => {}, () => {}) === true, 'registerAgentCallback() enregistre les callbacks');
+    check(bridge.createAgent() === true && bridge.reSetAgent() === true, 'createAgent()/reSetAgent() -> true');
+    check(bridge.sendMsg('{}') === true, 'sendMsg() journalisé et accepté');
     check(await bridge.uploadLoggerFile('fid', 'feedback', 'ota') === true, 'uploadLoggerFile() résout true');
     check(bridge.initLog('/tmp') === true, 'initLog() -> true');
 
@@ -290,10 +305,235 @@ async function main() {
     check(bridge.play_mp3('/tmp/__no_such_audio__.mp3') === false, 'play_mp3(fichier absent) -> false sans lever');
 
     check(JSON.parse(bridge.getClipboardCopyFilePaths()).filename === '', 'getClipboardCopyFilePaths() JSON officiel');
-    check(bridge.initclipboard() === true && bridge.stopClipboardListening() === true, 'clipboard no-op');
+    check(bridge.initclipboard() === true && bridge.stopClipboardListening() === true, 'initclipboard()/stopClipboardListening() -> true');
     const wall = bridge.getDesktopWallpaper();
     check(wall && typeof wall.code === 'number', 'getDesktopWallpaper() -> {code,data}');
-    check(bridge.hasUnreadNotification() === false, 'hasUnreadNotification() -> false');
+    check((await bridge.hasUnreadNotification()) === 'false', 'hasUnreadNotification() -> "false" (Promise)');
+  }
+
+  console.log('\n== notifications natives (D-Bus dry-run)');
+  {
+    clearDryLog();
+    process.env.NEON_BRIDGE_NOTIFY_BACKEND = 'gdbus';
+    const payload = JSON.stringify({
+      key: 'k1',
+      headerView: { label: 'O+ Connect' },
+      contractedChild: { contractedTitle: 'Titre', contractedContent: 'Corps' },
+    });
+    check(bridge.notificationShowToast(0, payload) === true, 'notificationShowToast(Common) -> true');
+    check((await bridge.hasUnreadNotification()) === 'true', 'hasUnreadNotification -> "true" quand une notif est active');
+    let notify = readDryLog().find((e) => path.basename(e.cmd) === 'gdbus' && e.args.includes('org.freedesktop.Notifications.Notify'));
+    check(!!notify, 'gdbus Notify appelé (dry-run)');
+    if (notify) {
+      const joined = notify.args.join(' ');
+      const dd = notify.args.indexOf('--');
+      const pos = dd >= 0 ? notify.args.slice(dd + 1) : [];
+      check(dd >= 0 && pos.length === 8 && pos[0] === "'O+ Connect'", 'gdbus Notify: positionnels après -- (app..expire)', dd >= 0 ? pos.join(' ') : 'pas de --');
+      check(pos[1] === '0', '1er Notify: replaces_id=0');
+      check(pos[7] === '-1', 'gdbus Notify: expire_timeout=-1 (int32) passé après -- (pas d\'option)', pos[7]);
+      check(pos.filter((a) => a.startsWith('-') && a !== '-1').length === 0, 'gdbus Notify: aucun positionnel en -x ambigu');
+      check(joined.includes("'O+ Connect'") && joined.includes('Titre') && joined.includes("'Corps'"), 'gdbus Notify: app/titre/corps corrects');
+      check(joined.includes("{'urgency': <byte 1>}"), 'gdbus Notify: urgency normale <byte 1>');
+    }
+    clearDryLog();
+    check(bridge.notificationShowToast(0, payload) === true, '2e notificationShowToast même clé -> remplacement');
+    notify = readDryLog().find((e) => path.basename(e.cmd) === 'gdbus' && e.args.some((a) => String(a).endsWith('.Notify')));
+    const ddReplace = notify ? notify.args.indexOf('--') : -1;
+    const replaceIdArg = ddReplace >= 0 ? notify.args[ddReplace + 2] : undefined;
+    check(!!notify && ddReplace >= 0 && /^\d+$/.test(replaceIdArg) && replaceIdArg !== '0', 'remplacement: replaces_id renseigné', replaceIdArg);
+
+    clearDryLog();
+    check(bridge.notificationSilentShowToast(0, JSON.stringify({ key: 'k2', title: 'S', body: 'silent' })) === true, 'notificationSilentShowToast -> true');
+    notify = readDryLog().find((e) => path.basename(e.cmd) === 'gdbus' && e.args.some((a) => String(a).endsWith('.Notify')));
+    check(notify && notify.args.join(' ').includes("{'urgency': <byte 0>}"), 'silent: urgency basse <byte 0>');
+
+    clearDryLog();
+    check(bridge.notificationDeleteToast('k1') === true, 'notificationDeleteToast(k1) -> true');
+    check(readDryLog().some((e) => path.basename(e.cmd) === 'gdbus' && e.args.some((a) => String(a).endsWith('.CloseNotification'))), 'suppression: gdbus CloseNotification appelé');
+    clearDryLog();
+    check(bridge.removeSingleNotification('k2') === true, 'removeSingleNotification(k2) -> true');
+    check(readDryLog().some((e) => e.args.some((a) => String(a).endsWith('.CloseNotification'))), 'removeSingleNotification -> CloseNotification');
+    check((await bridge.hasUnreadNotification()) === 'false', 'hasUnreadNotification -> "false" après suppression');
+
+    clearDryLog();
+    check(bridge.openNotificationPerferences() === true, 'openNotificationPerferences() -> true');
+    check(readDryLog().some((e) => path.basename(e.cmd) === 'gnome-control-center' && e.args.includes('notifications')), 'openNotificationPerferences: gnome-control-center notifications');
+    check((await bridge.openNotificationCenter()) === 'success', 'openNotificationCenter() -> "success" (backend présent)');
+
+    clearDryLog();
+    process.env.NEON_BRIDGE_NOTIFY_BACKEND = 'notify-send';
+    check(bridge.notificationSilentShowToast(0, JSON.stringify({ key: 'kns', title: 'NS', body: 'corps ns' })) === true, 'fallback notify-send: showToast -> true');
+    const ns = readDryLog().find((e) => path.basename(e.cmd) === 'notify-send');
+    check(!!ns, 'fallback notify-send appelé');
+    if (ns) {
+      const a = ns.args;
+      check(a.includes('-p') && a.includes('-a') && a.includes('O+ Connect') && a.includes('-u') && a.includes('low') && a.includes('NS') && a.includes('corps ns'),
+        'notify-send: args -p -a -u low titre corps', a.join(' '));
+    }
+    check(bridge.notificationDeleteToast('kns') === true, 'notify-send: delete -> true');
+
+    process.env.NEON_BRIDGE_NOTIFY_BACKEND = 'gdbus';
+    clearDryLog();
+    bridge.appNotificationMessage(JSON.stringify({ key: 'appt1', title: 'A', body: 'B', timeout: 3000 }), () => {});
+    let alog = readDryLog().find((e) => e.args.some((a) => String(a).endsWith('.Notify')));
+    let apos = alog && alog.args.indexOf('--') >= 0 ? alog.args.slice(alog.args.indexOf('--') + 1) : [];
+    check(apos[7] === '3000', 'app timeout: expire_timeout=3000 (int32)', apos[7]);
+    clearDryLog();
+    bridge.appNotificationMessage(JSON.stringify({ key: 'appt2', title: 'A', body: 'B', timeout: -5 }), () => {});
+    alog = readDryLog().find((e) => e.args.some((a) => String(a).endsWith('.Notify')));
+    apos = alog && alog.args.indexOf('--') >= 0 ? alog.args.slice(alog.args.indexOf('--') + 1) : [];
+    check(apos[7] === '-1', 'app timeout négatif: normalisé à -1', apos[7]);
+    clearDryLog();
+    bridge.appNotificationMessage(JSON.stringify({ key: 'appt3', title: 'A', body: 'B', timeout: 4e9 }), () => {});
+    alog = readDryLog().find((e) => e.args.some((a) => String(a).endsWith('.Notify')));
+    apos = alog && alog.args.indexOf('--') >= 0 ? alog.args.slice(alog.args.indexOf('--') + 1) : [];
+    check(apos[7] === '2147483647', 'app timeout > INT32_MAX: borné à 2147483647', apos[7]);
+    bridge.clearAllNotification();
+
+    process.env.NEON_BRIDGE_NOTIFY_BACKEND = 'none';
+    check(bridge.notificationShowToast(0, JSON.stringify({ key: 'none', title: 'x', body: 'y' })) === false, 'backend absent: showToast -> false');
+    const permNone = await new Promise((resolve) => bridge.requestNotificationPermission(resolve));
+    check(permNone === false, 'backend absent: requestNotificationPermission -> cb(false)');
+    check((await bridge.openNotificationCenter()) === 'error', 'backend absent: openNotificationCenter -> "error"');
+    process.env.NEON_BRIDGE_NOTIFY_BACKEND = 'gdbus';
+  }
+
+  console.log('\n== notifications callbacks (action/fermeture)');
+  {
+    process.env.NEON_BRIDGE_NOTIFY_BACKEND = 'gdbus';
+    let globalEvents = [];
+    check(bridge.notificationRegisterCallback((raw) => globalEvents.push(JSON.parse(raw))) === true, 'notificationRegisterCallback(cb)');
+    check(bridge.notificationShowToast(0, JSON.stringify({ key: 'kcb', contractedChild: { contractedTitle: 'T', contractedContent: 'C' } })) === true, 'toast kcb créé');
+    check(linuxShim._notifyActiveKeys().includes('kcb'), 'toast kcb enregistré actif');
+    check(linuxShim._notifySimulateAction('kcb', 'default') === true, 'simulation clic default');
+    await delay(20);
+    const clickEv = globalEvents.find((e) => e.ActionType === 'click' && e.key === 'kcb');
+    check(!!clickEv && clickEv.NotificationType === 0, 'callback global: {NotificationType:0, ActionType:"click", key:"kcb"}', JSON.stringify(clickEv));
+
+    globalEvents = [];
+    bridge.notificationShowToast(0, JSON.stringify({ key: 'kcb2', title: 'T', body: 'C' }));
+    linuxShim._notifySimulateClose('kcb2', 2);
+    await delay(20);
+    check(globalEvents.some((e) => e.ActionType === 'close' && e.key === 'kcb2'), 'callback global: fermeture utilisateur -> ActionType close');
+
+    const verEvents = [];
+    clearDryLog();
+    const verPayload = { verification_code: '123456', message_title: 'SMS', sms_content: 'Code 123456', copyVerificationCode: 'Copier', appName: 'Messages' };
+    check(bridge.createVerificationCodenotification(JSON.stringify(verPayload), (raw) => verEvents.push(JSON.parse(raw))) === true, 'createVerificationCodenotification -> true');
+    const vlog = readDryLog().find((e) => e.args.some((a) => String(a).endsWith('.Notify')));
+    const vdd = vlog ? vlog.args.indexOf('--') : -1;
+    const vpos = vdd >= 0 ? vlog.args.slice(vdd + 1) : [];
+    check(!!vlog && vdd >= 0 && vpos[5].includes("'default'") && vpos[5].includes("'copy'"), 'verification: actions default+copy dans Notify', vpos[5]);
+    check(vpos[3].includes('SMS') && vpos[4].includes('123456'), 'verification: titre SMS et code dans le corps');
+    linuxShim._notifySimulateAction('123456', 'copy');
+    await delay(20);
+    check(verEvents.some((e) => e.event === 'action' && e.index === 0), 'verification cb: {event:"action", index:0}', JSON.stringify(verEvents));
+
+    const callEvents = [];
+    const callPayload = { id: 'call1', callerDisplayName: 'Alice', number: '+33600000000', hangUptxt: 'Raccrocher', smsReply: 'Répondre', sms_reply_list: JSON.stringify(['Oui', 'Plus tard']) };
+    check(bridge.createIncallNotification(JSON.stringify(callPayload), (raw) => callEvents.push(JSON.parse(raw))) === true, 'createIncallNotification -> true');
+    linuxShim._notifySimulateAction('call1', 'hangup');
+    await delay(20);
+    check(callEvents.some((e) => e.event === 'hangup'), 'incall cb: {event:"hangup"}', JSON.stringify(callEvents));
+    callEvents.length = 0;
+    bridge.createIncallNotification(JSON.stringify(callPayload), (raw) => callEvents.push(JSON.parse(raw)));
+    linuxShim._notifySimulateAction('call1', 'reply1');
+    await delay(20);
+    check(callEvents.some((e) => e.event === 'reply' && e.index === 1), 'incall cb: {event:"reply", index:1}', JSON.stringify(callEvents));
+
+    const appEvents = [];
+    check(bridge.appNotificationMessage(JSON.stringify({ key: 'app1', title: 'Connexion', body: 'USB', buttonText: 'Connecter' }), (raw) => appEvents.push(JSON.parse(raw))) === true, 'appNotificationMessage -> true');
+    linuxShim._notifySimulateAction('app1', 'action');
+    await delay(20);
+    check(appEvents.some((e) => e.event === 'action'), 'app cb: {event:"action"} sur bouton');
+    appEvents.length = 0;
+    bridge.appNotificationMessage(JSON.stringify({ key: 'app2', title: 'X', body: 'Y' }), (raw) => appEvents.push(JSON.parse(raw)));
+    linuxShim._notifySimulateClose('app2', 2);
+    await delay(20);
+    check(appEvents.some((e) => e.event === 'close'), 'app cb: {event:"close"} sur fermeture');
+    bridge.clearAllNotification();
+    bridge.notificationRegisterCallback(null);
+  }
+
+  console.log('\n== presse-papiers réel (dry-run)');
+  {
+    process.env.NEON_BRIDGE_CLIPBOARD_BACKEND = 'x11';
+    process.env.NEON_BRIDGE_DRY_RUN_CLIPBOARD_TEXT = 'initial';
+    process.env.NEON_BRIDGE_CLIPBOARD_SOURCE = 'windows';
+    clearDryLog();
+    check(bridge.initclipboard() === true, 'initclipboard() -> true');
+    const clipEvents = [];
+    check(bridge.startClipboardListening((raw) => clipEvents.push(raw)) === true, 'startClipboardListening(cb) -> true (x11)');
+    check(readDryLog().some((e) => path.basename(e.cmd) === 'xclip' && e.args.includes('-selection') && e.args.includes('clipboard') && e.args.includes('-o')), 'x11: lecture xclip -selection clipboard -o');
+    await delay(80);
+    check(clipEvents.length === 0, 'aucun événement pour le contenu initial (amorçage)');
+    process.env.NEON_BRIDGE_DRY_RUN_CLIPBOARD_TEXT = 'nouveau texte';
+    await waitFor(() => clipEvents.length >= 1, 2000, 'clipboard event');
+    const bean = JSON.parse(clipEvents[0]);
+    check(bean.crossdeviceClipboardVersion === '1000' && bean.source === 'windows' && bean.data && bean.data.text
+      && bean.data.text.content === 'nouveau texte' && bean.data.text.encoding === 'utf-8',
+      'callback clipboard: ClipboardBean JSON (version/source/text.content/encoding)', clipEvents[0]);
+    await delay(80);
+    check(clipEvents.length === 1, 'pas de doublon tant que le texte ne change pas');
+
+    clearDryLog();
+    const phoneBean = JSON.stringify({ crossdeviceClipboardVersion: '1000', source: 'phone', data: { text: { content: 'depuis-telephone', encoding: 'utf-8' } } });
+    check(bridge.setClipboardData(phoneBean) === true, 'setClipboardData(ClipboardBean) -> true');
+    check(readDryLog().some((e) => path.basename(e.cmd) === 'xclip' && e.args.includes('-selection') && e.args.includes('clipboard')), 'setClipboardData: xclip -selection clipboard');
+    process.env.NEON_BRIDGE_DRY_RUN_CLIPBOARD_TEXT = 'depuis-telephone';
+    await delay(80);
+    check(clipEvents.length === 1, 'anti-écho: pas de callback pour le texte écrit par le PC');
+    process.env.NEON_BRIDGE_DRY_RUN_CLIPBOARD_TEXT = 'encore-autre';
+    await waitFor(() => clipEvents.length >= 2, 2000, 'clipboard event 2');
+    check(JSON.parse(clipEvents[1]).data.text.content === 'encore-autre', 'nouvel événement après changement réel');
+    check(bridge.stopClipboardListening() === true, 'stopClipboardListening() -> true');
+    await delay(60);
+    const afterStop = clipEvents.length;
+    process.env.NEON_BRIDGE_DRY_RUN_CLIPBOARD_TEXT = 'apres-stop';
+    await delay(80);
+    check(clipEvents.length === afterStop, 'plus aucun callback après stopClipboardListening');
+
+    process.env.NEON_BRIDGE_CLIPBOARD_BACKEND = 'wayland';
+    process.env.NEON_BRIDGE_DRY_RUN_CLIPBOARD_TEXT = 'wayland-init';
+    clearDryLog();
+    check(bridge.startClipboardListening(() => {}) === true, 'startClipboardListening -> true (wayland)');
+    const wlWatch = readDryLog().find((e) => path.basename(e.cmd) === 'wl-paste' && e.args.includes('--watch'));
+    check(!!wlWatch && wlWatch.args.includes('--type') && wlWatch.args.includes('text') && wlWatch.args.join(' ').includes('base64 -w0'),
+      'wayland: wl-paste --type text --watch sh -c base64', wlWatch && wlWatch.args.join(' '));
+    bridge.stopClipboardListening();
+
+    process.env.NEON_BRIDGE_CLIPBOARD_BACKEND = 'x11';
+    process.env.NEON_BRIDGE_DRY_RUN_URI_LIST = 'file:///tmp/a%20b.txt\nfile:///home/x/c.bin\ncopy\n';
+    clearDryLog();
+    const paths = JSON.parse(bridge.getClipboardCopyFilePaths());
+    check(paths.filename === '/tmp/a b.txt;/home/x/c.bin', 'getClipboardCopyFilePaths: file:// URI list -> chemins ;', paths.filename);
+    check(readDryLog().some((e) => path.basename(e.cmd) === 'xclip' && e.args.includes('text/uri-list')), 'getClipboardCopyFilePaths: xclip -t text/uri-list');
+    delete process.env.NEON_BRIDGE_DRY_RUN_URI_LIST;
+    delete process.env.NEON_BRIDGE_DRY_RUN_CLIPBOARD_TEXT;
+    delete process.env.NEON_BRIDGE_CLIPBOARD_BACKEND;
+    delete process.env.NEON_BRIDGE_CLIPBOARD_SOURCE;
+  }
+
+  console.log('\n== agent (état + callbacks)');
+  {
+    check(bridge.getAgentState() === 'disconnected', 'agent initial: disconnected');
+    const pConnect = once(2000, 'agent onConnect');
+    const pDisconnect = once(2000, 'agent onDisconnect');
+    check(bridge.registerAgentCallback((id) => pConnect.push(id), (id) => pDisconnect.push(id), () => {}) === true, 'registerAgentCallback(onConnect,onDisconnect,onMsg)');
+    check(bridge.createAgent() === true, 'createAgent() -> true');
+    check(bridge.getAgentState() === 'disconnected', 'createAgent sans connectAgent: disconnected');
+    check(bridge.connectAgent('DEVICE1', 8, '192.168.42.10') === true, 'connectAgent(device, channel, address) -> true');
+    check(bridge.getAgentState() === 'connected', 'getAgentState() -> "connected" après connectAgent');
+    check(await pConnect.promise === 'DEVICE1', 'callback onConnect(deviceId) appelé');
+    check(bridge.reSetAgent() === true, 'reSetAgent() -> true');
+    check(bridge.getAgentState() === 'disconnected', 'reSetAgent() -> disconnected');
+    check(await pDisconnect.promise === 'DEVICE1', 'callback onDisconnect(deviceId) appelé');
+    bridge.connectAgent('DEVICE2', 8, '10.0.0.2');
+    const late = once(2000, 'agent replay onConnect');
+    bridge.registerAgentCallback((id) => late.push(id));
+    check(await late.promise === 'DEVICE2', 'registerAgentCallback rejoue onConnect si déjà connecté');
+    bridge.reSetAgent();
+    check(bridge.connectAgent('', 8, 'x') === false, 'connectAgent(device vide) -> false');
   }
 
   console.log('\n== événements cast');

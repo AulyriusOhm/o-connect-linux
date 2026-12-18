@@ -176,6 +176,7 @@ const extraCache = new Map();
 const INTERNAL = {
   __shutdown() {
     hub.closeAll();
+    try { linux.shutdown(); } catch (_) {}
     return true;
   },
   __apiNames() {
