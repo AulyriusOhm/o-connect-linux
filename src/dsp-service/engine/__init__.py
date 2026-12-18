@@ -1557,9 +1557,10 @@ class DspEngine:
         return True
 
     def _on_kms_event(self, event: str, body: dict) -> None:
-        if event == "disconnected" and body.get("channel") == "cast":
+        name = body.get("event") if isinstance(body, dict) else None
+        if name == "disconnected" and body.get("channel") == "cast":
             self._schedule_kms_rearm()
-        elif event == "connected" and body.get("channel") == "cast":
+        elif name == "connected" and body.get("channel") == "cast":
             self._kms_rearm_tries = 0
         self._emit(event, body)
 

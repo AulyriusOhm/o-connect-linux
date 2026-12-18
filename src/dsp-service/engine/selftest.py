@@ -1060,16 +1060,22 @@ async def check_kms(engine, phone, events) -> None:
           "événements KMS émis (armed, hello cast/pointer, heartbeat)",
           str([b.get("event") for b in kms_events]))
 
+    n_input = sum(1 for topic, payload, _ in phone.databus
+                  if topic == "Oplus_Cast" and payload.get("key") == "input_service")
     cast_writer.close()
     ptr_writer.close()
     closed = await wait_for(lambda: not engine._kms.connected("cast")
                             and not engine._kms.connected("pointer"), 2)
     disc_events = [body for name, body in events
                    if name == "kms" and body.get("event") == "disconnected"]
+    rearm = await wait_for(lambda: sum(
+        1 for topic, payload, _ in phone.databus
+        if topic == "Oplus_Cast" and payload.get("key") == "input_service") > n_input, 3)
     check(closed and {b.get("channel") for b in disc_events}
-          == {"cast", "pointer"},
-          "fermeture des 2 clients KMS -> état déconnecté + événements disconnected",
-          str([b.get("channel") for b in disc_events]))
+          == {"cast", "pointer"} and rearm,
+          "fermeture des 2 clients KMS -> état déconnecté + événements disconnected "
+          "+ ré-armement auto (input_service ré-émis)",
+          f"{rearm} {[b.get('channel') for b in disc_events]}")
     disconnected_error = None
     try:
         await engine.kms_tap(10, 10)
