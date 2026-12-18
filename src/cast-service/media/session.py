@@ -149,6 +149,7 @@ class GstMediaSession(MediaSession):
         sink: str = "auto",
         name: str = "odmf-cast",
         video_only: bool = False,
+        audio_only: bool = False,
         window_size: tuple[int, int] | None = None,
     ) -> None:
         super().__init__(on_local_description, on_local_candidate, on_stats, on_error)
@@ -158,6 +159,9 @@ class GstMediaSession(MediaSession):
         self._name = name
         # §3.2 : cast_mode == 3 (Extended Display) n'ajoute que la vidéo.
         self._video_only = video_only
+        # Le téléphone 17.x PC_CAST ouvre deux NearTransportBus (vidéo et audio) :
+        # le bus audio reçoit sa propre offre audio seule.
+        self._audio_only = audio_only
         if window_size and window_size[0] > 0 and window_size[1] > 0:
             self._window_size = (int(window_size[0]), int(window_size[1]))
         else:
@@ -270,9 +274,12 @@ class GstMediaSession(MediaSession):
         self._webrtc.connect("notify::ice-connection-state", self._on_ice_connection_state)
 
         direction = GstWebRTC.WebRTCRTPTransceiverDirection.RECVONLY
-        if not self._video_only:
+        if self._audio_only:
             self._webrtc.emit("add-transceiver", direction, sdp_tools.audio_codec_preferences())
-        self._webrtc.emit("add-transceiver", direction, sdp_tools.video_codec_preferences())
+        else:
+            if not self._video_only:
+                self._webrtc.emit("add-transceiver", direction, sdp_tools.audio_codec_preferences())
+            self._webrtc.emit("add-transceiver", direction, sdp_tools.video_codec_preferences())
 
         # Pas de DataChannel WebRTC (`m=application`) : le téléphone le rejette dans
         # son answer (video-seul, 20/11). Le consult passe par customBroadcast ; il
@@ -364,6 +371,9 @@ class GstMediaSession(MediaSession):
         if plage is None:
             log.info("SDP local: aucune plage de débit imposée (set_bitrate_range non appelé)")
             tuned = sdp
+        elif "video" not in sdp_tools.media_kinds(sdp):
+            log.info("SDP local: pas de m=video, plage de débit ignorée")
+            tuned = sdp
         else:
             tuned = sdp_tools.inject_bitrate(sdp, plage[0], plage[1])
         resultat, message = GstSdp.SDPMessage.new_from_text(tuned)
@@ -453,6 +463,8 @@ class GstMediaSession(MediaSession):
             branch = gst_pipeline.build_audio_branch(self._sink)
             gst_pipeline.attach(self._pipeline, pad, branch)
             self._audio_branch = branch
+            with self._state_lock:
+                self._codec = codec
             branch.decoder.get_static_pad("src").add_probe(
                 Gst.PadProbeType.BUFFER, self._on_decoded_audio, None
             )

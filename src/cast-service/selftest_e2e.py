@@ -29,6 +29,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -163,22 +164,26 @@ def _make(factory: str, **properties) -> Gst.Element:
 
 
 class PhoneMedia:
-    """Le téléphone : répond à l'offre du PC (`sendonly`), envoie le H.265 et l'OPUS.
+    """Un NearTransportBus du téléphone : répond à l'offre du PC (`sendonly`).
 
-    L'offre par défaut est `m=video` seul (`recvonly`) : on n'ajoute qu'un transceiver
-    vidéo `sendonly` AVANT `set-remote-description`, sinon webrtcbin crée un
-    transceiver `recvonly` et l'answer reste sans média. Si l'offre porte `m=audio`
-    (`CAST_VIDEO_ONLY=0`), on ajoute aussi le transceiver audio OPUS `sendonly`.
+    Le téléphone 17.x PC_CAST ouvre deux NearTransportBus indépendants : `video`
+    (transceiver vidéo + source H.265) et `audio` (transceiver OPUS + source audio).
+    Chaque instance a son propre `webrtcbin` et sa propre socket de signalisation.
     """
 
-    def __init__(self, source: str, runner: Runner, *, on_answer, on_candidate) -> None:
+    def __init__(self, source: str, runner: Runner, *, kind: str,
+                 on_answer, on_candidate) -> None:
+        if kind not in ("video", "audio"):
+            raise ValueError(f"kind inconnu: {kind}")
+        self.kind = kind
+        self.source = source
         self.runner = runner
         self.on_answer = on_answer
         self.on_candidate = on_candidate
         self.keep: list = []
         self._attached: set[str] = set()
-        self.pipeline = Gst.Pipeline.new("fake-phone")
-        self.webrtc = _make("webrtcbin", name="phone-pc")
+        self.pipeline = Gst.Pipeline.new(f"fake-phone-{kind}")
+        self.webrtc = _make("webrtcbin", name=f"phone-pc-{kind}")
         self.webrtc.set_property("stun-server", gst_pipeline.STUN_SERVER)
         self.webrtc.set_property("bundle-policy", "max-bundle")
         self.pipeline.add(self.webrtc)
@@ -192,15 +197,19 @@ class PhoneMedia:
         self.video_caps = video_caps
         self.keep.extend((audio_caps, video_caps))
 
-        self.audio = Gst.parse_bin_from_description(
-            "audiotestsrc is-live=true wave=silence ! audio/x-raw,rate=48000,channels=2 "
-            "! opusenc ! rtpopuspay ! queue", True)
-        self.filesrc = _make("filesrc", location=source)
-        self.demux = _make("qtdemux")
-        self.parser = _make("h265parse")
-        self.payloader = _make("rtph265pay", **{"config-interval": -1})
-        self.queue = _make("queue")
-        self.demux.connect("pad-added", self._on_demux_pad)
+        self.audio = None
+        self.filesrc = self.demux = self.parser = self.payloader = self.queue = None
+        if kind == "audio":
+            self.audio = Gst.parse_bin_from_description(
+                "audiotestsrc is-live=true wave=silence ! audio/x-raw,rate=48000,channels=2 "
+                "! opusenc ! rtpopuspay ! queue", True)
+        else:
+            self.filesrc = _make("filesrc", location=source)
+            self.demux = _make("qtdemux")
+            self.parser = _make("h265parse")
+            self.payloader = _make("rtph265pay", **{"config-interval": -1})
+            self.queue = _make("queue")
+            self.demux.connect("pad-added", self._on_demux_pad)
         self.webrtc.connect("on-ice-candidate", self._on_ice_candidate)
         self.webrtc.connect("pad-added", self._on_pad_added)
         self.pipeline.set_state(Gst.State.PLAYING)
@@ -219,9 +228,10 @@ class PhoneMedia:
                 self.webrtc.emit(
                     "add-transceiver",
                     GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, self.audio_caps)
-            self.webrtc.emit(
-                "add-transceiver",
-                GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, self.video_caps)
+            if "video" in kinds:
+                self.webrtc.emit(
+                    "add-transceiver",
+                    GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, self.video_caps)
             self.webrtc.emit(
                 "set-remote-description", remote,
                 Gst.Promise.new_with_change_func(self._on_remote_set, None, None))
@@ -276,6 +286,8 @@ class PhoneMedia:
             self.runner.post(lambda: self._attach_video(pad))
 
     def _attach_audio(self, pad: Gst.Pad) -> None:
+        if self.audio is None:
+            raise RuntimeError(f"pas de source audio pour kind={self.kind}")
         self.pipeline.add(self.audio)
         result = self.audio.get_static_pad("src").link(pad)
         if result != Gst.PadLinkReturn.OK:
@@ -283,6 +295,8 @@ class PhoneMedia:
         self.audio.sync_state_with_parent()
 
     def _attach_video(self, pad: Gst.Pad) -> None:
+        if self.filesrc is None:
+            raise RuntimeError(f"pas de source vidéo pour kind={self.kind}")
         for element in (self.queue, self.payloader, self.parser, self.demux,
                         self.filesrc):
             self.pipeline.add(element)
@@ -302,26 +316,42 @@ class PhoneMedia:
 
 # ------------------------------------------------------------ faux téléphone
 class FakePhone:
-    """Les deux sockets ODMF du téléphone + le média qui répond à l'offre."""
+    """Les deux sockets ODMF du téléphone + un média WebRTC par bus."""
 
-    def __init__(self, identity: Identity, pc: Identity, port: int, media: PhoneMedia):
+    def __init__(self, identity: Identity, pc: Identity, port: int) -> None:
         self.video = PhoneSocket(identity, port, "12345678")
         self.audio = PhoneSocket(identity, port, "0000000123456")
         self.pc = pc
-        self.media = media
         self.loop = asyncio.get_running_loop()
+        self.media: dict[PhoneSocket, PhoneMedia] = {}
 
-        self.offer_sdp = ""
-        self.answer_sdp = ""
+        self.offers: dict[PhoneSocket, str] = {}
+        self.answers: dict[PhoneSocket, str] = {}
         self.set_parameters: list[dict] = []
         self.timesync: dict | None = None
         self.candidates_pc = 0
         self.candidates_phone = 0
         self.pc_candidates: list[str] = []
-        self.pending_candidates: list[tuple[int, str]] = []
-        self.offer_seen = asyncio.Event()
+        self.pending_candidates: dict[PhoneSocket, list[tuple[int, str]]] = {
+            self.video: [], self.audio: []}
+        self.offer_events = {self.video: asyncio.Event(), self.audio: asyncio.Event()}
+        self.offer_seen = self.offer_events[self.video]
+        self.audio_offer_seen = self.offer_events[self.audio]
+        self.answer_events = {self.video: asyncio.Event(), self.audio: asyncio.Event()}
+        self.answer_sent = self.answer_events[self.video]
+        self.audio_answer_sent = self.answer_events[self.audio]
         self.set_parameter_seen = asyncio.Event()
-        self.answer_sent = asyncio.Event()
+
+    @property
+    def offer_sdp(self) -> str:
+        return self.offers.get(self.video, "")
+
+    @property
+    def answer_sdp(self) -> str:
+        return self.answers.get(self.video, "")
+
+    def bind_media(self, media_video: PhoneMedia, media_audio: PhoneMedia) -> None:
+        self.media = {self.video: media_video, self.audio: media_audio}
 
     async def connect(self) -> None:
         await self.video.open()
@@ -344,23 +374,24 @@ class FakePhone:
         self.audio.close()
 
     # --- envois (depuis un thread GStreamer -> boucle asyncio) -------------
-    def send_phone_candidate(self, index: int, candidate: str) -> None:
-        mids = [line[6:] for line in self.answer_sdp.splitlines()
+    def send_phone_candidate(self, link: PhoneSocket, index: int, candidate: str) -> None:
+        answer = self.answers.get(link, "")
+        mids = [line[6:] for line in answer.splitlines()
                 if line.startswith("a=mid:")]
-        mid = mids[index] if index < len(mids) else ("audio0" if index == 0 else "video0")
+        mid = mids[index] if index < len(mids) else ("audio0" if link is self.audio else "video0")
         message = {"cmd": "send", "msg": json.dumps(
             {"type": "candidate", "id": mid, "label": index,
              "candidate": candidate}, separators=(",", ":"))}
         self.loop.call_soon_threadsafe(
-            lambda: asyncio.ensure_future(self._send(self.video, message)))
+            lambda: asyncio.ensure_future(self._send(link, message)))
         self.candidates_phone += 1
 
-    def send_phone_answer(self, sdp: str) -> None:
-        self.answer_sdp = sdp
+    def send_phone_answer(self, link: PhoneSocket, sdp: str) -> None:
+        self.answers[link] = sdp
         message = {"cmd": "send", "msg": json.dumps(
             {"type": "answer", "sdp": sdp}, separators=(",", ":"))}
         self.loop.call_soon_threadsafe(
-            lambda: asyncio.ensure_future(self._send_answer(message)))
+            lambda: asyncio.ensure_future(self._send_answer(link, message)))
 
     async def _send(self, link: PhoneSocket, message: dict) -> None:
         try:
@@ -368,9 +399,9 @@ class FakePhone:
         except (ConnectionError, OSError, RuntimeError):
             pass
 
-    async def _send_answer(self, message: dict) -> None:
-        await self._send(self.video, message)
-        self.answer_sent.set()
+    async def _send_answer(self, link: PhoneSocket, message: dict) -> None:
+        await self._send(link, message)
+        self.answer_events[link].set()
 
     async def send_remote_disconnect(self, reason: str = "Source Release") -> None:
         await self.video.send({"cmd": "customBroadcast", "data": {"msg": json.dumps(
@@ -395,27 +426,32 @@ class FakePhone:
 
     async def _on_frame(self, link: PhoneSocket, body: dict) -> None:
         cmd = body.get("cmd")
+        media = self.media.get(link)
         if cmd == "send":
             inner = commands.parse(body.get("msg")) if body.get("msg") else body
             if not isinstance(inner, dict):
                 return
             kind = inner.get("type")
             if kind == "offer":
-                self.offer_sdp = inner.get("sdp") or ""
-                self.media.set_remote_offer(self.offer_sdp)
-                for index, candidate in self.pending_candidates:
-                    self.media.add_candidate(index, candidate)
-                self.pending_candidates.clear()
-                self.offer_seen.set()
+                sdp = inner.get("sdp") or ""
+                self.offers[link] = sdp
+                if media is not None:
+                    media.set_remote_offer(sdp)
+                for index, candidate in self.pending_candidates[link]:
+                    if media is not None:
+                        media.add_candidate(index, candidate)
+                self.pending_candidates[link].clear()
+                self.offer_events[link].set()
             elif kind == "candidate":
                 self.candidates_pc += 1
                 index = int(inner.get("label", 0) or 0)
                 candidate = str(inner.get("candidate") or "")
                 self.pc_candidates.append(candidate)
-                if self.offer_sdp:
-                    self.media.add_candidate(index, candidate)
+                if self.offers.get(link):
+                    if media is not None:
+                        media.add_candidate(index, candidate)
                 else:
-                    self.pending_candidates.append((index, candidate))
+                    self.pending_candidates[link].append((index, candidate))
         elif cmd == "customBroadcast":
             data = body.get("data")
             message = data.get("msg") if isinstance(data, dict) else data
@@ -504,6 +540,20 @@ class EventLog:
         return [name for name, _ in self.events]
 
 
+async def wait_log_contains(path: Path, needle: str, timeout: float = 10.0) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        try:
+            if needle in path.read_text(errors="replace"):
+                return True
+        except OSError:
+            pass
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+
+
 # --------------------------------------------------------------------- run
 def child_env(tmpdir: Path, port: int, timesync_port: int, sink: str) -> dict:
     env = dict(os.environ)
@@ -558,7 +608,8 @@ async def run(args) -> int:
     events = EventLog()
     events_task = asyncio.ensure_future(events.run(env["CAST_EVENT_SOCKET"]))
     runner: Runner | None = None
-    media: PhoneMedia | None = None
+    media_video: PhoneMedia | None = None
+    media_audio: PhoneMedia | None = None
     phone: FakePhone | None = None
     code = None
     try:
@@ -639,20 +690,21 @@ async def run(args) -> int:
         # ------------------------------------------------------- faux téléphone
         section("(d) sockets ODMF loopback, auth ECDH, PairSuccess")
         phone_key = Identity.generate()
-        media: PhoneMedia | None = None
-
-        def on_answer(sdp: str) -> None:
-            phone.send_phone_answer(sdp)
-
-        def on_candidate(index: int, candidate: str) -> None:
-            phone.send_phone_candidate(index, candidate)
-
         runner = Runner()
         runner.start()
         runner.ready.wait(5)
-        media = PhoneMedia(args.source, runner,
-                           on_answer=on_answer, on_candidate=on_candidate)
-        phone = FakePhone(phone_key, pc_identity, port, media)
+        phone = FakePhone(phone_key, pc_identity, port)
+        media_video = PhoneMedia(
+            args.source, runner, kind="video",
+            on_answer=lambda sdp: phone.send_phone_answer(phone.video, sdp),
+            on_candidate=lambda index, cand: phone.send_phone_candidate(
+                phone.video, index, cand))
+        media_audio = PhoneMedia(
+            args.source, runner, kind="audio",
+            on_answer=lambda sdp: phone.send_phone_answer(phone.audio, sdp),
+            on_candidate=lambda index, cand: phone.send_phone_candidate(
+                phone.audio, index, cand))
+        phone.bind_media(media_video, media_audio)
         await phone.connect()
         await phone.handshake()
         check(len(phone.video.odmf_key or b"") == 32
@@ -668,7 +720,7 @@ async def run(args) -> int:
             offer = phone.offer_sdp
         except asyncio.TimeoutError:
             offer = ""
-        check(bool(offer), "offre WebRTC reçue du PC",
+        check(bool(offer), "offre WebRTC reçue du PC sur le bus vidéo",
               f"{len(offer)} o" if offer else str(phone.video.commands_seen()[-6:]))
         if offer:
             lines = offer.splitlines()
@@ -698,6 +750,42 @@ async def run(args) -> int:
                   "B6 : SDP local sans ligne vide finale (un seul séparateur)")
 
         try:
+            await asyncio.wait_for(phone.audio_offer_seen.wait(), 15)
+            audio_offer = phone.offers.get(phone.audio, "")
+        except asyncio.TimeoutError:
+            audio_offer = ""
+        check(bool(audio_offer),
+              "T48 : le bus audio reçoit sa propre offre WebRTC du PC",
+              f"{len(audio_offer)} o" if audio_offer
+              else str(phone.audio.commands_seen()[-6:]))
+        if audio_offer:
+            audio_lines = audio_offer.splitlines()
+            check("a=group:BUNDLE audio0" in audio_offer,
+                  "T48 : offre audio avec a=group:BUNDLE audio0")
+            check(sdp_tools.media_kinds(audio_offer) == ["audio"]
+                  and "m=video" not in audio_offer,
+                  "T48 : offre audio seule (aucun m=video)",
+                  str(sdp_tools.media_kinds(audio_offer)))
+            audio_dirs = sdp_tools.directions(audio_offer)
+            check(audio_dirs.get("audio") == "recvonly" and "video" not in audio_dirs,
+                  "T48 : m=audio recvonly", json.dumps(audio_dirs))
+            check("m=audio 9 " in audio_offer and "a=bundle-only" not in audio_offer,
+                  "T48 : transport audio actif (port 9), pas bundle-only")
+            check("a=rtpmap:111 OPUS/48000/2" in audio_offer
+                  and "b=AS:" not in audio_offer
+                  and "x-google-min-bitrate" not in audio_offer,
+                  "T48 : OPUS 48000/2, aucune plage de débit vidéo dans l'offre audio")
+            check("a=rtcp-mux-only" not in audio_offer
+                  and any(l.startswith("a=rtcp-mux") and l.strip() == "a=rtcp-mux"
+                          for l in audio_lines),
+                  "T48 : a=rtcp-mux seul dans l'offre audio")
+            check(any(l.startswith("a=ice-ufrag:") for l in audio_lines)
+                  and any(l.startswith("a=fingerprint:sha-256") for l in audio_lines),
+                  "T48 : ICE + DTLS présents dans l'offre audio")
+            check(not audio_offer.endswith("\r\n\r\n") and audio_offer.endswith("\r\n"),
+                  "T48 : SDP audio sans ligne vide finale")
+
+        try:
             await asyncio.wait_for(phone.set_parameter_seen.wait(), 10)
         except asyncio.TimeoutError:
             pass
@@ -709,18 +797,30 @@ async def run(args) -> int:
               "SET_PARAMETER 1272x2772@60 reçu du PC (customBroadcast chiffré)",
               json.dumps(phone.set_parameters[:1]))
 
-        section("(e) réponse du téléphone -> décodage H265 -> onCastSuccess")
+        section("(e) réponses du téléphone -> décodage H265 + OPUS -> onCastSuccess")
         try:
             await asyncio.wait_for(phone.answer_sent.wait(), 10)
         except asyncio.TimeoutError:
             pass
-        answer = phone.answer_sdp
+        answer = phone.answers.get(phone.video, "")
         answer_lines = [l for l in answer.splitlines()
                         if l.startswith(("m=", "a=send", "a=recv", "a=mid", "a=rtpmap"))]
         check("a=sendonly" in answer and "m=video" in answer
               and "a=mid:video0" in answer and "m=audio" not in answer,
-              "answer du téléphone : m=video a=sendonly (mid video0), sans m=audio",
+              "answer vidéo du téléphone : m=video a=sendonly (mid video0), sans m=audio",
               str(answer_lines))
+
+        try:
+            await asyncio.wait_for(phone.audio_answer_sent.wait(), 10)
+            audio_answer = phone.answers.get(phone.audio, "")
+        except asyncio.TimeoutError:
+            audio_answer = ""
+        audio_answer_lines = [l for l in audio_answer.splitlines()
+                              if l.startswith(("m=", "a=send", "a=recv", "a=mid", "a=rtpmap"))]
+        check("a=sendonly" in audio_answer and "m=audio" in audio_answer
+              and "a=mid:audio0" in audio_answer and "m=video" not in audio_answer,
+              "T48 : answer audio du téléphone : m=audio a=sendonly (mid audio0), sans m=video",
+              str(audio_answer_lines))
 
         try:
             await asyncio.wait_for(events.success.wait(), args.timeout)
@@ -741,11 +841,19 @@ async def run(args) -> int:
               and ("glimagesink" in render or "waylandsink" in render
                    or "fakesink" in render),
               "branche vidéo montée (glimagesink/waylandsink, fakesink si sans écran)")
-        check("branche audio" not in log_text
-              and "première trame audio décodée" not in log_text,
-              "T44 : offre vidéo seule → aucune branche audio montée")
+        audio_decoded = await wait_log_contains(
+            log_path, "première trame audio décodée (OPUS -> PCM)", min(args.timeout, 10.0))
+        log_text = log_path.read_text(errors="replace")
+        check("branche audio" in log_text and audio_decoded,
+              "T48 : branche audio montée sur le bus audio et trame OPUS décodée côté PC",
+              next((l.strip() for l in log_text.splitlines()
+                    if "branche audio" in l), "")[-120:])
         check("pad entrant ignoré" not in log_text,
-              "T44 : aucun pad entrant ignoré (pas de m=audio résiduel)")
+              "aucun pad entrant ignoré (ni m=audio résiduel sur le bus vidéo)")
+        stats_audio = [int(m) for m in re.findall(r"audio_frames=(\d+)", log_text)]
+        check(bool(stats_audio) and max(stats_audio) > 0,
+              "T48 : MEDIA STATS compte les trames audio reçues (audio_frames > 0)",
+              f"max={max(stats_audio) if stats_audio else 0}")
         check("MEDIA STATS (consult" in log_text and "frames=" in log_text,
               "B7 : MediaStats (frames/fps/bitrate) journalisés au consult",
               next((l.strip() for l in log_text.splitlines()
@@ -831,7 +939,10 @@ async def run(args) -> int:
               str([n for n in events.names() if n == "onCastFailed"]))
 
         await phone.stop()
-        media.close()
+        if media_video is not None:
+            media_video.close()
+        if media_audio is not None:
+            media_audio.close()
     finally:
         child.send_signal(signal.SIGTERM)
         try:

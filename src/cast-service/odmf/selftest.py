@@ -25,7 +25,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from media.fake import FAKE_OFFER_SDP, FakeMediaFactory           # noqa: E402
+from media.fake import (FAKE_AUDIO_OFFER_SDP, FAKE_OFFER_SDP,   # noqa: E402
+                       FakeMediaFactory)
 from odmf import auth, commands, framing                     # noqa: E402
 from odmf.auth import Identity                               # noqa: E402
 from odmf.phone_client import PhoneSocket                   # noqa: E402
@@ -236,14 +237,19 @@ async def check_signaling() -> None:
     await audio.authenticate(pc_identity, phone_key)
     check(len(server.sessions) == 1, "les 2 sockets appairés -> 1 session",
           f"{len(server.sessions)} session(s)")
-    check(len(factory.sessions) == 1,
-          "la fabrique de MediaSession a été appelée 1 fois",
+    check(len(factory.sessions) == 2,
+          "la fabrique de MediaSession a été appelée 2 fois (bus vidéo + bus audio)",
           f"{len(factory.sessions)} session(s) média")
-    media = factory.last()
+    media, audio_media = factory.sessions
     check("create_offer" in [call[0] for call in media.calls],
-          "la MediaSession a reçu create_offer (bus initiateur)")
+          "la MediaSession vidéo a reçu create_offer (bus initiateur)")
     check(media.video_only is True,
-          "T44 : audio_output_source=0 → offre vidéo seule par défaut (le tél 17.x refuse m=audio)")
+          "T44/T48 : bus vidéo → offre vidéo seule (le tél 17.x est ONLY_VIDEO)")
+    check(audio_media.audio_only is True and "create_offer" in
+          [call[0] for call in audio_media.calls],
+          "T48 : bus audio → MediaSession audio seule avec create_offer")
+    check(not any(call[0] == "set_bitrate_range" for call in audio_media.calls),
+          "T48 : aucune plage vidéo imposée à la session audio")
     # `SetVideoResolutionAndBitrate` doit précéder la négociation : la plage de débit
     # n'existe que dans la description locale (spec §4.4, docs/DIAGNOSTIC-VIDEO.md).
     names = [call[0] for call in media.calls]
@@ -281,6 +287,18 @@ async def check_signaling() -> None:
           "candidat ICE local : send{msg:{type:candidate,id,label,candidate}}",
           str(candidate_inner.get("candidate"))[:48])
 
+    audio_offer_encrypted, _, audio_offer_inner = await audio.wait_send("offer")
+    check(audio_offer_encrypted and audio_offer_inner
+          and audio_offer_inner.get("type") == "offer"
+          and audio_offer_inner.get("sdp") == FAKE_AUDIO_OFFER_SDP,
+          "T48 : le bus audio reçoit sa propre offre audio seule chiffrée",
+          f"{len((audio_offer_inner or {}).get('sdp', ''))} o")
+    audio_candidate_encrypted, _, audio_candidate_inner = await audio.wait_send("candidate")
+    check(audio_candidate_encrypted and audio_candidate_inner.get("id") == "audio0"
+          and audio_candidate_inner.get("label") == 0,
+          "T48 : candidat ICE audio local sur le bus audio",
+          str(audio_candidate_inner.get("candidate"))[:48])
+
     await video.drain(0.2)
     set_parameter = [commands.parse(body["data"]["msg"]) for _, body in video.transcript
                      if body.get("cmd") == "customBroadcast"
@@ -306,6 +324,24 @@ async def check_signaling() -> None:
     check("add_remote_candidate" in names,
           "send{type:candidate} -> MediaSession.add_remote_candidate")
 
+    await audio.send({"cmd": "send",
+                      "msg": json.dumps({"type": "answer", "sdp": "v=0\r\nfake-audio\r\n"})})
+    await audio.send({"cmd": "send", "type": "candidate", "id": "audio0", "label": 0,
+                      "candidate": "candidate:2 1 udp 1 10.0.0.2 5000 typ host"})
+    await asyncio.sleep(0.1)
+    audio_names = [call[0] for call in audio_media.calls]
+    check("set_remote_description" in audio_names and
+          "add_remote_candidate" in audio_names,
+          "T48 : answer/candidat du bus audio routés vers la MediaSession audio",
+          str(audio_names))
+    audio_answer = next(call for call in audio_media.calls
+                        if call[0] == "set_remote_description")
+    check(audio_answer[1] == "answer" and "fake-audio" in audio_answer[2],
+          "T48 : answer audio transmis à la session audio", audio_answer[2][:40])
+    check(not any(call[0] == "set_remote_description" and "fake-audio" in str(call)
+                  for call in media.calls),
+          "T48 : answer audio n'est pas routé vers la session vidéo")
+
     await video.send({"cmd": "customBroadcast", "data": {"msg": json.dumps(
         {"COMMAND": "interaction"})}})
     probe = await video.wait_custom("SET_PARAMETER")
@@ -330,7 +366,8 @@ async def check_signaling() -> None:
     await asyncio.sleep(0.1)
     check("onCastEnd" in events.names(), "REMOTE_DISCONNECT -> onCastEnd",
           str(events.names()))
-    check(media.closed is True, "MediaSession.close() appelé")
+    check(media.closed is True and audio_media.closed is True,
+          "MediaSession.close() appelé sur les sessions vidéo et audio")
 
     stopped = server.stop_all_cast()
     check(stopped == {"closed": 0}, "stop_all_cast après fin de session",
@@ -369,12 +406,15 @@ async def check_signaling() -> None:
                                 for b in targets),
           "sans /start_mirror : SET_PARAMETER 1272x2772 (repli), jamais 0x0",
           str(targets[:1]))
-    media2 = factory2.last()
+    media2 = factory2.sessions[0]
     media2_calls = [call[0] for call in media2.calls]
     check(media2_calls[:2] == ["set_bitrate_range", "create_offer"]
           and media2.calls[0][1:] == (500, 2000),
           "sans /start_mirror : plage repli fenêtre 1280x720 (500..2000) AVANT create_offer",
           f"{media2.calls[:1]}")
+    check(len(factory2.sessions) == 2
+          and factory2.sessions[1].audio_only is True,
+          "sans /start_mirror : la session audio est créée elle aussi")
     check(any("MEDIA STATS (consult t+0.05s)" in line for line in logs2),
           "B7 : MediaStats (frames/fps/bitrate) journalisés au consult",
           next((l for l in logs2 if "MEDIA STATS" in l), ""))
@@ -412,8 +452,8 @@ async def check_signaling() -> None:
     check(not zero_targets, "repli désactivé : aucun SET_PARAMETER 0x0",
           str(zero_targets[:1]))
     media3 = factory3.last()
-    check(media3.video_only is True,
-          "F13 : audio_output_source=1 (téléphone) -> vidéo seule (video_only=True)")
+    check(len(factory3.sessions) == 1 and media3.video_only is True,
+          "F13/T48 : audio_output_source=1 (téléphone) -> vidéo seule, pas de session audio")
     check(not any(call[0] == "set_bitrate_range" for call in media3.calls),
           "repli désactivé : aucune plage de débit imposée",
           str([c[0] for c in media3.calls]))
@@ -434,6 +474,14 @@ async def check_signaling() -> None:
                                     audio_output_source=1)
     check(cfg_audio_phone.wants_video_only() is True,
           "CAST_VIDEO_ONLY=0 + sortie téléphone -> vidéo seule malgré tout")
+    check(ControlConfig(port=0, host="127.0.0.1").wants_audio() is True,
+          "T48 : audio_output_source=0 (PC) -> bus audio actif par défaut")
+    check(ControlConfig(port=0, host="127.0.0.1", audio_output_source=1).wants_audio() is False,
+          "T48 : sortie téléphone -> pas d'offre audio")
+    check(ControlConfig(port=0, host="127.0.0.1", cast_mode=3).wants_audio() is False,
+          "T48 : Extended Display -> pas d'offre audio")
+    check(ControlConfig(port=0, host="127.0.0.1", force_video_only=True).wants_audio() is False,
+          "T48 : CAST_VIDEO_ONLY=1 -> pas d'offre audio")
 
 
 def cfg_fields_ok(cfg) -> bool:

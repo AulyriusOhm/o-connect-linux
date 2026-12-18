@@ -112,6 +112,17 @@ class ControlConfig:
             return True
         return bool(self.force_video_only)
 
+    def wants_audio(self) -> bool:
+        """Bus audio séparé 17.x (`createTransportBusForAudioAndConnect`).
+
+        Actif par défaut quand l'audio va vers le PC (`audio_output_source=0`) hors
+        Extended Display. Coupé par `CAST_VIDEO_ONLY=1` ou sortie téléphone ; le bus
+        vidéo reste toujours sans `m=audio` (le téléphone lui-même est `ONLY_VIDEO`).
+        """
+        if self.cast_mode == 3 or self.audio_output_source != 0:
+            return False
+        return self.force_video_only is not True
+
 
 def _pick(params: dict, *names: str):
     """Première clé présente parmi `names` (formes snake_case et camelCase officielles)."""
@@ -262,7 +273,7 @@ class Link:
 
 
 class CastSession:
-    """Une session miroir = 2 sockets appairés + une `MediaSession` (media/base.py)."""
+    """Une session miroir = 2 sockets appairés + sessions média (vidéo / audio)."""
 
     def __init__(self, server: "SignalingServer", video: Link, audio: Link) -> None:
         self.server = server
@@ -271,40 +282,76 @@ class CastSession:
         self.log = server.log
         self.peer_ip = video.peer_ip
         self.device_id = getattr(server, "device_id", None)
-        self.control = video
         self.rotation = 0
         self.fold: Optional[int] = None
         self.disconnected = False
         self.success = False
         self.last_stats: Optional[MediaStats] = None
         self.remote_description: Optional[SdpDescription] = None
+        self.audio_remote_description: Optional[SdpDescription] = None
         target = (server.cfg.width, server.cfg.height)
+        # Le téléphone 17.x PC_CAST ouvre deux NearTransportBus : le principal est
+        # `ONLY_VIDEO` (il refuse m=audio) et le second `ONLY_AUDIO` attend sa propre
+        # offre. `CAST_VIDEO_ONLY=0` conserve l'ancien mode combiné (opt-in).
+        self.legacy_combined = (server.cfg.force_video_only is False
+                                and server.cfg.cast_mode != 3
+                                and server.cfg.audio_output_source == 0)
+        self.control = (self.audio if self.legacy_combined
+                        and server.cfg.offer_bus == "audio" else self.video)
+        video_link = self.control if self.legacy_combined else self.video
         self.media: MediaSession = server.factory(
-            on_local_description=self._on_local_description,
-            on_local_candidate=self._on_local_candidate,
+            on_local_description=lambda description: self._on_local_description(
+                description, video_link),
+            on_local_candidate=lambda candidate: self._on_local_candidate(
+                candidate, video_link),
             on_stats=self._on_stats,
             on_error=self._on_error,
-            video_only=server.cfg.wants_video_only(),
+            video_only=(server.cfg.wants_video_only() if self.legacy_combined else True),
             window_size=target if target[0] > 0 and target[1] > 0 else None,
         )
+        self.audio_media: Optional[MediaSession] = None
+        if not self.legacy_combined and server.cfg.wants_audio():
+            self.audio_media = server.factory(
+                on_local_description=lambda description: self._on_local_description(
+                    description, self.audio),
+                on_local_candidate=lambda candidate: self._on_local_candidate(
+                    candidate, self.audio),
+                on_stats=None,
+                on_error=self._on_audio_error,
+                video_only=True,
+                audio_only=True,
+            )
         self._last_stats_log = 0.0
 
     def start(self) -> None:
         """§3.3 : le bus initiateur offre, l'autre répond (`is_initiator` différent)."""
-        if self.server.cfg.offer_bus == "audio":
-            self.control = self.audio
-        other = self.audio if self.control is self.video else self.video
-        self.control.is_initiator = True
-        other.is_initiator = False
-        self.log(f"SESSION {self.peer_ip} bus vidéo={self.video.tag} "
-                 f"bus audio={self.audio.tag} offre sur "
-                 f"{'audio' if self.control is self.audio else 'vidéo'} "
-                 f"(device {self.device_id})")
-        self.control.send({"cmd": "start_play"})
-        self.log(f"{self.control.tag} START_PLAY envoyé (arme le pipeline média du téléphone)")
-        self.schedule_consult()
-        self.apply_bitrate_range()
-        self.media.create_offer()
+        if self.legacy_combined:
+            other = self.audio if self.control is self.video else self.video
+            self.control.is_initiator = True
+            other.is_initiator = False
+            self.log(f"SESSION {self.peer_ip} bus vidéo={self.video.tag} "
+                     f"bus audio={self.audio.tag} offre sur "
+                     f"{'audio' if self.control is self.audio else 'vidéo'} "
+                     f"(device {self.device_id})")
+            self.control.send({"cmd": "start_play"})
+            self.log(f"{self.control.tag} START_PLAY envoyé (arme le pipeline média du téléphone)")
+            self.schedule_consult()
+            self.apply_bitrate_range()
+            self.media.create_offer()
+        else:
+            self.video.is_initiator = True
+            self.audio.is_initiator = True
+            self.log(f"SESSION {self.peer_ip} bus vidéo={self.video.tag} "
+                     f"bus audio={self.audio.tag} offres vidéo"
+                     f"{' + audio' if self.audio_media is not None else ' seule'} "
+                     f"(device {self.device_id})")
+            self.control.send({"cmd": "start_play"})
+            self.log(f"{self.control.tag} START_PLAY envoyé (arme le pipeline média du téléphone)")
+            self.schedule_consult()
+            self.apply_bitrate_range()
+            self.media.create_offer()
+            if self.audio_media is not None:
+                self.audio_media.create_offer()
 
     def schedule_consult(self) -> None:
         """`SET_PARAMETER` par customBroadcast, plusieurs fois (legacy `consult_schedule`).
@@ -347,12 +394,21 @@ class CastSession:
                 line += f" ice_bascules={ice.get('changes', 0)} ice_etats={ice.get('states', {})}"
             except Exception:                                 # noqa: BLE001
                 pass
-        audio_frames = getattr(self.media, "audio_frames", None)
-        if callable(audio_frames):
+        audio_frames = 0
+        found_audio = False
+        for media in (self.media, self.audio_media):
+            if media is None:
+                continue
+            getter = getattr(media, "audio_frames", None)
+            if not callable(getter):
+                continue
+            found_audio = True
             try:
-                line += f" audio_frames={audio_frames()}"
+                audio_frames += int(getter())
             except Exception:                                 # noqa: BLE001
                 pass
+        if found_audio:
+            line += f" audio_frames={audio_frames}"
         return line
 
     def apply_bitrate_range(self) -> None:
@@ -398,11 +454,11 @@ class CastSession:
 
 
     # --- callbacks de la MediaSession (peuvent venir d'un autre thread) -----
-    def _on_local_description(self, description: SdpDescription) -> None:
-        self.server.call_soon(self._send_description, description)
+    def _on_local_description(self, description: SdpDescription, link: Link) -> None:
+        self.server.call_soon(self._send_description, link, description)
 
-    def _on_local_candidate(self, candidate: IceCandidate) -> None:
-        self.server.call_soon(self._send_candidate, candidate)
+    def _on_local_candidate(self, candidate: IceCandidate, link: Link) -> None:
+        self.server.call_soon(self._send_candidate, link, candidate)
 
     def _on_stats(self, stats: MediaStats) -> None:
         self.server.call_soon(self._handle_stats, stats)
@@ -410,17 +466,21 @@ class CastSession:
     def _on_error(self, message: str) -> None:
         self.server.call_soon(self._handle_error, message)
 
-    def _send_description(self, description: SdpDescription) -> None:
+    def _on_audio_error(self, message: str) -> None:
+        self.server.call_soon(self._handle_audio_error, message)
+
+    def _send_description(self, link: Link, description: SdpDescription) -> None:
         inner = json.dumps({"type": description.typ, "sdp": description.sdp},
                            separators=(",", ":"))
-        self.control.send({"cmd": "send", "msg": inner})
+        link.send({"cmd": "send", "msg": inner})
 
-    def _send_candidate(self, candidate: IceCandidate) -> None:
-        self.log(f"CANDIDATE local {candidate.mid}/{candidate.index} {candidate.candidate}")
+    def _send_candidate(self, link: Link, candidate: IceCandidate) -> None:
+        self.log(f"CANDIDATE local {link.tag} {candidate.mid}/{candidate.index} "
+                 f"{candidate.candidate}")
         inner = json.dumps({"type": "candidate", "id": candidate.mid,
                             "label": candidate.index, "candidate": candidate.candidate},
                            separators=(",", ":"))
-        self.control.send({"cmd": "send", "msg": inner})
+        link.send({"cmd": "send", "msg": inner})
 
     def _handle_stats(self, stats: MediaStats) -> None:
         self.last_stats = stats
@@ -439,23 +499,46 @@ class CastSession:
         self.server.emit("onCastFailed", {"error": message})
         self.end(f"erreur média: {message}", close_media=False)
 
+    def _handle_audio_error(self, message: str) -> None:
+        self.log(f"SESSION {self.peer_ip} erreur média audio: {message}")
+
     # --- messages du téléphone --------------------------------------------
-    def on_description(self, body: dict) -> None:
+    def _media_for(self, link: Link) -> Optional[MediaSession]:
+        if link is self.video:
+            return self.media
+        if link is self.audio:
+            return self.audio_media
+        return None
+
+    def on_description(self, link: Link, body: dict) -> None:
         typ = body.get("type")
         sdp = body.get("sdp") or ""
-        self.remote_description = SdpDescription(sdp=sdp, typ=typ)
-        self.log(f"SDP {typ} reçu ({len(sdp)} o) sur {self.control.tag}")
-        self.media.set_remote_description(self.remote_description)
+        media = self._media_for(link)
+        if media is None:
+            self.log(f"{link.tag} SDP {typ} ignoré (pas de session média pour ce bus)")
+            return
+        description = SdpDescription(sdp=sdp, typ=typ)
+        if media is self.media:
+            self.remote_description = description
+        else:
+            self.audio_remote_description = description
+        self.log(f"SDP {typ} reçu ({len(sdp)} o) sur {link.tag}")
+        media.set_remote_description(description)
         if typ == "offer":
-            self.apply_bitrate_range()
-            self.media.create_answer()
+            if media is self.media:
+                self.apply_bitrate_range()
+            media.create_answer()
 
-    def on_candidate(self, body: dict) -> None:
+    def on_candidate(self, link: Link, body: dict) -> None:
+        media = self._media_for(link)
+        if media is None:
+            self.log(f"{link.tag} CANDIDATE ignoré (pas de session média pour ce bus)")
+            return
         candidate = IceCandidate(mid=str(body.get("id", "0")),
                                  index=int(body.get("label", 0) or 0),
                                  candidate=str(body.get("candidate", "")))
-        self.log(f"CANDIDATE {candidate.mid}/{candidate.index} {candidate.candidate}")
-        self.media.add_remote_candidate(candidate)
+        self.log(f"{link.tag} CANDIDATE {candidate.mid}/{candidate.index} {candidate.candidate}")
+        media.add_remote_candidate(candidate)
 
     def on_command(self, body: dict) -> None:
         name = commands.name(body)
@@ -518,10 +601,13 @@ class CastSession:
         self.disconnected = True
         self.log(f"SESSION FIN {self.peer_ip} ({reason})")
         if close_media:
-            try:
-                self.media.close()
-            except Exception as exc:                          # noqa: BLE001
-                self.log(f"media.close: {exc!r}")
+            for media in (self.media, self.audio_media):
+                if media is None:
+                    continue
+                try:
+                    media.close()
+                except Exception as exc:                          # noqa: BLE001
+                    self.log(f"media.close: {exc!r}")
         for link in (self.video, self.audio):
             link.can_send = False
             link.close()
@@ -835,9 +921,9 @@ class SignalingServer:
             return
         typ = body.get("type")
         if typ in ("offer", "answer"):
-            session.on_description(body)
+            session.on_description(link, body)
         elif typ == "candidate":
-            session.on_candidate(body)
+            session.on_candidate(link, body)
         elif typ == "remove_candidate":
             self.log(f"{link.tag} remove_candidate ignoré")
         elif typ == "pc_codec":
@@ -944,7 +1030,8 @@ class SignalingServer:
                  f"welt_auto_hide={self.cfg.welt_auto_hide} "
                  f"show_front_windows={self.cfg.show_front_windows} "
                  f"language={self.cfg.current_language!r} "
-                 f"video_only={self.cfg.wants_video_only()} sessions={len(self.sessions)}")
+                 f"video_only={self.cfg.wants_video_only()} "
+                 f"audio_bus={self.cfg.wants_audio()} sessions={len(self.sessions)}")
         return {"device_id": self.device_id, "image_quality": self.cfg.image_quality,
                 "width": self.cfg.width, "height": self.cfg.height, "fps": self.cfg.fps,
                 "audio_output_source": self.cfg.audio_output_source,

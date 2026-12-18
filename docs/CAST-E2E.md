@@ -53,10 +53,10 @@ second échouerait et l'UI verrait `PROCESS_EXIT`).
 
 ```
 source scripts/oc_gst_env.sh
-python3 src/cast-service/odmf/selftest.py     # 79/79
+python3 src/cast-service/odmf/selftest.py     # 91/91
 python3 src/cast-service/ipc/selftest.py      # 52/52
 python3 src/cast-service/media/selftest.py    # VERDICT: OK (glimagesink + autoaudiosink)
-python3 src/cast-service/selftest_e2e.py      # 47/47, faux téléphone complet
+python3 src/cast-service/selftest_e2e.py      # 58/58, faux téléphone complet (2 bus)
 cd src/dsp-service && python3 -m engine.selftest && python3 selftest.py
 ```
 
@@ -66,22 +66,25 @@ avec des sockets dans un dossier temporaire et joue le téléphone : `cast_servi
 24 clés dont les 11 auparavant ignorées), deux sockets ODMF loopback (bus vidéo 8 chiffres,
 bus audio 13 chiffres), auth ECDH, `PairRequest`/`PairSuccess`, contrôle de l'offre
 (`a=group:BUNDLE video0`, `m=video` à l'écoute port 9, `recvonly`, `H265`, `b=AS:10000` +
-`x-google-min/max-bitrate`, pas de `m=audio` ni de `rtcp-mux-only`), `SET_PARAMETER` 1272x2772@60,
+`x-google-min/max-bitrate`, pas de `m=audio` ni de `rtcp-mux-only`), **seconde offre audio
+seule sur le bus audio** (`a=group:BUNDLE audio0`, `m=audio 9`, `recvonly`, `OPUS/48000/2`,
+sans plage vidéo), `SET_PARAMETER` 1272x2772@60,
 `TimeSyncServer`, candidats ICE (host IPv4 LAN + srflx seulement : IPv6/TCP filtrés et
-journalisés, `192.168.42.1` s'il est porté par l'hôte), réponse WebRTC du faux téléphone
-(webrtcbin `sendonly`, VRAI flux H.265 de capture), décodage PC
-(`première trame décodée (1272x2772)`), branche vidéo
-(`glimagesink`, sink `auto` ; `--sink fake` pour un runner sans écran), lignes `MEDIA STATS`
-(frames/fps/bitrate) au consult, compteurs de bascules ICE, événement `onCastSuccess` sur la
+journalisés, `192.168.42.1` s'il est porté par l'hôte), réponses WebRTC du faux téléphone
+sur les deux bus (webrtcbin `sendonly`, VRAI flux H.265 de capture sur le bus vidéo + OPUS
+sur le bus audio), décodage PC (`première trame décodée (1272x2772)` + `première trame audio
+décodée (OPUS -> PCM)`), branches vidéo et audio (`glimagesink` et `autoaudiosink`, sink
+`auto` ; `--sink fake` pour un runner sans écran), lignes `MEDIA STATS` (frames/fps/bitrate
+et `audio_frames > 0`), compteurs de bascules ICE, événement `onCastSuccess` sur la
 socket d'événements, routes chaudes `/change_welt_auto_hide`, `/change_show_front_windows` ->
-`onShowFrontWindows`, `/change_audio_output` -> `onAudioOutputChanged` (sans branche audio sur
-l'offre vidéo seule), `REMOTE_DISCONNECT` -> `onCastEnd`, `/stop_all_cast` -> 0 session, arrêt
-SIGTERM code 0.
+`onShowFrontWindows`, `/change_audio_output` -> `onAudioOutputChanged`, `REMOTE_DISCONNECT`
+-> `onCastEnd`, `/stop_all_cast` -> 0 session, arrêt SIGTERM code 0.
 
-L'audio OPUS réel côté PC (`m=audio` dans l'offre) reste couvert par `media/selftest.py`
-(VRAI flux H.265 + OPUS décodé) et n'est proposé au téléphone qu'avec `CAST_VIDEO_ONLY=0` ;
-le téléphone 17.x réel refuse `m=audio` et relâche la capture (`REMOTE_DISCONNECT`
-« Source Release » ~100 ms après ON_ALLOW, §8).
+L'audio OPUS réel côté PC est couvert par `selftest_e2e.py` (offre audio seule + décodage
+OPUS sur le bus audio) et par `media/selftest.py` (mode combiné opt-in). Le téléphone 17.x
+refuse `m=audio` sur le bus vidéo (`REMOTE_DISCONNECT` « Source Release » ~100 ms après
+ON_ALLOW, §8) : depuis T48, l'audio passe par le second bus ODMF (`ONLY_AUDIO`) et non plus
+par un `m=audio` ajouté à l'offre vidéo.
 
 Port de signalisation : 7236 sur `127.0.0.1` s'il est libre, sinon port éphémère
 (la pile réelle n'est jamais perturbée ; forçable par `E2E_FAKE_PHONE_PORT`, ex.
@@ -272,3 +275,56 @@ reste 47/47 avec les mêmes événements. À valider sur la pile réelle (@lead)
 un miroir 17.x, vérifier dans `xwininfo -root -tree` la fenêtre `O+ Connect mirror`
 330x720 environ pour 1272x2772, la redimensionner à la souris (ratio conservé, image
 non étirée), puis fermer le miroir (fenêtre disparue, pas de résidu).
+
+
+## 10. T48 — audio tél→PC sur le 17.x réel : second bus ODMF `ONLY_AUDIO`
+
+Reverse du moteur réel (`HeyCast.apk`, `k2.g.R` + `com.oplus.odmf.impl.OdmfEngineImpl` +
+`com.oplus.cast.engine.impl.odmf.a/audio`) : sur le chemin PC_CAST, le téléphone crée
+**deux** `NearTransportBus` (`hostFlag=false`) :
+
+* le bus principal `createTransportBus(true)` est forcé `ONLY_VIDEO`
+  (`createTransportBus` → `odmfbVar.odmfb(OdmfParams.MediaType.ONLY_VIDEO)`), d'où le refus
+  d'un `m=audio` sur cette offre (§8) ;
+* dès `PC_FACTORY_CREATED`, `createTransportBusForAudioAndConnect()` crée un second bus
+  d'id `00000…` (`AUDIO_TRANSPORT_USER_ID`) en `ONLY_AUDIO`, se connecte au même serveur
+  7236 et, comme le téléphone est non-host, **attend une offre SDP sur sa propre socket** ;
+* `OdmfManager.D()` (après `MEDIA_CONNECTED` vidéo + consult) appelle
+  `setExternalAudioSource` (redirigé vers `mAudioTransportBusId` en PC_CAST) puis
+  `AudioCapture`/`PCCastAudioCapture` ; `pushAudioFrame` pousse l'OPUS de capture système
+  sur le bus audio.
+
+Constat PC : `CastSession` appariait bien les deux sockets (`pairing_is_audio: 1`, bus
+`00000…`) mais n'offrait que sur le bus vidéo ; le bus audio restait sans SDP, donc
+`audio_frames=0` alors que la vidéo fonctionnait.
+
+Correctif (`src/cast-service/odmf/signaling.py`, `media/session.py`, `media/sdp.py`,
+`media/fake.py`, `config.py`) :
+
+* `CastSession` crée une `MediaSession` par bus : vidéo (`video_only=True`, offre
+  `BUNDLE video0` / `m=video recvonly`) et audio (`audio_only=True`, offre
+  `BUNDLE audio0` / `m=audio recvonly` OPUS `a=rtpmap:111 OPUS/48000/2` via
+  `encoding-params=2`). Les offres sont mises en file sur chaque socket, donc émises après
+  le `PairSuccess` de leur bus ; SDP/candidats entrants sont routés vers la session du bus
+  qui les porte. `ControlConfig.wants_audio()` active le bus audio par défaut (sortie PC,
+  hors Extended Display) ; `audio_output_source=1` / `cast_mode=3` / `CAST_VIDEO_ONLY=1`
+  ne créent pas de session audio. `CAST_VIDEO_ONLY=0` garde l'ancien mode combiné opt-in.
+* `GstMediaSession(audio_only=True)` n'ajoute que le transceiver audio ; la branche
+  `rtpopusdepay ! opusdec ! audioconvert ! audioresample ! autoaudiosink` se monte sur le
+  pad OPUS du bus audio ; `validate_local_description` accepte audio seul, vidéo seule et
+  audio puis vidéo.
+* `MEDIA STATS` additionne les `audio_frames` des deux sessions ; `onCastSuccess` reste
+  déclenché par la première trame vidéo.
+
+Vérifié sans téléphone : `odmf/selftest.py` 91/91 (deux `MediaSession`, offres distinctes
+chiffrées, réponses/candidats routés par bus, clôture des deux), `selftest_e2e.py` 58/58
+(faux téléphone à deux `webrtcbin`, décodage H265 + OPUS réel, `audio_frames > 0`),
+`media/selftest.py` VERDICT OK, `ipc/selftest.py` 52/52, engine 255/255, dsp 156/156,
+filetransfer 96/96, rc 68/68, shim 215/215.
+
+À valider en réel (tél CPH2791 branché, pile relancée avec ce code) : logs cast-service
+attendus `SESSION … offres vidéo + audio`, `SDP answer reçu` sur le socket du bus audio,
+puis `branche audio: rtpopusdepay ! opusdec ! … ! autoaudiosink`,
+`première trame audio décodée (OPUS -> PCM)` et `MEDIA STATS … audio_frames > 0` ; vérifier
+que le son sort sur la sortie PC par défaut et qu'aucun `REMOTE_DISCONNECT` n'est envoyé
+après l'offre audio.

@@ -54,7 +54,8 @@ RECVONLY = "recvonly"
 def audio_codec_preferences() -> Gst.Caps:
     """Caps `recvonly` du transceiver audio (OPUS, seul codec audio du téléphone)."""
     return Gst.Caps.from_string(
-        "application/x-rtp,media=audio,encoding-name=%s,clock-rate=%d,payload=%d"
+        "application/x-rtp,media=audio,encoding-name=%s,clock-rate=%d,payload=%d,"
+        "encoding-params=(string)2"
         % (AUDIO_CODEC, AUDIO_CLOCK_RATE, AUDIO_PAYLOAD)
     )
 
@@ -180,13 +181,14 @@ def directions(sdp: str) -> dict[str, str]:
 def validate_local_description(sdp: str) -> None:
     """Échoue si le SDP local ne suit pas la forme officielle.
 
-    L'officiel ajoute l'audio **puis** la vidéo, tous deux `recvonly` : toute autre
-    forme signale une régression de notre plan média.
+    Trois formes sont valides : vidéo seule (bus vidéo 17.x), audio seul (bus audio
+    17.x) et audio puis vidéo (SDP officiel / mode combiné). Tous les médias sont
+    `recvonly` ou `inactive` ; toute autre forme signale une régression du plan média.
     """
     kinds = media_kinds(sdp)
-    if "video" not in kinds:
-        raise RuntimeError(f"SDP local sans m=video: {kinds}")
-    if "audio" in kinds and kinds.index("audio") > kinds.index("video"):
+    if not any(kind in kinds for kind in ("audio", "video")):
+        raise RuntimeError(f"SDP local sans m=audio ni m=video: {kinds}")
+    if "audio" in kinds and "video" in kinds and kinds.index("audio") > kinds.index("video"):
         raise RuntimeError(f"SDP local: m=audio doit précéder m=video: {kinds}")
     sens = directions(sdp)
     for kind in ("audio", "video"):

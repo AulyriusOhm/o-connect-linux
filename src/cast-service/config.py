@@ -150,17 +150,19 @@ def make_media_session(
     on_stats: Optional[Callable[[MediaStats], None]] = None,
     on_error: Optional[Callable[[str], None]] = None,
     video_only: bool = True,
-    window_size: Optional[tuple[int, int]] = None,
+    audio_only: bool = False,
+    window_size: Optional[tuple[int, int]] | None = None,
 ) -> MediaSession:
     """Fabrique injectée dans `odmf/signaling.py` (contrat : media/base.py).
 
-    `odmf/signaling.py` l'appelle une fois par session appairée, avec exactement ces
-    quatre callbacks nommés ; les tests injectent `media.fake.FakeMediaSession`.
+    `odmf/signaling.py` l'appelle par session média (bus vidéo et bus audio séparés
+    du téléphone 17.x PC_CAST, ou une seule en mode combiné), avec exactement ces
+    callbacks nommés ; les tests injectent `media.fake.FakeMediaSession`.
 
-    `video_only=True` (défaut) : pas de transceiver audio dans l'offre (téléphone
-    17.x qui refuse `m=audio`, Extended Display, sortie audio téléphone).
-    `CAST_VIDEO_ONLY=0` (`video_only=False`) ajoute `m=audio` (OPUS `recvonly`) puis
-    `m=video`, comme le SDP officiel, hors Extended Display et hors sortie téléphone.
+    `video_only=True` (défaut) : pas de transceiver audio dans l'offre vidéo.
+    `audio_only=True` : offre audio seule (OPUS `recvonly`), pour le bus audio.
+    `CAST_VIDEO_ONLY=0` (`video_only=False`) ajoute `m=audio` puis `m=video` dans une
+    même offre (mode combiné historique, hors téléphone 17.x PC_CAST).
     """
     factory = _resolve_session_class()
     return factory(on_local_description=on_local_description,
@@ -168,6 +170,7 @@ def make_media_session(
                    on_stats=on_stats,
                    on_error=on_error,
                    video_only=bool(video_only),
+                   audio_only=bool(audio_only),
                    sink=MEDIA_SINK,
                    window_size=window_size)
 
