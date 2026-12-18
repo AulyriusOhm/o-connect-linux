@@ -139,7 +139,10 @@ automatiquement par `DspEngine.start()` quand un display est joignable
   choisit le **client** (enfant), pas le frame, pour ne pas décaler le repère
   de la barre de titre. Si T45 renomme la fenêtre, il suffit de poser
   `DSP_MIRROR_INPUT_TITLE` ; `DSP_MIRROR_INPUT_XID` (`0x…` ou décimal) force un
-  XID précis (celui du client Gtk, logué par T45).
+  XID précis (celui du client Gtk, logué par T45). Si le XID attaché disparaît
+  (fin de session miroir, T45 recrée une fenêtre avec un nouvel XID), le capteur
+  le détache et réattache automatiquement le nouveau client au poll suivant ;
+  un redimensionnement/déplacement met à jour la géométrie sans réattachement.
 * **Sans modifier la fenêtre** : aucune modification de `glimagesink` ni de
   T45 ; le capteur interroge X11 (`XQueryPointer`, `XQueryKeymap`,
   `XGetInputFocus`, `XGetGeometry`/`XTranslateCoordinates`) et n'agit que si la
