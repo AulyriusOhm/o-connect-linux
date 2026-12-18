@@ -412,7 +412,7 @@ class ScpResponder:
         Le client vérifie (ws/c.java:199-211) que keyType vaut son keyType local
         (UKEY2=1 sans compte O+) ou BOTH(3) ; le miroir qui incrémentait le 2e
         varint transformait UKEY2(1) en OOBKEY(2) -> erreur 2509 'key type not
-        match'. On échoie donc keyType et on annonce un PC (deviceType=6)."""
+        match'. On répond donc UKEY2(1) et on annonce un PC (deviceType=6)."""
         body = frame[12:]
         _, off = read_varint(body, 1)
         mlen, i = read_varint(body, off + 1)
@@ -420,10 +420,12 @@ class ScpResponder:
         key_type = fields.get(2, 1)
         if not isinstance(key_type, int):
             key_type = 1
-        # Téléphone avec compte O+ : keyType=OOBKEY(2). On répond BOTH(3) pour tenter
-        # le handshake UKEY2 (aucun OOBKEY implémenté côté PC) ; le client accepte
-        # == local ou BOTH.
-        key_type_out = 3 if key_type == 2 else key_type
+        # Répondre TOUJOURS UKEY2(1) : le client 17.x (OPSynergy/AccessoryFramework,
+        # pair/scp/c.java:b) qui a envoyé OOBKEY(2) bascule alors sur UKEY2
+        # ("key type not match, change to ukey2") ; avec BOTH(3) il garde OOBKEY et
+        # attend un OOBKEY_PROCESS qui ne vient jamais (timeout 10 s). OOBKEY 17.x est
+        # adossé au compte O+ (com.oplus.ndsf), non rejouable côté PC — cf /tmp/oobkey_map.md.
+        key_type_out = 1
         phone_custom = fields.get(3, b"")
         if not isinstance(phone_custom, bytes):
             phone_custom = b""
@@ -444,7 +446,7 @@ class ScpResponder:
                + pb_bytes(3, custom) + pb_int(4, 6) + pb_int(5, active)
                + pb_bytes(6, self.model_id.encode()) + pb_int(7, link))
         session.state["key_type"] = key_type
-        self.log(f"SCP SYNC keyType={key_type} -> réponse (écho keyType, "
+        self.log(f"SCP SYNC keyType={key_type} -> réponse UKEY2(1), "
                  f"deviceType=6, {self.device_name}, "
                  f"customData(phone)={phone_custom.hex() or '-'} -> écho)")
         return _frame_out(frame, pb_int(1, MSG_SYNC) + pb_bytes(2, sub))
