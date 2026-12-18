@@ -446,10 +446,14 @@ class DspEngine:
         queue = self._mirror_queue
         if queue is None:
             return
+        self.log("[mirror-input] worker événements démarré")
         while True:
             event = await queue.get()
             try:
                 await self._handle_mirror_event(event)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[mirror-input] event {event.get('kind')} "
+                         f"en échec : {exc!r}")
             finally:
                 queue.task_done()
 
@@ -489,6 +493,8 @@ class DspEngine:
             pass
         except (kms.KmsError, OSError, ValueError) as exc:
             self.log(f"[mirror-input] {kind} ignoré : {exc!r}")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[mirror-input] {kind} erreur interne : {exc!r}")
 
     def _on_wss_start_mirror(self) -> None:
         self.wss_start_mirror = True
