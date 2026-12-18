@@ -1970,8 +1970,11 @@ async def run() -> int:
               and got[3].get("enabled") is False,
               "synergy_pc_input_mode_stop -> {msg_cmd, enabled:false}",
               json.dumps(got[3]))
-    check(not any(i.get("cmd") == "input_service" for i in cast_items(phone)),
-          "input_service n'est jamais réémis en cast_ability_sync vers le téléphone")
+    check(not any(i.get("key") == "cast_ability_sync"
+                  and i.get("cmd") == "input_service"
+                  for i in cast_items(phone)),
+          "input_service reçu du téléphone n'est pas réémis dans cast_ability_sync "
+          "(l'émission légitime est l'armement KMS, CastMessage 61 sur Oplus_Cast)")
 
     # ------------------------------------------ connect_callback (UI 16.0.33)
     section("connect_callback : onConnected à la session TL, onDisconnected à la fermeture")
