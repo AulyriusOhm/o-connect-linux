@@ -241,7 +241,8 @@ class DspEngine:
             on_event=lambda event, body: self._emit(event, body),
             enabled=os.environ.get("DSP_KMS_ENABLE", "1") != "0")
         self._adb_touch = adb_input.AdbTouch(
-            self._kms.width, self._kms.height, self.log)
+            self._kms.width, self._kms.height, self.log,
+            size_fn=lambda: (self._kms.width, self._kms.height))
 
         self._devices: dict[str, dict] = {}
         self._announce_task: Optional[asyncio.Task] = None

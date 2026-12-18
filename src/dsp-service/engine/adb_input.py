@@ -15,9 +15,10 @@ import time
 class AdbTouch:
     def __init__(self, width: int, height: int, log, *,
                  adb: str = "", serial: str = "", enabled: bool = None,
-                 timeout: float = 3.0) -> None:
+                 timeout: float = 3.0, size_fn=None) -> None:
         self.width = int(width)
         self.height = int(height)
+        self._size_fn = size_fn
         self.log = log
         if enabled is None:
             enabled = os.environ.get("DSP_ADB_INPUT", "1").strip() != "0"
@@ -26,6 +27,7 @@ class AdbTouch:
         self.serial = (serial or os.environ.get("DSP_ADB_SERIAL", "")).strip()
         self.timeout = float(timeout)
         self._press = None
+        self._button = 0
         self._last = None
         self._fail_until = 0.0
         self._warned = False
@@ -70,6 +72,7 @@ class AdbTouch:
             _, err = await asyncio.wait_for(proc.communicate(), self.timeout)
         except asyncio.TimeoutError:
             proc.kill()
+            await proc.wait()
             err = b"timeout"
         if proc.returncode == 0:
             return True
@@ -78,10 +81,21 @@ class AdbTouch:
         self._fail_until = time.monotonic() + 10.0
         return False
 
+    def _size(self) -> tuple[int, int]:
+        if self._size_fn is not None:
+            try:
+                w, h = self._size_fn()
+                if int(w) > 0 and int(h) > 0:
+                    return int(w), int(h)
+            except Exception:  # noqa: BLE001
+                pass
+        return self.width, self.height
+
     def _px(self, fx, fy) -> tuple[int, int]:
+        w, h = self._size()
         fx = min(max(float(fx), 0.0), 1.0)
         fy = min(max(float(fy), 0.0), 1.0)
-        return int(round(fx * self.width)), int(round(fy * self.height))
+        return int(round(fx * w)), int(round(fy * h))
 
     async def handle(self, event: dict) -> None:
         kind = event.get("kind")
@@ -90,31 +104,40 @@ class AdbTouch:
                 self._last = self._px(event["fx"], event["fy"])
             return
         if kind == "press":
-            if int(event.get("button", 0)) != 0:
+            button = int(event.get("button", 0))
+            if button > 2:
                 return
             if event.get("fx") is not None and event.get("fy") is not None:
                 self._last = self._px(event["fx"], event["fy"])
-            self._press = self._last or (self.width // 2, self.height // 2)
+            self._press = self._last or (self._size()[0] // 2, self._size()[1] // 2)
+            self._button = button
             return
         if kind == "release":
-            if int(event.get("button", 0)) != 0 or self._press is None:
+            button = int(event.get("button", 0))
+            if button != self._button or self._press is None:
                 return
             x0, y0 = self._press
             x1, y1 = self._last or (x0, y0)
             self._press = None
-            if abs(x1 - x0) + abs(y1 - y0) >= 24:
+            self._button = 0
+            if button == 2:
+                await self._run(["swipe", str(x0), str(y0), str(x0), str(y0), "600"])
+            elif abs(x1 - x0) + abs(y1 - y0) >= 24:
                 await self._run(["swipe", str(x0), str(y0), str(x1), str(y1), "200"])
-            else:
+            elif button == 0:
                 await self._run(["tap", str(x0), str(y0)])
             return
         if kind == "scroll":
             if event.get("fx") is None or event.get("fy") is None:
                 return
+            w, h = self._size()
             x, y = self._px(event["fx"], event["fy"])
             dx, dy = int(event.get("dx", 0)), int(event.get("dy", 0))
             if dy:
                 step = 220 if dy > 0 else -220
-                await self._run(["swipe", str(x), str(y), str(x), str(max(1, min(self.height - 1, y - step))), "150"])
+                y_end = max(1, min(h - 1, y + step))
+                await self._run(["swipe", str(x), str(y), str(x), str(y_end), "150"])
             elif dx:
                 step = 220 if dx > 0 else -220
-                await self._run(["swipe", str(x), str(y), str(max(1, min(self.width - 1, x - step))), str(y), "150"])
+                x_end = max(1, min(w - 1, x - step))
+                await self._run(["swipe", str(x), str(y), str(x_end), str(y), "150"])

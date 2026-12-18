@@ -991,11 +991,20 @@ async def check_kms(engine, phone, events) -> None:
         await touch.handle({"kind": "press", "button": 0, "fx": 0.25, "fy": 0.25})
         await touch.handle({"kind": "move", "fx": 0.5, "fy": 0.5})
         await touch.handle({"kind": "release", "button": 0})
+        await touch.handle({"kind": "scroll", "dx": 0, "dy": 30,
+                            "fx": 0.5, "fy": 0.5})
+        await touch.handle({"kind": "press", "button": 2, "fx": 0.5, "fy": 0.5})
+        await touch.handle({"kind": "release", "button": 2})
+        await touch.handle({"kind": "press", "button": 1, "fx": 0.5, "fy": 0.5})
+        await touch.handle({"kind": "release", "button": 1})
         with open(out) as fh:
             cmds = [line.strip() for line in fh if line.strip()]
         check(cmds == ["-s SER shell input tap 636 1386",
-                       "-s SER shell input swipe 318 693 636 1386 200"],
-              "adb_input : repli pointeur (tap / swipe) via adb shell input",
+                       "-s SER shell input swipe 318 693 636 1386 200",
+                       "-s SER shell input swipe 636 1386 636 1606 150",
+                       "-s SER shell input swipe 636 1386 636 1386 600"],
+              "adb_input : repli pointeur (tap / swipe / molette haut->doigt bas / "
+              "clic droit->appui long, bouton milieu ignoré)",
               str(cmds))
 
     # ---- trames entrantes tél→PC : MOVE_IN (2), CAST_APP_MESSAGE (7)
