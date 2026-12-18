@@ -17,9 +17,14 @@ S'y ajoute `connect_callback` (`BRIDGE_EVENT.CONNECT_CALLBACK` de l'officiel
 `synergy_file_transfer_callback` (T33) remonte les événements `file_transfer` 17.x
 du canal B (`{direction, cmd, cmd_name, body, files, ts}`) aux abonnés IPC.
 
+S'y ajoute `input_service` (extension Linux) : messages `input_service` du téléphone
+(`enable_key_event`, `synergy_pc_update_cursor_position`, `synergy_pc_input_mode_stop`)
+remontés au socle tel quel (`{msg_cmd, enabled|x|y|position, device_id}`).
+
 Transport Linux : socket Unix orienté flux, écoutée par ce service. Les événements
-d'état (`bind_service`, `databus_callback_enable`…) peuvent être mémorisés pour être
-rejoués à chaque nouvel abonné (le shim `neon-bridge` rejoue ses abonnements).
+d'état (`bind_service`, `connect_callback onConnected`, `switchStatus`, liste des
+devices…) sont mémorisés pour être rejoués à chaque nouvel abonné (UI/mini-fenêtre
+relancée pendant qu'un téléphone reste connecté).
 """
 
 from __future__ import annotations
@@ -44,9 +49,11 @@ EVENTS = (
     "onLogBroadcast",
     "connect_callback",
     "synergy_file_transfer_callback",
-)
+    "input_service",)
 
 CONNECT_EVENTS = ("onConnectRequested", "onConnected", "onDisconnected", "onError")
+
+REPLAY_ORDER = {"bind_service": 0, "connect_callback": 1}
 
 
 class EventBus:
@@ -98,7 +105,7 @@ class EventBus:
                              writer: asyncio.StreamWriter) -> None:
         self._subscribers.add(writer)
         self.log(f"événements : abonné connecté ({len(self._subscribers)})")
-        for event, body in list(self._replay):
+        for event, body in self.replay_entries():
             self._write(writer, event, body)
         try:
             while await reader.read(4096):
@@ -126,6 +133,22 @@ class EventBus:
         else:
             self._replay_keys[key] = len(self._replay)
             self._replay.append(entry)
+
+    def forget(self, key: str) -> None:
+        """Retire l'état mémorisé sous `key` (déconnexion, perte du device)."""
+        index = self._replay_keys.pop(key, None)
+        if index is None:
+            return
+        self._replay.pop(index)
+        self._replay_keys = {name: (
+            pos if pos < index else pos - 1)
+            for name, pos in self._replay_keys.items()}
+
+    def replay_entries(self) -> list[tuple[str, dict]]:
+        """États rejoués à un nouvel abonné : `bind_service`, puis `connect_callback`,
+        puis le reste (ordre d'insertion conservé à rang égal)."""
+        return sorted(list(self._replay),
+                      key=lambda entry: REPLAY_ORDER.get(entry[0], 2))
 
     def emit(self, event: str, body: Optional[dict] = None,
              replay_key: Optional[str] = None) -> None:
@@ -165,10 +188,13 @@ class EventBus:
                   {"event": "OnChildProcessExit",
                    "data": {"status": int(status), "pid": int(pid)}})
 
-    def agent_found(self, device: dict) -> None:
-        self.emit("onAgentFound", device)
+    def agent_found(self, device: dict, replay_key: Optional[str] = None) -> None:
+        self.emit("onAgentFound", device, replay_key=replay_key)
 
     def agent_lost(self, device: dict) -> None:
+        device_id = str(device.get("deviceId") or device.get("device_id") or "")
+        if device_id:
+            self.forget(f"agent:{device_id}")
         self.emit("onAgentLost", device)
 
     def peer_device_info(self, device: dict) -> None:
@@ -184,11 +210,27 @@ class EventBus:
         self.emit("onLogBroadcast", body)
 
     def connect_callback(self, event: str, data: dict) -> None:
-        """`{"event": onConnected|…, "data": {…}}` pour `subscribe('connect_callback')`."""
+        """`{"event": onConnected|…, "data": {…}}` pour `subscribe('connect_callback')`.
+
+        `onConnected` est mémorisé par device (rejoué à l'UI/mini-fenêtre relancée) ;
+        `onDisconnected`/`onError` retirent cet état.
+        """
         if event not in CONNECT_EVENTS:
             raise ValueError(f"connect_callback : événement inconnu {event!r}")
-        self.emit("connect_callback", {"event": event, "data": dict(data or {})})
+        body = {"event": event, "data": dict(data or {})}
+        device_id = str(body["data"].get("device_id") or "")
+        key = f"connect:{device_id}" if device_id else ""
+        if event == "onConnected" and key:
+            self.emit("connect_callback", body, replay_key=key)
+            return
+        if key and event in ("onDisconnected", "onError"):
+            self.forget(key)
+        self.emit("connect_callback", body)
 
     def synergy_file_transfer_callback(self, body: dict) -> None:
         """Événement `file_transfer` du canal B 17.x (T33)."""
         self.emit("synergy_file_transfer_callback", {**body})
+
+    def input_service(self, body: dict) -> None:
+        """Message `input_service` du téléphone remonté au socle."""
+        self.emit("input_service", body)

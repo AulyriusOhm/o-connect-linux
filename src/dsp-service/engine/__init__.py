@@ -925,7 +925,9 @@ class DspEngine:
         value = payload.get("value") if isinstance(payload, dict) else None
         try:
             trigger = cast_mod.handle_phone_message(
-                session, topic, key, value, log=session.log)
+                session, topic, key, value, log=session.log,
+                on_input=lambda event: self._emit(
+                    "input", dict(event, device_id=did)))
         except Exception as exc:  # noqa: BLE001
             session.log(f"traitement cast en échec : {exc!r}")
             trigger = None

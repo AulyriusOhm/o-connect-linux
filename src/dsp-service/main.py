@@ -32,6 +32,9 @@ from ipc.routes import DspRoutes
 
 LOG = logging.getLogger("dsp")
 
+DATABUS_REPLAY_TOPIC = "Oplus_MacConnect"
+DATABUS_REPLAY_KEYS = ("switchStatus",)
+
 
 class LocalEngine:
     """Moteur de repli quand `engine/` (T2) n'est pas encore présent.
@@ -194,19 +197,25 @@ class DspService:
         body = body if isinstance(body, dict) else {"value": body}
         try:
             if name == "databus":
+                topic = str(body.get("topic") or "")
+                device_id = str(body.get("device_id") or "")
                 msg = body.get("msg")
                 if not isinstance(msg, str):
                     msg = (json.dumps(msg, separators=(",", ":"))
                            if msg is not None else "")
-                self.databus.on_remote_databus(str(body.get("topic") or ""), msg,
-                                               str(body.get("device_id") or ""))
+                self.databus.on_remote_databus(topic, msg, device_id)
+                self._remember_databus_state(topic, msg, device_id)
             elif name == "agent_found":
                 device = self.devices.upsert(body, online=True)
-                self.events.agent_found(device)
+                device_id = str(device.get("deviceId") or "")
+                self.events.agent_found(
+                    device, replay_key=f"agent:{device_id}" if device_id else None)
             elif name == "agent_lost":
                 device_id = str(body.get("deviceId") or body.get("device_id")
                                 or body.get("id") or "")
                 device = self.devices.mark_lost(device_id)
+                if device_id:
+                    self.events.forget(f"switch:{device_id}")
                 self.events.agent_lost(device)
             elif name == "peer_info":
                 device = self.devices.update_peer(body)
@@ -228,13 +237,36 @@ class DspService:
                     device_id = str(data.get("device_id") or "")
                     if device_id:
                         self.devices.mark_lost(device_id)
+                        self.events.forget(f"switch:{device_id}")
                 self.events.connect_callback(event_name, data)
                 self.log(f"connect_callback {event_name} "
                          f"device={data.get('device_id')} addr={data.get('device_address')}")
+            elif name == "input":
+                self.events.input_service(body)
+                self.log(f"input_service {body.get('msg_cmd')!r} "
+                         f"device={body.get('device_id')}")
             else:
                 self.log(f"on_event moteur inconnu: {name!r} {body!r}")
         except Exception as exc:                              # noqa: BLE001
             self.log(f"on_event({name!r}) en échec: {exc!r}")
+
+    def _remember_databus_state(self, topic: str, msg: str, device_id: str) -> None:
+        """Mémorise le dernier `switchStatus` par device pour les abonnés tardifs."""
+        if topic != DATABUS_REPLAY_TOPIC:
+            return
+        try:
+            parsed = json.loads(msg) if isinstance(msg, str) else msg
+        except (TypeError, ValueError):
+            return
+        if not isinstance(parsed, dict) or parsed.get("key") not in DATABUS_REPLAY_KEYS:
+            return
+        self.events.databus_callback({
+            "event": "on_topic_received",
+            "app_id": self.databus.subscriber_app_id(topic),
+            "topic_name": topic,
+            "topic_tag": 0,
+            "topic_message": msg,
+        }, replay_key=f"switch:{device_id or topic}")
 
     def _remember_connected_device(self, data: dict) -> None:
         device_id = str(data.get("device_id") or "").strip()

@@ -357,13 +357,74 @@ def _parse_val(value):
     return value
 
 
+# ------------------------------------------------------- input tél→PC (B15)
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
+
+
+def _parse_cursor_position(body) -> Optional[dict]:
+    """`synergy_pc_update_cursor_position` : `{x, y}`, `[x, y]` ou `"x,y"`."""
+    if isinstance(body, dict):
+        x = body.get("x", body.get("X", body.get("posX")))
+        y = body.get("y", body.get("Y", body.get("posY")))
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            return {"x": int(x), "y": int(y)}
+        return None
+    if isinstance(body, (list, tuple)) and len(body) == 2:
+        if all(isinstance(v, (int, float)) for v in body):
+            return {"x": int(body[0]), "y": int(body[1])}
+        return None
+    if isinstance(body, str):
+        parts = body.replace(",", " ").split()
+        if len(parts) == 2 and all(p.lstrip("-").isdigit() for p in parts):
+            return {"x": int(parts[0]), "y": int(parts[1])}
+    return None
+
+
+def parse_input_service(cmd: str, body) -> dict:
+    """Message `input_service` du téléphone → événement remonté au socle.
+
+    Commandes connues (le téléphone pilote le PC) : `enable_key_event`,
+    `synergy_pc_update_cursor_position`, `synergy_pc_input_mode_stop` ; les
+    autres `msg_cmd` sont remontés tels quels.
+    """
+    cmd = (cmd or "").strip()
+    event: dict = {"msg_cmd": cmd}
+    if cmd == "enable_key_event":
+        raw = body
+        if isinstance(body, dict):
+            raw = body.get("enable", body.get("enabled", body.get("value", True)))
+        event["enabled"] = _as_bool(raw)
+        return event
+    if cmd == "synergy_pc_input_mode_stop":
+        event["enabled"] = False
+        return event
+    if cmd == "synergy_pc_update_cursor_position":
+        position = _parse_cursor_position(body)
+        if position is not None:
+            event.update(position)
+        else:
+            event["position"] = body
+        return event
+    event["msg_body"] = body
+    return event
+
+
 def handle_phone_message(session, topic: str, key, value, *,
-                         log: Callable[[str], None]) -> Optional[str]:
+                         log: Callable[[str], None],
+                         on_input: Optional[Callable[[dict], None]] = None) -> Optional[str]:
     """Traite un message databus entrant du téléphone.
 
     Rend `"cast"` quand le message déclenche la séquence cast
     (`phone_start_mirror`), sinon `None`. Les réponses exigées par le téléphone
-    (`screen_record_authorize` → `{allow_value: 1}`) partent ici.
+    (`screen_record_authorize` → `{allow_value: 1}`) partent ici. `input_service`
+    est parsé et remonté via le hook `on_input` (aucune souris pilotée ici).
     """
     state: CastState = session.cast
     if topic == TOPIC_MAC:
@@ -380,6 +441,20 @@ def handle_phone_message(session, topic: str, key, value, *,
         return None
     cmd = val.get("msg_cmd") or ""
     body = _parse_val(val.get("msg_body"))
+    if key == "input_service":
+        event = parse_input_service(cmd, body)
+        state.phone["input"] = event
+        if "enabled" in event:
+            state.phone["input_enabled"] = bool(event["enabled"])
+        shown = (json.dumps(body, separators=(",", ":"))
+                 if isinstance(body, (dict, list)) else body)
+        log(f"CAST RECV input_service msg_cmd={cmd!r} body={shown}")
+        if on_input is not None:
+            try:
+                on_input(event)
+            except Exception as exc:                          # noqa: BLE001
+                log(f"input_service : hook en échec : {exc!r}")
+        return None
     if key == "pc_control":
         state.phone["accept_pc_control"] = cmd == "accept_pc_control"
         state.phone["accept_pc_control_value"] = val.get("msg_body")

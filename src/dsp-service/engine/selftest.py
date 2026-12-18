@@ -1617,6 +1617,65 @@ async def run() -> int:
         for name, body in events), 2)
     check(ok, "databus entrant -> on_event('databus', {topic, msg, device_id})")
 
+    # ------------------------------------------ input_service tél→PC (B15)
+    section("input_service (Oplus_Cast) : messages du téléphone remontés au socle")
+
+    def input_events() -> list[dict]:
+        return [b for n, b in events if n == "input"]
+
+    phone.send_dbs("Oplus_Cast", {
+        "key": "input_service",
+        "value": json.dumps({
+            "client_id": 1, "msg_cmd": "enable_key_event",
+            "msg_body": json.dumps({"enable": True}, separators=(",", ":")),
+            "msg_type": 0, "msg_value": 0}, separators=(",", ":")),
+    })
+    phone.send_dbs("Oplus_Cast", {
+        "key": "input_service",
+        "value": json.dumps({
+            "client_id": 1, "msg_cmd": "synergy_pc_update_cursor_position",
+            "msg_body": json.dumps({"x": 320, "y": 640}, separators=(",", ":")),
+            "msg_type": 0, "msg_value": 0}, separators=(",", ":")),
+    })
+    phone.send_dbs("Oplus_Cast", {
+        "key": "input_service",
+        "value": json.dumps({
+            "client_id": 1, "msg_cmd": "synergy_pc_update_cursor_position",
+            "msg_body": "4120196", "msg_type": 0, "msg_value": 0},
+            separators=(",", ":")),
+    })
+    phone.send_dbs("Oplus_Cast", {
+        "key": "input_service",
+        "value": json.dumps({
+            "client_id": 1, "msg_cmd": "synergy_pc_input_mode_stop",
+            "msg_body": "", "msg_type": 0, "msg_value": 0},
+            separators=(",", ":")),
+    })
+    ok = await wait_for(lambda: len(input_events()) >= 4, 2)
+    check(ok, "4 messages input_service -> 4 événements on_event('input')",
+          str(input_events()))
+    got = input_events()
+    if len(got) >= 4:
+        check(got[0].get("msg_cmd") == "enable_key_event"
+              and got[0].get("enabled") is True
+              and got[0].get("device_id") == PHONE_ID,
+              "enable_key_event -> {msg_cmd, enabled:true, device_id}",
+              json.dumps(got[0]))
+        check(got[1].get("msg_cmd") == "synergy_pc_update_cursor_position"
+              and got[1].get("x") == 320 and got[1].get("y") == 640,
+              "synergy_pc_update_cursor_position {x,y} décodé", json.dumps(got[1]))
+        check(got[2].get("msg_cmd") == "synergy_pc_update_cursor_position"
+              and got[2].get("position") == "4120196"
+              and "x" not in got[2],
+              "curseur scalaire non décodable : position brute conservée",
+              json.dumps(got[2]))
+        check(got[3].get("msg_cmd") == "synergy_pc_input_mode_stop"
+              and got[3].get("enabled") is False,
+              "synergy_pc_input_mode_stop -> {msg_cmd, enabled:false}",
+              json.dumps(got[3]))
+    check(not any(i.get("cmd") == "input_service" for i in cast_items(phone)),
+          "input_service n'est jamais réémis en cast_ability_sync vers le téléphone")
+
     # ------------------------------------------ connect_callback (UI 16.0.33)
     section("connect_callback : onConnected à la session TL, onDisconnected à la fermeture")
     connected = [(b.get("data") or {}) for n, b in events

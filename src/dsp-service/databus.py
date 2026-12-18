@@ -83,6 +83,15 @@ class DataBus:
                        if sub["topic_name"] == topic_name
                        and sub["topic_tag"] == topic_tag)
 
+    def subscriber_app_id(self, topic_name: str, topic_tag: int = 0) -> int:
+        """`app_id` d'un abonné local au topic (0 si personne n'écoute)."""
+        with self._lock:
+            for sub in self.subscribers.values():
+                if (sub["topic_name"] == topic_name
+                        and sub["topic_tag"] == topic_tag):
+                    return int(sub["app_id"])
+        return 0
+
     # --- publication ------------------------------------------------------
     def deliver_local(self, topic_name: str, topic_tag: int, msg: str) -> int:
         with self._lock:

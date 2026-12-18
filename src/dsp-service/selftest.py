@@ -492,12 +492,26 @@ async def check_http_and_events() -> None:
           and inner["topic_message"] == phone_msg,
           "databus téléphone → databus_callback on_topic_received", repr(msg))
 
+    fake.emit("input", {"msg_cmd": "enable_key_event", "enabled": True,
+                        "device_id": "phone-1"})
+    msg, _ = await subscriber.expect("input_service")
+    input_body = json.loads(msg)
+    check(input_body == {"msg_cmd": "enable_key_event", "enabled": True,
+                         "device_id": "phone-1"},
+          "on_event('input') → événement IPC input_service (B15)", repr(msg))
+
     fake.emit("agent_lost", {"deviceId": "phone-1"})
     msg, _ = await subscriber.expect("onAgentLost")
     lost = json.loads(msg)
     check(lost["deviceId"] == "phone-1" and lost["online"] is False
           and lost["connected"] is False,
           "onAgentLost : device online=False connected=False", repr(msg))
+
+    fake.emit("agent_found", device)
+    msg, _ = await subscriber.expect("onAgentFound")
+    check(json.loads(msg)["deviceId"] == "phone-1"
+          and json.loads(msg)["online"] is True,
+          "onAgentFound : retour du device dans la liste", repr(msg))
 
     connect_data = {"device_id": "phone-1", "device_name": "Find X9",
                     "device_type": 8, "device_address": "192.168.42.10",
@@ -546,10 +560,58 @@ async def check_http_and_events() -> None:
           "switchStatus (Oplus_MacConnect) → databus_callback on_topic_received "
           "pour l'abonné UI (isCastButton si device_type=8 et CastAbility>=1000)",
           repr(msg))
+
+    # --- B14 : abonné tardif (UI/mini-fenêtre relancée) -------------------
+    section("(b2) abonné tardif : rejeu connect_callback / switchStatus / devices")
+    late = EventSubscriber(EVENT_PATH)
+    await late.connect()
+    replayed = []
+    for _ in range(7):
+        name, replayed_msg, _ = await late.next_event(2.0)
+        replayed.append((name, json.loads(replayed_msg)))
+    late.close()
+    names = [name for name, _ in replayed]
+    check(names == ["bind_service", "bind_service", "connect_callback",
+                    "databus_callback", "databus_callback", "onAgentFound",
+                    "databus_callback"],
+          "abonné tardif : bind_service×2, connect_callback, dbs_status/enable, "
+          "onAgentFound, databus_callback (rejeu dans cet ordre)", str(names))
+    check(replayed[2][1].get("event") == "onConnected"
+          and replayed[2][1].get("data") == connect_data,
+          "rejeu connect_callback onConnected (connectCallbackInfo de l'UI)",
+          json.dumps(replayed[2][1]))
+    check(replayed[5][1].get("deviceId") == "phone-1",
+          "rejeu onAgentFound : liste des devices", repr(replayed[5][1])[:120])
+    replayed_sw = json.loads(replayed[6][1].get("topic_message") or "{}")
+    check(replayed[6][1].get("event") == "on_topic_received"
+          and replayed[6][1].get("topic_name") == topic
+          and replayed[6][1].get("app_id") == app_id
+          and replayed_sw.get("key") == "switchStatus"
+          and json.loads(replayed_sw.get("value") or "{}").get("CastAbility") == 1000,
+          "rejeu switchStatus (isHaveCastAbility/isCastButton de la mini-fenêtre)",
+          json.dumps(replayed[6][1])[:200])
+
     fake.emit("connect", {"event": "onDisconnected", "data": connect_data})
     msg, _ = await subscriber.expect("connect_callback")
     check(json.loads(msg).get("event") == "onDisconnected",
           "connect_callback onDisconnected")
+    late2 = EventSubscriber(EVENT_PATH)
+    await late2.connect()
+    after = []
+    for _ in range(5):
+        name, after_msg, _ = await late2.next_event(2.0)
+        after.append((name, json.loads(after_msg)))
+    try:
+        extra = await late2.next_event(0.3)
+        after.append((extra[0], json.loads(extra[1])))
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+    late2.close()
+    check([name for name, _ in after] == ["bind_service", "bind_service",
+                                          "databus_callback", "databus_callback",
+                                          "onAgentFound"],
+          "après onDisconnected : connect_callback et switchStatus oubliés "
+          "(plus rejoués)", str([name for name, _ in after]))
     try:
         events.connect_callback("onInvention", {})
         check(False, "connect_callback : événement hors liste refusé")
@@ -969,10 +1031,10 @@ async def check_http_and_events() -> None:
     check(json.loads(msg) == {"status": "service_disconnected"},
           "bind_service service_disconnected émis à l'arrêt", repr(msg))
 
-    check(len(EVENTS) == 12 and "connect_callback" in EVENTS
-          and "synergy_file_transfer_callback" in EVENTS,
+    check(len(EVENTS) == 13 and "connect_callback" in EVENTS
+          and "synergy_file_transfer_callback" in EVENTS and "input_service" in EVENTS,
           "vocabulaire dsp-event : 10 événements §2.2 + connect_callback "
-          "+ synergy_file_transfer_callback (T33)", str(len(EVENTS)))
+          "+ synergy_file_transfer_callback (T33) + input_service (T34)", str(len(EVENTS)))
     try:
         events.emit("onInvention", {})
         check(False, "événement hors vocabulaire refusé")
