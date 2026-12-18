@@ -1,8 +1,12 @@
-"""Endpoints HTTP du socle dsp-service (les 28 endpoints de `dspipc`, CONTRATS-DSP §2.1).
+"""Endpoints HTTP du socle dsp-service (surface officielle 16.0.33 + CONTRATS-DSP).
 
-Relevé exhaustif : NATIFS-CONTRATS §2.2. Réponse `{status, data, msg}` : `status`
-200 attendu ; les endpoints sans effet sous Linux répondent `{status:200, data:{},
-msg:""}` et sont journalisés (CONTRATS-DSP §2.1).
+Relevé exhaustif : NATIFS-CONTRATS §2.2 + appels directs du renderer (`win16_features`
+§0). Réponse `{status, data, msg}` : HTTP 200 ; `status` = 200 (contrat) SAUF les
+endpoints historiques que le renderer/main 16.0.33 testent explicitement à `0`
+(`/get_remote_device`, `/get_feature_enable`, `/get_qr_info`,
+`/get_usb_device_list` — background.js@176238/198622, ConnectMainDialog.vue:563/955/1267).
+Les endpoints sans effet sous Linux répondent `{status:200, data:{}, msg:""}` et sont
+journalisés (CONTRATS-DSP §2.1).
 
 Alias : `GET /get_channel_local_ip` (officiel 16.0.33, background.js@138585) est
 accepté en plus du nom contractuel `/get_channel_local_ip_with_device_id`.
@@ -45,7 +49,30 @@ ENDPOINTS = (
     "cleanup_committed_backup",
     "prepare_app_update",
     "commit_app_update",
+    "request_connection",
+    "stop_connection",
+    "cancel_connection",
+    "accept_connection",
+    "discovery_query",
+    "probe_devices",
+    "enable_senseless_discovery",
+    "get_qr_info",
+    "get_usb_device_list",
+    "check_local_network_permission",
+    "update_senseless_toggle_status",
+    "statistics_record_raw",
+    "logout",
+    "login_and_get_user_info",
 )
+
+ZERO_STATUS_ENDPOINTS = frozenset({
+    "get_remote_device",
+    "get_feature_enable",
+    "get_qr_info",
+    "get_usb_device_list",
+    "logout",
+    "login_and_get_user_info",
+})
 
 ALIASES = {"get_channel_local_ip": "get_channel_local_ip_with_device_id"}
 ROUTES = {name: "ANY" for name in ENDPOINTS}
@@ -65,7 +92,8 @@ class DspRoutes:
 
     async def __call__(self, request: Request) -> dict:
         status, data, message = await self.dispatch(request)
-        return {"status": status, "data": data, "msg": message}
+        return {"status": status, "data": data, "msg": message,
+                "http_status": 200 if status == 0 else status}
 
     async def dispatch(self, request: Request) -> tuple[int, Any, str]:
         if request.method not in ALLOWED_METHODS:
@@ -80,7 +108,8 @@ class DspRoutes:
                 result = await result
         except HttpError as exc:
             return exc.status, {}, exc.message
-        return 200, ({} if result is None else result), ""
+        status = 0 if name in ZERO_STATUS_ENDPOINTS else 200
+        return status, ({} if result is None else result), ""
 
     # --- socle / device ----------------------------------------------------
     def route_init(self, params):
@@ -112,6 +141,48 @@ class DspRoutes:
         return self.service.publish_message_to_device(_dict(params))
 
     # --- divers ------------------------------------------------------------
+    def route_request_connection(self, params):
+        return self.service.request_connection(_dict(params))
+
+    def route_stop_connection(self, params):
+        return self.service.stop_connection(_dict(params))
+
+    def route_cancel_connection(self, params):
+        return self.service.cancel_connection(_dict(params))
+
+    def route_accept_connection(self, params):
+        return self.service.accept_connection(_dict(params))
+
+    def route_discovery_query(self, params):
+        return self.service.discovery_query(_dict(params))
+
+    def route_probe_devices(self, params):
+        return self.service.probe_devices(params)
+
+    def route_enable_senseless_discovery(self, params):
+        return self.service.enable_senseless_discovery(_dict(params))
+
+    def route_get_qr_info(self, params=None):
+        return self.service.qr_info_data()
+
+    def route_get_usb_device_list(self, params=None):
+        return self.service.usb_device_list()
+
+    def route_check_local_network_permission(self, params=None):
+        return self.service.check_local_network_permission()
+
+    def route_update_senseless_toggle_status(self, params):
+        return self.service.update_senseless_toggle_status(_dict(params))
+
+    def route_statistics_record_raw(self, params):
+        return self.service.statistics_record_raw(params)
+
+    def route_logout(self, params=None):
+        return self.service.logout()
+
+    def route_login_and_get_user_info(self, params):
+        return self.service.login_and_get_user_info(_dict(params))
+
     def route_get_channel_local_ip_with_device_id(self, params):
         return self.service.channel_local_ip_data(_dict(params))
 

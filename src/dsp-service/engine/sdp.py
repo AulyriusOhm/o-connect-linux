@@ -279,21 +279,27 @@ class SdpResponder:
         except OSError:
             pass
 
+    def announce_multicast(self) -> bool:
+        """Émet un ANNOUNCE sur le groupe multicast SDP (advert PC)."""
+        sock = self._udp_sock
+        if sock is None:
+            return False
+        try:
+            self._select_multicast_iface(sock)
+            sock.sendto(self.announce(), (self._udp_group, self._udp_port))
+        except OSError as exc:
+            self.log(f"SDP ANNOUNCE multicast échoué : {exc!r}")
+            return False
+        self.log(f"SDP ANNOUNCE multicast envoyé à {self._udp_group}:{self._udp_port}")
+        return True
+
     async def _publish_loop(self, interval: float) -> None:
-        payload = self.announce()
         while True:
             try:
-                sock = self._udp_sock
-                if sock is not None:
-                    self._select_multicast_iface(sock)
-                    sock.sendto(payload, (self._udp_group, self._udp_port))
-                    self.log(f"SDP ANNOUNCE multicast envoyé à {self._udp_group}:{self._udp_port}")
+                self.announce_multicast()
                 await asyncio.sleep(interval)
             except asyncio.CancelledError:
                 return
-            except OSError as exc:
-                self.log(f"SDP ANNOUNCE multicast échoué : {exc!r}")
-                await asyncio.sleep(interval)
 
     def _notify_query(self, ip: str) -> None:
         if self.on_query is None:

@@ -2,9 +2,9 @@
 
     cd src/dsp-service && python3 selftest.py
 
-(a) HTTP sur socket Unix : les 28 endpoints `dspipc` de CONTRATS-DSP §2.1, en GET
-    `?scope=1&params=<base64(JSON)>` (y compris les `}}` parasites de l'officiel) et
-    en POST JSON, avec un moteur factice injecté ;
+(a) HTTP sur socket Unix : les 40 endpoints `dspipc` (CONTRATS-DSP §2.1 + surface
+    officielle 16.0.33), en GET `?scope=1&params=<base64(JSON)>` (y compris les `}}`
+    parasites de l'officiel) et en POST JSON, avec un moteur factice injecté ;
 (b) flux d'événements `/tmp/oplus-dsp-event` : `{event, msg}` avec `msg` en chaîne
     (double encodage), vocabulaire officiel (§2.2), `child_process_callback` au
     format `{event:"OnChildProcessExit", data:{status,pid}}` ;
@@ -26,6 +26,8 @@ import json
 import logging
 import os
 import sys
+import time
+import urllib.parse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
@@ -55,6 +57,11 @@ EXPECTED_ENDPOINTS = {
     "auto_upload_log_feedback", "statistics_setting", "statistics_record",
     "file_transfer_status", "set_websocket_status", "cleanup_committed_backup",
     "prepare_app_update", "commit_app_update",
+    "request_connection", "stop_connection", "cancel_connection",
+    "accept_connection", "discovery_query", "probe_devices",
+    "enable_senseless_discovery", "get_qr_info", "get_usb_device_list",
+    "check_local_network_permission", "update_senseless_toggle_status",
+    "statistics_record_raw", "logout", "login_and_get_user_info",
 }
 
 RESULTS: list[tuple[bool, str, str]] = []
@@ -103,6 +110,14 @@ class FakeEngine:
         self.published: list[tuple] = []
         self.started = False
         self.stopped = False
+        self.connection_requests: list[dict] = []
+        self.disconnect_calls: list = []
+        self.discovery_calls: list = []
+        self.probe_calls: list = []
+        self.senseless_calls: list = []
+        self.toggle_calls: list = []
+        self.disconnect_closes = True
+        self.disconnect_data: dict = {}
 
     async def start(self) -> None:
         self.started = True
@@ -119,6 +134,35 @@ class FakeEngine:
 
     def remote_devices(self) -> list[dict]:
         return list(self.remotes)
+
+    async def request_connection(self, params: dict) -> dict:
+        self.connection_requests.append(dict(params))
+        return {"pending": True}
+
+    def disconnect(self, device_id=None) -> int:
+        self.disconnect_calls.append(device_id)
+        if not self.disconnect_closes:
+            return 0
+        data = dict(self.disconnect_data or {"device_id": device_id or ""})
+        self.emit("connect", {"event": "onDisconnected", "data": data})
+        self.emit("agent_lost", {"deviceId": data.get("device_id") or device_id or ""})
+        return 1
+
+    async def discovery_query(self, interval) -> dict:
+        self.discovery_calls.append(interval)
+        return {"discovering": bool(interval)}
+
+    async def probe_devices(self, devices) -> int:
+        self.probe_calls.append(devices)
+        return len(devices)
+
+    def enable_senseless_discovery(self, enable: bool) -> bool:
+        self.senseless_calls.append(enable)
+        return bool(enable)
+
+    def update_senseless_toggle_status(self, value) -> int:
+        self.toggle_calls.append(value)
+        return value
 
     def emit(self, event: str, body: dict) -> None:
         if self.on_event is not None:
@@ -206,10 +250,11 @@ async def check_http_and_events() -> None:
                           log=lambda message: None)
     await http.start()
 
-    check(set(ROUTES) == EXPECTED_ENDPOINTS == EXPECTED_ENDPOINTS,
-          "28 endpoints relevés dans CONTRATS-DSP §2.1", f"{len(ROUTES)} routes")
-    check(len(ENDPOINTS) == 28 and set(ENDPOINTS) == EXPECTED_ENDPOINTS,
-          "ENDPOINTS == les 28 endpoints contractuels")
+    check(set(ROUTES) == EXPECTED_ENDPOINTS,
+          "42 endpoints : CONTRATS-DSP §2.1 + surface officielle 16.0.33",
+          f"{len(ROUTES)} routes")
+    check(len(ENDPOINTS) == 42 and set(ENDPOINTS) == EXPECTED_ENDPOINTS,
+          "ENDPOINTS == les 42 endpoints (contrat + appels renderer/main)")
     check(ALIASES == {"get_channel_local_ip": "get_channel_local_ip_with_device_id"},
           "alias officiel 16.0.33 /get_channel_local_ip accepté")
     check(os.path.exists(IPC_PATH), "socket Unix IPC créée", IPC_PATH)
@@ -274,8 +319,10 @@ async def check_http_and_events() -> None:
           "getRegionInfo : client_device_id/local_device_id/local_device_name présents")
 
     status, reply = await client.request("/get_remote_device?scope=1&params=")
-    check(status == 200 and json.loads(reply["data"]) == {},
-          "/get_remote_device sans téléphone -> data '{}'", reply["data"])
+    check(status == 200 and reply["status"] == 0
+          and json.loads(reply["data"]) == {},
+          "/get_remote_device sans téléphone -> HTTP 200, status 0, data '{}'",
+          json.dumps(reply)[:120])
 
     # --- /get_channel_local_ip(_with_device_id) ---------------------------
     status, reply = await client.request(
@@ -292,10 +339,11 @@ async def check_http_and_events() -> None:
     status, reply = await client.request(
         "/get_feature_enable?scope=9&params=" + params_of({"feature_id_list": [1, 2]}))
     features = json.loads(reply["data"])
-    check(status == 200 and features == [
+    check(status == 200 and reply["status"] == 0 and features == [
         {"feature_id": 1, "is_enable": True},
         {"feature_id": 2, "is_enable": False}],
-        "/get_feature_enable [1,2] -> p2p oui, usb non", reply["data"])
+        "/get_feature_enable [1,2] -> HTTP 200, status 0, p2p oui/usb non",
+        json.dumps(reply)[:160])
 
     # --- /register_app + accusé -------------------------------------------
     status, reply = await client.request(
@@ -388,8 +436,10 @@ async def check_http_and_events() -> None:
           "onAgentFound : device CONTRATS-DSP §2.3", repr(msg))
     status, reply = await client.request("/get_remote_device?scope=1&params=")
     remote = json.loads(reply["data"])
-    check(remote["deviceId"] == "phone-1" and remote["lan_ip"] == "192.168.42.16",
-          "/get_remote_device expose le device connecté (+ lan_ip)", reply["data"])
+    check(status == 200 and reply["status"] == 0
+          and remote["deviceId"] == "phone-1" and remote["lan_ip"] == "192.168.42.16",
+          "/get_remote_device expose le device connecté (+ lan_ip, status 0)",
+          json.dumps(reply)[:160])
 
     fake.emit("peer_info", {"deviceId": "phone-1", "batteryLevel": 87,
                             "batteryCharging": True})
@@ -418,8 +468,8 @@ async def check_http_and_events() -> None:
           "onAgentLost : device online=False connected=False", repr(msg))
 
     connect_data = {"device_id": "phone-1", "device_name": "Find X9",
-                    "device_type": 1, "device_address": "192.168.42.10",
-                    "is_same_account": False, "connect_type": 8,
+                    "device_type": 8, "device_address": "192.168.42.10",
+                    "is_same_account": True, "connect_type": 8,
                     "lan_ip": "192.168.42.10"}
     fake.emit("connect", {"event": "onConnected", "data": connect_data})
     msg, _ = await subscriber.expect("connect_callback")
@@ -427,7 +477,22 @@ async def check_http_and_events() -> None:
     check(connect_obj.get("event") == "onConnected"
           and connect_obj.get("data") == connect_data,
           "connect_callback onConnected : {event, data{device_id, device_name, "
-          "device_type, device_address, is_same_account, connect_type}}", repr(msg))
+          "device_type:8, device_address, lan_ip, is_same_account, connect_type}}",
+          repr(msg))
+    status, reply = await client.request("/get_remote_device?scope=1&params=")
+    remote_conn = json.loads(reply["data"])
+    check(status == 200 and reply["status"] == 0
+          and remote_conn["deviceId"] == "phone-1"
+          and remote_conn["device_name"] == "Find X9"
+          and remote_conn["device_type"] == 8
+          and remote_conn["device_address"] == "192.168.42.10"
+          and remote_conn["lan_ip"] == "192.168.42.10"
+          and remote_conn["connect_type"] == 8
+          and remote_conn["is_same_account"] is True
+          and remote_conn["connected"] is True,
+          "/get_remote_device après onConnected : device complet + status 0",
+          reply["data"])
+    fake.disconnect_data = dict(connect_data)
 
     from engine import switch_status
     status = switch_status(device_name="Find X9")
@@ -459,8 +524,9 @@ async def check_http_and_events() -> None:
     except ValueError:
         check(True, "connect_callback : événement hors liste refusé")
     status, reply = await client.request("/get_remote_device?scope=1&params=")
-    check(json.loads(reply["data"]) == {},
-          "/get_remote_device après agent_lost -> {}")
+    check(status == 200 and reply["status"] == 0
+          and json.loads(reply["data"]) == {},
+          "/get_remote_device après onDisconnected -> {} (status 0)")
 
     # --- endpoints réels restants -----------------------------------------
     section("(c) endpoints réels et no-ops journalisés")
@@ -556,6 +622,225 @@ async def check_http_and_events() -> None:
         "/kill_child_process?scope=1&params=" + params_of({"pid": 999999}))
     check(status == 200 and reply["data"] == {"killed": False},
           "/kill_child_process pid inconnu -> {killed:False}")
+
+    # --- surface IPC officielle 16.0.33 (T24) ------------------------------
+    section("(d2) routeur 16.0.33 : connexion, découverte, QR, USB, databus")
+    status, reply = await client.request(
+        "/request_connection?scope=1&params="
+        + params_of({"connect_type": 0, "device_id": "phone-1",
+                     "device_address": "192.168.42.16", "is_same_account": True,
+                     "usb_serial": None, "device_type": 8}))
+    check(status == 200 and reply["status"] == 200 and reply["data"] == {}
+          and fake.connection_requests
+          and fake.connection_requests[-1]["device_id"] == "phone-1"
+          and fake.connection_requests[-1]["connect_type"] == 0
+          and service.connections[-1]["action"] == "request",
+          "/request_connection -> ack 200 + moteur prévenu (PC passif)")
+
+    for name, payload in (
+            ("cancel_connection", {"connect_type": 128, "device_id": "usb-1",
+                                   "usb_serial": "SERIAL1"}),
+            ("accept_connection", {"connect_type": 8, "device_id": "phone-1",
+                                   "device_address": "192.168.42.16"})):
+        status, reply = await client.request(
+            f"/{name}?scope=1&params=" + params_of(payload))
+        check(status == 200 and reply["status"] == 200 and reply["data"] == {}
+              and service.connections[-1]["action"] == name.replace("_connection", ""),
+              f"/{name} -> 200 data={{}} journalisé")
+
+    status, reply = await client.request(
+        "/discovery_query?scope=1&params=" + params_of({"is": 5}))
+    check(status == 200 and reply["data"] == {}
+          and fake.discovery_calls[-1] == 5 and service.discovery_interval == 5,
+          "/discovery_query {is:5} -> sonde SDP relancée")
+    status, reply = await client.request(
+        "/discovery_query?scope=1&params=" + params_of({"is": 0}))
+    check(status == 200 and fake.discovery_calls[-1] == 0
+          and service.discovery_interval == 0,
+          "/discovery_query {is:0} -> arrêt de la sonde SDP")
+
+    probe_list = [{"deviceId": "phone-1", "deviceName": "Find X9",
+                   "deviceType": 8, "ip": "192.168.42.16"},
+                  {"deviceId": "phone-2", "deviceName": "Pad",
+                   "deviceType": 10, "ip": "192.168.42.17"}]
+    probe_raw = base64.b64encode(urllib.parse.quote(json.dumps(
+        probe_list, separators=(",", ":")), safe="").encode()).decode()
+    status, reply = await client.request(
+        "/probe_devices?scope=1&params=" + probe_raw)
+    check(status == 200 and reply["data"] == {}
+          and fake.probe_calls[-1] == probe_list,
+          "/probe_devices (liste base64+encodeURIComponent) -> moteur prévenu",
+          repr(fake.probe_calls[-1])[:120])
+
+    status, reply = await client.request(
+        "/enable_senseless_discovery?scope=1&params=" + params_of({"enable": True}))
+    check(status == 200 and service.senseless_discovery is True
+          and fake.senseless_calls[-1] is True,
+          "/enable_senseless_discovery {enable:true} mémorisé + moteur")
+    status, reply = await client.request(
+        "/enable_senseless_discovery?scope=1&params=" + params_of({"enable": False}))
+    check(status == 200 and service.senseless_discovery is False,
+          "/enable_senseless_discovery {enable:false} mémorisé")
+
+    status, reply = await client.request(
+        "/update_senseless_toggle_status?scope=9&params="
+        + params_of({"senseless_toggle": 1}))
+    check(status == 200 and service.senseless_toggle == 1
+          and fake.toggle_calls[-1] == 1,
+          "/update_senseless_toggle_status scope=9 {senseless_toggle:1} mémorisé")
+    status, reply = await client.request(
+        "/update_senseless_toggle_status?scope=9&params="
+        + params_of({"senseless_toggle": 0}))
+    check(status == 200 and service.senseless_toggle == 0,
+          "/update_senseless_toggle_status {senseless_toggle:0}")
+
+    status, reply = await client.request("/get_qr_info?scope=1&params=")
+    qr = json.loads(reply["data"])
+    check(status == 200 and reply["status"] == 0
+          and qr["ip"] == "192.0.2.10"
+          and qr["device_id"] == "9f0928687f48"
+          and qr["device_name"] == "DeepPurple"
+          and qr["lan_connect"]["ip"] == "192.0.2.10"
+          and qr["lan_connect"]["port"] == 10152
+          and qr["lan_connect"]["device_type"] == 6,
+          "/get_qr_info : HTTP 200, status 0, data JSON lan_connect",
+          json.dumps(reply)[:180])
+
+    status, reply = await client.request(
+        "/check_local_network_permission?scope=1&params=")
+    check(status == 200 and reply["status"] == 200
+          and json.loads(reply["data"]) == {"granted": True},
+          "/check_local_network_permission -> granted (Linux)")
+
+    raw_stat = base64.b64encode(urllib.parse.quote(json.dumps(
+        {"eventID": "file_sync", "value": 1}, separators=(",", ":")),
+        safe="").encode()).decode()
+    status, reply = await client.request(
+        "/statistics_record_raw?scope=10&params=" + raw_stat)
+    check(status == 200 and reply["status"] == 200
+          and service.statistics_raw_events == 1
+          and service.statistics_raw_last.get("eventID") == "file_sync",
+          "/statistics_record_raw scope=10 (encodeURIComponent+base64) compté")
+
+    status, reply = await client.request("/logout?scope=0&params=")
+    check(status == 200 and reply["status"] == 0 and reply["data"] == {},
+          "/logout scope=0 -> HTTP 200, status 0 (plus de 404)")
+    status, reply = await client.request(
+        "/login_and_get_user_info?scope=0&params="
+        + params_of({"access_token": "", "sso_id": "", "domain": "x",
+                     "brand": "Heytap", "access_domain": ""}))
+    check(status == 200 and reply["status"] == 0
+          and json.loads(json.loads(reply["data"])) == {},
+          "/login_and_get_user_info scope=0 -> status 0, user vide",
+          repr(reply["data"]))
+
+    adb_script = "/tmp/dsp-selftest-adb.sh"
+    with open(adb_script, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\n"
+                     "printf 'List of devices attached\\n'\n"
+                     "printf 'DEMO000000000001\\tdevice product:CPH2791 "
+                     "model:CPH2791 device:OP5D2BL1 transport_id:1\\n'\n")
+    os.chmod(adb_script, 0o755)
+    slow_script = "/tmp/dsp-selftest-adb-slow.sh"
+    with open(slow_script, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\nsleep 5\n")
+    os.chmod(slow_script, 0o755)
+    os.environ["DSP_ADB_BIN"] = adb_script
+    os.environ["DSP_ADB_TIMEOUT"] = "2"
+    status, reply = await client.request("/get_usb_device_list?scope=1&params=")
+    usb_list = json.loads(reply["data"])
+    check(status == 200 and reply["status"] == 0 and len(usb_list) == 1
+          and usb_list[0]["usb_serial"] == "DEMO000000000001"
+          and usb_list[0]["device_id"] == "DEMO000000000001"
+          and usb_list[0]["device_name"] == "CPH2791"
+          and usb_list[0]["usb_link_state"] == "LogicConnected"
+          and usb_list[0]["connect_type"] == 128,
+          "/get_usb_device_list : HTTP 200, status 0, adb devices parsé",
+          reply["data"][:200])
+    os.environ["DSP_ADB_BIN"] = "/tmp/dsp-selftest-adb-absent"
+    status, reply = await client.request("/get_usb_device_list?scope=1&params=")
+    check(status == 200 and reply["status"] == 0
+          and json.loads(reply["data"]) == [],
+          "/get_usb_device_list adb absent -> [] sans erreur")
+    os.environ["DSP_ADB_BIN"] = slow_script
+    os.environ["DSP_ADB_TIMEOUT"] = "0.2"
+    started = time.monotonic()
+    status, reply = await client.request("/get_usb_device_list?scope=1&params=")
+    elapsed = time.monotonic() - started
+    check(status == 200 and reply["status"] == 0
+          and json.loads(reply["data"]) == [] and elapsed < 1.5,
+          "/get_usb_device_list adb bloqué -> timeout non bloquant",
+          f"{elapsed:.2f}s")
+    os.environ.pop("DSP_ADB_BIN", None)
+    os.environ.pop("DSP_ADB_TIMEOUT", None)
+
+    fake.disconnect_closes = True
+    status, reply = await client.request(
+        "/stop_connection?scope=1&params="
+        + params_of({"connect_type": 0, "device_id": "phone-1",
+                     "add_blacklist": 0, "is_sticky": 0}))
+    check(status == 200 and reply["status"] == 200 and reply["data"] == {},
+          "/stop_connection -> HTTP 200, status 200 (renderer home:1866)")
+    msg, _ = await subscriber.expect("connect_callback")
+    disc = json.loads(msg)
+    check(disc.get("event") == "onDisconnected"
+          and disc["data"]["device_id"] == "phone-1"
+          and fake.disconnect_calls[-1] == "phone-1"
+          and service.connections[-1]["action"] == "stop",
+          "/stop_connection : moteur disconnect + connect_callback onDisconnected",
+          repr(msg)[:180])
+    msg, _ = await subscriber.expect("onAgentLost")
+    check(json.loads(msg).get("deviceId") == "phone-1",
+          "/stop_connection : device list mise à jour (onAgentLost)")
+
+    fake.emit("connect", {"event": "onConnected", "data": {
+        "device_id": "phone-2", "device_name": "Find X9 Pro", "device_type": 8,
+        "device_address": "192.168.42.11", "is_same_account": False,
+        "connect_type": 8, "lan_ip": "192.168.42.11"}})
+    msg, _ = await subscriber.expect("connect_callback")
+    check(json.loads(msg).get("event") == "onConnected",
+          "onConnected phone-2 enregistré dans le modèle")
+    fake.disconnect_closes = False
+    status, reply = await client.request(
+        "/stop_connection?scope=1&params="
+        + params_of({"connect_type": 0, "device_id": "phone-2",
+                     "add_blacklist": 1, "is_sticky": 0}))
+    check(status == 200 and fake.disconnect_calls[-1] == "phone-2",
+          "/stop_connection sans session active -> moteur appelé malgré tout")
+    msg, _ = await subscriber.expect("connect_callback")
+    check(json.loads(msg).get("event") == "onDisconnected"
+          and json.loads(msg)["data"]["device_id"] == "phone-2",
+          "/stop_connection : fallback onDisconnected depuis le modèle device")
+    msg, _ = await subscriber.expect("onAgentLost")
+    check(json.loads(msg).get("deviceId") == "phone-2",
+          "/stop_connection : fallback device list (onAgentLost)")
+    status, reply = await client.request("/get_remote_device?scope=1&params=")
+    check(reply["status"] == 0 and json.loads(reply["data"]) == {},
+          "/get_remote_device vide après /stop_connection")
+
+    topic_pc = "Oplus_PcConnect"
+    for endpoint in ("create_publisher", "create_subscribe"):
+        status, reply = await client.request(
+            f"/{endpoint}?scope=1&params="
+            + params_of({"app_id": app_id, "topic_name": topic_pc, "topic_tag": 0}))
+        check(status == 200 and reply["data"] == {},
+              f"/{endpoint} {topic_pc} -> 200")
+    payload_pc = {"key": "pc_info", "value": "hello"}
+    msg_pc = json.dumps(payload_pc, separators=(",", ":"))
+    status, reply = await client.request(
+        "/publish_message?scope=1&params="
+        + params_of({"app_id": app_id, "topic_tag": 0,
+                     "topic_name": topic_pc, "msg": msg_pc}))
+    check(status == 200 and reply["data"] == {"recipients": 3, "subscribers": 1}
+          and fake.published[-1] == (topic_pc, payload_pc, None),
+          "/publish_message Oplus_PcConnect -> moteur + abonné local",
+          json.dumps(reply["data"]))
+    msg, _ = await subscriber.expect("databus_callback")
+    inner = json.loads(msg)
+    check(inner.get("event") == "on_topic_received"
+          and inner.get("topic_name") == topic_pc
+          and inner.get("topic_message") == msg_pc,
+          "databus_callback Oplus_PcConnect on_topic_received", repr(msg)[:160])
 
     # --- erreurs -----------------------------------------------------------
     section("(e) erreurs")

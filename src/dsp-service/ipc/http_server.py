@@ -176,14 +176,16 @@ class UnixHttpServer:
                 try:
                     method, target, body, keep_alive = await self._read_request(reader)
                 except HttpError as exc:
-                    self._respond(writer, exc.status, {}, exc.message, keep_alive=False)
+                    self._respond(writer, exc.status, exc.status, {}, exc.message,
+                                  keep_alive=False)
                     await writer.drain()
                     return
                 if method is None:
                     return
-                status, data, message = await self._serve(method, target, body)
+                http_status, status, data, message = await self._serve(
+                    method, target, body)
                 self.requests += 1
-                self._respond(writer, status, data, message, keep_alive)
+                self._respond(writer, http_status, status, data, message, keep_alive)
                 await writer.drain()
                 if not keep_alive:
                     return
@@ -196,28 +198,29 @@ class UnixHttpServer:
                 pass
 
     async def _serve(self, method: str, target: str,
-                     body: bytes) -> tuple[int, Any, str]:
+                     body: bytes) -> tuple[int, int, Any, str]:
         try:
             request = parse_target(method, target, body)
         except HttpError as exc:
             self.log(f"IPC {method} {target[:80]} -> {exc.status} {exc.message}")
-            return exc.status, {}, exc.message
+            return exc.status, exc.status, {}, exc.message
         try:
             reply = self.handler(request)
             if inspect.isawaitable(reply):
                 reply = await reply
         except HttpError as exc:
             self.log(f"IPC {method} {request.path} -> {exc.status} {exc.message}")
-            return exc.status, {}, exc.message
+            return exc.status, exc.status, {}, exc.message
         except Exception as exc:                              # noqa: BLE001
             self.log(f"IPC {method} {request.path} -> 500 {exc!r}")
-            return 500, {}, repr(exc)
+            return 500, 500, {}, repr(exc)
         status = int(reply.get("status", 200))
+        http_status = int(reply.get("http_status") or (status if status >= 100 else 200))
         data = reply.get("data")
         if data is None:
             data = {}
         self.log(f"IPC {method} {request.path} -> {status}")
-        return status, data, reply.get("msg") or ""
+        return http_status, status, data, reply.get("msg") or ""
 
     async def _read_request(self, reader: asyncio.StreamReader):
         head = await reader.readuntil(b"\r\n\r\n")
@@ -240,11 +243,11 @@ class UnixHttpServer:
         keep_alive = headers.get("connection", "").lower() != "close"
         return method, target, body, keep_alive
 
-    def _respond(self, writer: asyncio.StreamWriter, status: int, data: Any,
-                 message: str, keep_alive: bool) -> None:
+    def _respond(self, writer: asyncio.StreamWriter, http_status: int,
+                 status: int, data: Any, message: str, keep_alive: bool) -> None:
         payload = json.dumps({"status": status, "data": data, "msg": message},
                              separators=(",", ":")).encode("utf-8")
-        head = (f"HTTP/1.1 {status} {STATUS_TEXT.get(status, 'Unknown')}\r\n"
+        head = (f"HTTP/1.1 {http_status} {STATUS_TEXT.get(http_status, 'Unknown')}\r\n"
                 f"Content-Type: application/json\r\n"
                 f"Content-Length: {len(payload)}\r\n"
                 f"Connection: {'keep-alive' if keep_alive else 'close'}\r\n\r\n")

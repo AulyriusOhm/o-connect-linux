@@ -47,7 +47,7 @@ TOPIC_CAST_MATERIAL = "Oplus_HeySynergy_PadConnect_CastMaterial"
 
 SUBSCRIBE = (TOPIC_NOTIFY_IN, TOPIC_PC, TOPIC_MAC, TOPIC_MATERIAL,
              TOPIC_PC_ONE_SPACE, TOPIC_CAST_MATERIAL, TOPIC_PAD, TOPIC_CAST)
-PUBLISH = (TOPIC_NOTIFY_OUT, TOPIC_LINKER, TOPIC_CAST)
+PUBLISH = (TOPIC_NOTIFY_OUT, TOPIC_LINKER, TOPIC_MAC, TOPIC_PC, TOPIC_CAST)
 
 HB_DATA_SYNC = {
     "data_sync_msg_encrypt": False,
@@ -351,6 +351,21 @@ class EpiServer:
         finally:
             self._close_session(session)
 
+    def close_sessions(self, device_id: Optional[str] = None,
+                       ip: Optional[str] = None) -> int:
+        """Ferme les sessions EPI ciblées (toutes si aucun filtre)."""
+        target = (device_id or "").strip().upper()
+        closed = 0
+        for session in list(self.sessions):
+            if target and target not in ((session.device_id or "").upper(),
+                                         (session.peer_id or "").upper()):
+                continue
+            if ip and session.peer_ip != ip:
+                continue
+            self._close_session(session)
+            closed += 1
+        return closed
+
     def _close_session(self, session: EpiSession) -> None:
         if session.closed:
             return
@@ -358,6 +373,9 @@ class EpiServer:
         self.sessions.discard(session)
         if session.hb_task is not None:
             session.hb_task.cancel()
+        cast_task = getattr(session.cast, "cast_task", None)
+        if cast_task is not None and not cast_task.done():
+            cast_task.cancel()
         try:
             session.writer.close()
         except Exception:  # noqa: BLE001

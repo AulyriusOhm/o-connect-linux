@@ -139,6 +139,7 @@ class DspEngine:
         self.device_id = _norm_device_id(device_id)
         self.device_name = device_name or "DeepPurple"
         self.device_type = int(device_type)
+        self.phone_device_type = int(os.environ.get("DSP_PHONE_DEVICE_TYPE", "8"))
         self.local_ip = local_ip
         self.identity_path = identity_path
         self.log = log
@@ -156,6 +157,10 @@ class DspEngine:
 
         self._devices: dict[str, dict] = {}
         self._announce_task: Optional[asyncio.Task] = None
+        self._discovery_task: Optional[asyncio.Task] = None
+        self.senseless_discovery = False
+        self.senseless_toggle = 0
+        self.last_connection_request: dict = {}
         self._started = False
 
         self._scp = scp.ScpResponder(
@@ -213,6 +218,9 @@ class DspEngine:
         if self._announce_task is not None:
             self._announce_task.cancel()
             self._announce_task = None
+        if self._discovery_task is not None:
+            self._discovery_task.cancel()
+            self._discovery_task = None
         if self._wfd_sink_proc is not None and self._wfd_sink_proc.poll() is None:
             self._wfd_sink_proc.terminate()
             try:
@@ -250,8 +258,15 @@ class DspEngine:
         self.log(f"[wfd] récepteur lancé pid={self._wfd_sink_proc.pid} : "
                  f"{' '.join(argv[1:])}")
 
+    @staticmethod
+    def _announce_port() -> int:
+        try:
+            return int(os.environ.get("DSP_ANNOUNCE_PORT", "10150"))
+        except ValueError:
+            return 10150
+
     async def _announce_loop(self, targets: list[str]) -> None:
-        port = int(os.environ.get("DSP_ANNOUNCE_PORT", "10150"))
+        port = self._announce_port()
         interval = float(os.environ.get("DSP_ANNOUNCE_INTERVAL", "20"))
         try:
             while True:
@@ -260,6 +275,184 @@ class DspEngine:
                 await asyncio.sleep(interval)
         except asyncio.CancelledError:
             return
+
+    async def _announce_discovery_once(self) -> int:
+        sent = 1 if self._sdp.announce_multicast() else 0
+        targets = [t.strip().split(":")[0]
+                   for t in os.environ.get("DSP_ANNOUNCE_TARGETS", "").split(",")
+                   if t.strip()]
+        for device in list(self._devices.values()):
+            ip = str(device.get("ip") or "").split(":")[0]
+            if ip and ip not in targets:
+                targets.append(ip)
+        port = self._announce_port()
+        for ip in targets:
+            if await self._sdp.announce_once(ip, port):
+                sent += 1
+        return sent
+
+    async def _discovery_loop(self, interval: int) -> None:
+        try:
+            while True:
+                await self._announce_discovery_once()
+                await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            return
+
+    async def discovery_query(self, interval) -> dict:
+        """`/discovery_query {is}` : `is > 0` relance les ANNOUNCE SDP, `0` arrête."""
+        if self._discovery_task is not None:
+            self._discovery_task.cancel()
+            self._discovery_task = None
+        try:
+            seconds = int(interval)
+        except (TypeError, ValueError):
+            seconds = 0
+        if seconds <= 0:
+            self.log("discovery_query: arrêt de la sonde SDP")
+            return {"discovering": False}
+        self._discovery_task = asyncio.ensure_future(
+            self._discovery_loop(max(1, seconds)))
+        self.log(f"discovery_query: sonde SDP/ANNOUNCE relancée (intervalle {seconds} s)")
+        return {"discovering": True, "interval": max(1, seconds)}
+
+    def enable_senseless_discovery(self, enable: bool) -> bool:
+        self.senseless_discovery = bool(enable)
+        self.log(f"enable_senseless_discovery: {self.senseless_discovery}")
+        return self.senseless_discovery
+
+    def update_senseless_toggle_status(self, value) -> int:
+        try:
+            self.senseless_toggle = 1 if int(value) else 0
+        except (TypeError, ValueError):
+            self.senseless_toggle = 1 if value else 0
+        self.log(f"update_senseless_toggle_status: {self.senseless_toggle}")
+        return self.senseless_toggle
+
+    async def probe_devices(self, devices) -> int:
+        """`/probe_devices [device]` : ANNOUNCE SDP ciblé vers chaque IP connue."""
+        if isinstance(devices, dict):
+            devices = devices.get("devices") if isinstance(
+                devices.get("devices"), list) else [devices]
+        if not isinstance(devices, list):
+            devices = []
+        port = self._announce_port()
+        ips = []
+        for entry in devices:
+            if isinstance(entry, str):
+                ip = entry.split(":")[0]
+            elif isinstance(entry, dict):
+                raw = (entry.get("ip") or entry.get("deviceIp")
+                       or entry.get("connect_address")
+                       or entry.get("device_address") or "")
+                ip = str(raw).split(":")[0]
+            else:
+                continue
+            if ip and ip not in ips:
+                ips.append(ip)
+        if not ips:
+            return 0
+        results = await asyncio.gather(
+            *(self._sdp.announce_once(ip, port) for ip in ips),
+            return_exceptions=True)
+        sent = 0
+        for ip, result in zip(ips, results):
+            ok = result is True
+            self.log(f"probe_devices: ANNOUNCE SDP vers {ip}:{port} "
+                     f"-> {'envoyé' if ok else 'échec'}")
+            if ok:
+                sent += 1
+        return sent
+
+    async def request_connection(self, params: dict) -> dict:
+        """`/request_connection` : le PC ne peut pas initier SCP (téléphone client).
+
+        On relance une sonde SDP/ANNOUNCE si l'adresse est connue et on mémorise
+        la demande ; la connexion reste déclenchée par le téléphone.
+        """
+        params = dict(params or {})
+        self.last_connection_request = params
+        device_id = str(params.get("device_id") or "").strip().upper()
+        address = str(params.get("device_address") or params.get("ip") or "")
+        ip = address.split(":")[0]
+        if ip:
+            port = self._announce_port()
+            try:
+                await asyncio.wait_for(self._sdp.announce_once(ip, port), 0.5)
+            except asyncio.TimeoutError:
+                pass
+        self.log(f"request_connection device={device_id or '?'} "
+                 f"connect_type={params.get('connect_type')!r} : "
+                 f"PC passif (le téléphone initie SCP/EPI)")
+        return {"device_id": device_id, "pending": True}
+
+    def _find_device_entry(self, target: str):
+        target = (target or "").strip().upper()
+        if not target:
+            return None, None
+        if target in self._devices:
+            return target, self._devices[target]
+        for key, device in self._devices.items():
+            if str(device.get("deviceId") or "").upper() == target:
+                return key, device
+        return None, None
+
+    def _connect_data_from_device(self, device: dict) -> dict:
+        did = str(device.get("deviceId") or "").upper()
+        address = str(device.get("device_address") or device.get("ip") or "")
+        return {
+            "device_id": did,
+            "device_name": str(device.get("deviceName") or ""),
+            "device_type": int(device.get("deviceType") or self.phone_device_type),
+            "device_address": address,
+            "is_same_account": bool(device.get("isSameAccount", False)),
+            "connect_type": int(device.get("connect_type") or
+                                os.environ.get("DSP_CONNECT_TYPE", "8")),
+            "lan_ip": str(device.get("lan_ip") or address),
+        }
+
+    def disconnect(self, device_id: Optional[str] = None) -> int:
+        """`/stop_connection` : ferme les sessions SCP/EPI et émet onDisconnected."""
+        target = (device_id or "").strip().upper()
+        sessions = []
+        ips = set()
+        for session in list(self._epi.sessions):
+            ident = (session.device_id or session.peer_id or "").upper()
+            if target and target != ident:
+                continue
+            sessions.append(session)
+            ips.add(session.peer_ip)
+        notified = any(session.connect_data is not None for session in sessions)
+        closed = self._epi.close_sessions(device_id=target or None)
+        if target:
+            if not ips:
+                _key, device = self._find_device_entry(target)
+                if device and device.get("ip"):
+                    ips.add(str(device["ip"]).split(":")[0])
+            for ip in ips:
+                closed += self._scp.close_sessions(ip=ip)
+        else:
+            closed += self._scp.close_sessions()
+        if not notified:
+            if target:
+                key, device = self._find_device_entry(target)
+            else:
+                key, device = None, None
+                for other_key, other in list(self._devices.items()):
+                    if other.get("connected"):
+                        key, device = other_key, other
+                        break
+            if device is not None and (device.get("connected") or device.get("online")):
+                did = str(device.get("deviceId") or target or "")
+                data = self._connect_data_from_device(device)
+                offline = {**device, "connected": False, "online": False}
+                self._devices.pop(key if key is not None else did, None)
+                self._emit("connect", {"event": "onDisconnected", "data": data})
+                self._emit("peer_info", self._copy_device(offline))
+                self._emit("agent_lost", {"deviceId": did})
+                closed = max(closed, 1)
+        self.log(f"disconnect device={target or 'tous'} : {closed} session(s)/device(s)")
+        return closed
 
     # -------------------------------------------------------------- databus
     async def publish(self, topic: str, payload, device_id: Optional[str] = None) -> int:
@@ -353,7 +546,7 @@ class DspEngine:
             existing = {
                 "deviceId": did,
                 "deviceName": "",
-                "deviceType": int(os.environ.get("DSP_PHONE_DEVICE_TYPE", "8")),
+                "deviceType": self.phone_device_type,
                 "ip": ip or "",
                 "deviceIp": ip or "",
                 "isSameAccount": True,
@@ -448,16 +641,32 @@ class DspEngine:
         device = self._touch_device(session.peer_ip, device_id=did or None,
                                     name=session.device_name or None,
                                     connected=True) or {}
+        device_type = self.phone_device_type
+        is_same_account = os.environ.get("DSP_SAME_ACCOUNT", "0") != "0"
+        connect_type = int(os.environ.get("DSP_CONNECT_TYPE", "8"))
         data = {
             "device_id": did,
             "device_name": session.device_name or device.get("deviceName") or "",
-            "device_type": int(device.get("deviceType")
-                               or os.environ.get("DSP_PHONE_DEVICE_TYPE", "8")),
+            "device_type": device_type,
             "device_address": session.peer_ip,
-            "is_same_account": os.environ.get("DSP_SAME_ACCOUNT", "0") != "0",
-            "connect_type": int(os.environ.get("DSP_CONNECT_TYPE", "8")),
+            "is_same_account": is_same_account,
+            "connect_type": connect_type,
             "lan_ip": session.peer_ip,
         }
+        if device:
+            device.update({
+                "deviceId": did or device.get("deviceId") or "",
+                "deviceName": data["device_name"],
+                "deviceType": device_type,
+                "ip": session.peer_ip,
+                "deviceIp": session.peer_ip,
+                "device_address": session.peer_ip,
+                "lan_ip": session.peer_ip,
+                "isSameAccount": is_same_account,
+                "connect_type": connect_type,
+                "connected": True,
+                "online": True,
+            })
         session.connect_data = data
         self._emit("connect", {"event": "onConnected", "data": data})
         self._emit_switch_status(session)

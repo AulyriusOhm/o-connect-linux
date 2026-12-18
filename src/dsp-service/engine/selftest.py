@@ -957,8 +957,9 @@ async def run() -> int:
     sub_topics = [t.get("dbs_topic_name") for t in sync.get("sub", [])]
     pub_topics = [t.get("dbs_topic_name") for t in sync.get("pub", [])]
     check(ok_sync and "Oplus_Cast" in sub_topics and "Oplus_Cast" in pub_topics
-          and "Oplus_MacConnect" in sub_topics,
-          "topic sync du PC (sub/pub incluent Oplus_Cast, Oplus_MacConnect)")
+          and "Oplus_MacConnect" in sub_topics and "Oplus_MacConnect" in pub_topics
+          and "Oplus_PcConnect" in sub_topics and "Oplus_PcConnect" in pub_topics,
+          "topic sync du PC (sub/pub incluent Oplus_Cast, Oplus_MacConnect, Oplus_PcConnect)")
     check(len(events) >= 1 and any(e == "agent_found" for e, _ in events),
           "événement agent_found émis (SCP SYNC_SECURE)",
           str([e for e, _ in events]))
@@ -1133,9 +1134,13 @@ async def run() -> int:
         check(target.get("connected") is True and target.get("ip") == "127.0.0.1"
               and target.get("deviceName") == "CPH2791"
               and target.get("deviceType") == 8
+              and target.get("device_address") == "127.0.0.1"
+              and target.get("lan_ip") == "127.0.0.1"
+              and target.get("connect_type") == 8
+              and target.get("isSameAccount") in (True, False)
               and target["abilityInfo"].get("PhoneModel") == "CPH2791"
               and target["abilityInfo"].get("Resolution") == "1272*2772",
-              "objet device : id/nom/ip/connecté/deviceType=8/abilityInfo",
+              "objet device : id/nom/ip/connecté/deviceType=8/connect_type/lan_ip/abilityInfo",
               json.dumps(target))
     check(any(name == "peer_info" for name, _ in events),
           "événement peer_info émis")
@@ -1184,11 +1189,12 @@ async def run() -> int:
     os.environ["CAST_MIRAGE_COMPONENT"] = "com.test.app"
     os.environ["CAST_EXTRA_POST_DELAY"] = "0.05"
     logs2: list[str] = []
+    events2: list[tuple[str, dict]] = []
     engine2 = DspEngine(device_id=ENGINE_ID, device_name="DeepPurple",
                         device_type=6, local_ip="127.0.0.1",
                         identity_path=identity_path,
                         log=logs2.append,
-                        on_event=lambda e, b: None)
+                        on_event=lambda e, b: events2.append((e, b)))
     await engine2.start()
     phone2 = FakePhone(device_id="B2C3D4E5F607", name="CPH2791", has_conflict=True)
     info2 = await phone2.scp_handshake(engine2.ports["scp"])
@@ -1225,6 +1231,107 @@ async def run() -> int:
     check(by2["mirage_start"][0]["msg"].get("msg_cmd") == "mirage_start"
           and by2["mirage_start"][0]["key"] == "mirage_start",
           "mirage_start : clé de premier rang (dispatch 6)")
+
+    section("découverte SDP à la demande : probe_devices / discovery_query")
+    rem2 = engine2.remote_devices()
+    dev2 = next((d for d in rem2 if d.get("deviceId") == "B2C3D4E5F607"), None)
+    check(dev2 is not None and dev2.get("deviceType") == 8
+          and dev2.get("device_address") == "127.0.0.1"
+          and dev2.get("lan_ip") == "127.0.0.1"
+          and dev2.get("connect_type") == 8,
+          "device connecté : device_type=8, device_address/lan_ip/connect_type",
+          json.dumps(dev2)[:180])
+    conn2 = [(b.get("data") or {}) for n, b in events2
+             if n == "connect" and b.get("event") == "onConnected"]
+    check(bool(conn2) and conn2[0].get("device_type") == 8
+          and conn2[0].get("device_address") == "127.0.0.1"
+          and conn2[0].get("lan_ip") == "127.0.0.1"
+          and conn2[0].get("connect_type") == 8,
+          "onConnected (2e moteur) : device_type 8/device_address/lan_ip/connect_type",
+          json.dumps(conn2[:1]))
+
+    received: list[bytes] = []
+
+    async def _sdp_sink(reader, writer):
+        try:
+            received.append(await asyncio.wait_for(reader.read(4096), 2))
+        finally:
+            writer.close()
+
+    sink_server = await asyncio.start_server(_sdp_sink, "127.0.0.1", 0)
+    sink_port = sink_server.sockets[0].getsockname()[1]
+    old_announce_port = os.environ.get("DSP_ANNOUNCE_PORT")
+    os.environ["DSP_ANNOUNCE_PORT"] = str(sink_port)
+    sent = await engine2.probe_devices([{"ip": "127.0.0.1", "deviceName": "x"}])
+    got_probe = await wait_for(lambda: len(received) >= 1, 2)
+    check(sent == 1 and got_probe
+          and received[0].startswith(b"ANNOUNCE * HTTP/1.1")
+          and f"PDID: {ENGINE_ID}".encode() in received[0]
+          and b"DT: 6" in received[0],
+          "probe_devices : ANNOUNCE SDP ciblé vers l'IP connue",
+          str(received[:1])[:120])
+    check(await engine2.probe_devices([]) == 0,
+          "probe_devices liste vide -> 0")
+    if old_announce_port is None:
+        os.environ.pop("DSP_ANNOUNCE_PORT", None)
+    else:
+        os.environ["DSP_ANNOUNCE_PORT"] = old_announce_port
+    sink_server.close()
+    await sink_server.wait_closed()
+
+    orig_mcast = engine2._sdp.announce_multicast
+    orig_once = engine2._sdp.announce_once
+    mcast_calls = {"n": 0}
+
+    def _fake_mcast() -> bool:
+        mcast_calls["n"] += 1
+        return True
+
+    async def _fake_once(host, port=10150) -> bool:
+        return False
+
+    engine2._sdp.announce_multicast = _fake_mcast
+    engine2._sdp.announce_once = _fake_once
+    res_on = await engine2.discovery_query(2)
+    started = await wait_for(lambda: mcast_calls["n"] >= 1, 2)
+    check(res_on.get("discovering") is True and res_on.get("interval") == 2
+          and started,
+          "discovery_query is>0 : sonde SDP/ANNOUNCE relancée (multicast)")
+    res_off = await engine2.discovery_query(0)
+    check(res_off.get("discovering") is False
+          and engine2._discovery_task is None,
+          "discovery_query is=0 : sonde SDP arrêtée")
+    engine2._sdp.announce_multicast = orig_mcast
+    engine2._sdp.announce_once = orig_once
+    check(engine2.enable_senseless_discovery(True) is True
+          and engine2.senseless_discovery is True,
+          "enable_senseless_discovery : état moteur")
+    check(engine2.update_senseless_toggle_status(1) == 1
+          and engine2.senseless_toggle == 1,
+          "update_senseless_toggle_status : état moteur")
+
+    section("disconnect() : fermeture réelle SCP/EPI + onDisconnected + agent_lost")
+    scp_reader, scp_writer = await asyncio.open_connection(
+        "127.0.0.1", engine2.ports["scp"])
+    scp_open = await wait_for(lambda: len(engine2._scp._sessions) >= 1, 2)
+    check(scp_open, "session SCP brute ouverte (avant disconnect)")
+    closed = engine2.disconnect("B2C3D4E5F607")
+    disc2 = await wait_for(lambda: any(
+        n == "connect" and b.get("event") == "onDisconnected"
+        and (b.get("data") or {}).get("device_id") == "B2C3D4E5F607"
+        for n, b in events2), 2)
+    lost2 = await wait_for(lambda: any(
+        n == "agent_lost" and b.get("deviceId") == "B2C3D4E5F607"
+        for n, b in events2), 2)
+    check(closed >= 2 and disc2 and lost2,
+          "disconnect() : sessions SCP/EPI fermées + onDisconnected + agent_lost",
+          f"closed={closed}")
+    scp_eof = await asyncio.wait_for(scp_reader.read(1), 2)
+    check(len(engine2._scp._sessions) == 0 and scp_eof == b"",
+          "disconnect() : socket SCP fermée côté pair (EOF)")
+    check(engine2.remote_devices() == [],
+          "disconnect() : remote_devices vidé (device list)")
+    scp_writer.close()
     await phone2.close()
     await engine2.stop()
     await check_synergy_wss(tmpdir)

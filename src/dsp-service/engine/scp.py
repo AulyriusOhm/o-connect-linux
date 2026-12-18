@@ -260,6 +260,16 @@ class ScpResponder:
             await self._server.wait_closed()
             self._server = None
 
+    def close_sessions(self, ip: Optional[str] = None) -> int:
+        """Ferme les sessions SCP ciblées (toutes si `ip` est absent)."""
+        closed = 0
+        for session in list(self._sessions):
+            if ip and str(session.peer[0]) != ip:
+                continue
+            self._close(session)
+            closed += 1
+        return closed
+
     def _close(self, session: ScpSession) -> None:
         if session.closed:
             return

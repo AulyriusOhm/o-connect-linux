@@ -2,7 +2,7 @@
 `datatrans.dll` (volet IPC/databus/device, CONTRATS-DSP §2).
 
 Le service expose :
-  - HTTP/1.1 sur socket Unix `/tmp/oplus-dsp-ipc` (28 endpoints `dspipc`, §2.1) ;
+  - HTTP/1.1 sur socket Unix `/tmp/oplus-dsp-ipc` (surface officielle 16.0.33, §2.1) ;
   - le flux d'événements `/tmp/oplus-dsp-event` (§2.2) ;
   - un databus local (create_publisher/create_subscribe/publish_message) relayé au
     moteur `engine.DspEngine` (§2.4) et aux abonnés locaux (`databus_callback`) ;
@@ -23,6 +23,7 @@ import threading
 from typing import Any, Callable, Optional
 
 import config
+import usb as usb_mod
 from databus import DBS_STATUS_OK, DataBus
 from device import DeviceModel, peer_event_body
 from ipc.events import EventBus
@@ -108,6 +109,11 @@ class DspService:
         self.device_status: dict[str, Any] = {}
         self.connections: list[dict] = []
         self.noop_calls: list[tuple[str, Any]] = []
+        self.senseless_discovery = False
+        self.senseless_toggle = 0
+        self.discovery_interval = 0
+        self.statistics_raw_events = 0
+        self.statistics_raw_last: Any = {}
 
     # --- cycle de vie -----------------------------------------------------
     async def start(self) -> None:
@@ -207,6 +213,12 @@ class DspService:
             elif name == "connect":
                 event_name = str(body.get("event") or "")
                 data = body.get("data") if isinstance(body.get("data"), dict) else {}
+                if event_name == "onConnected":
+                    self._remember_connected_device(data)
+                elif event_name == "onDisconnected":
+                    device_id = str(data.get("device_id") or "")
+                    if device_id:
+                        self.devices.mark_lost(device_id)
                 self.events.connect_callback(event_name, data)
                 self.log(f"connect_callback {event_name} "
                          f"device={data.get('device_id')} addr={data.get('device_address')}")
@@ -214,6 +226,39 @@ class DspService:
                 self.log(f"on_event moteur inconnu: {name!r} {body!r}")
         except Exception as exc:                              # noqa: BLE001
             self.log(f"on_event({name!r}) en échec: {exc!r}")
+
+    def _remember_connected_device(self, data: dict) -> None:
+        device_id = str(data.get("device_id") or "").strip()
+        if not device_id:
+            return
+        address = str(data.get("device_address") or data.get("lan_ip") or "")
+        self.devices.upsert({
+            "deviceId": device_id,
+            "deviceName": str(data.get("device_name") or ""),
+            "deviceType": int(data.get("device_type") or 8),
+            "ip": address,
+            "deviceIp": address,
+            "device_address": address,
+            "lan_ip": str(data.get("lan_ip") or address),
+            "isSameAccount": bool(data.get("is_same_account", False)),
+            "connect_type": data.get("connect_type"),
+            "usb_serial": data.get("usb_serial"),
+        }, online=True, connected=True)
+
+    async def _engine_call(self, method: str, *args, **kwargs):
+        if self.engine is None:
+            return None
+        func = getattr(self.engine, method, None)
+        if func is None:
+            return None
+        try:
+            result = func(*args, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        except Exception as exc:                              # noqa: BLE001
+            self.log(f"engine.{method} en échec: {exc!r}")
+            return None
 
     def _emit_databus(self, inner: dict) -> None:
         self.events.databus_callback(inner)
@@ -372,6 +417,149 @@ class DspService:
                  f"connect_type={params.get('connect_type')!r}")
         return {}
 
+    async def request_connection(self, params: dict) -> dict:
+        self.connections.append({"action": "request", **params})
+        self.log(f"/request_connection device_id={params.get('device_id')!r} "
+                 f"connect_type={params.get('connect_type')!r} "
+                 f"address={params.get('device_address')!r}")
+        await self._engine_call("request_connection", params)
+        return {}
+
+    async def stop_connection(self, params: dict) -> dict:
+        device_id = str(params.get("device_id") or "")
+        self.connections.append({"action": "stop", **params})
+        self.log(f"/stop_connection device_id={device_id!r} "
+                 f"connect_type={params.get('connect_type')!r} "
+                 f"add_blacklist={params.get('add_blacklist')!r}")
+        closed = await self._engine_call("disconnect", device_id or None)
+        try:
+            closed = int(closed or 0)
+        except (TypeError, ValueError):
+            closed = 0
+        if closed == 0:
+            self._emit_disconnected_fallback(device_id, params.get("connect_type"))
+        return {}
+
+    def _emit_disconnected_fallback(self, device_id: str,
+                                    connect_type: Any = None) -> None:
+        device = (self.devices.get(device_id) if device_id
+                  else self.devices.connected_device())
+        if device is None or not device.get("connected"):
+            return
+        address = str(device.get("device_address") or device.get("ip") or "")
+        did = str(device.get("deviceId") or device_id)
+        data = {
+            "device_id": did,
+            "device_name": str(device.get("deviceName") or ""),
+            "device_type": int(device.get("deviceType") or 8),
+            "device_address": address,
+            "is_same_account": bool(device.get("isSameAccount", False)),
+            "connect_type": int(device.get("connect_type") or connect_type or 8),
+            "lan_ip": str(device.get("lan_ip") or address),
+        }
+        lost = self.devices.mark_lost(did)
+        self.events.connect_callback("onDisconnected", data)
+        self.events.agent_lost(lost)
+
+    def cancel_connection(self, params: dict) -> dict:
+        self.connections.append({"action": "cancel", **params})
+        self.log(f"/cancel_connection device_id={params.get('device_id')!r} "
+                 f"connect_type={params.get('connect_type')!r}")
+        return {}
+
+    def accept_connection(self, params: dict) -> dict:
+        self.connections.append({"action": "accept", **params})
+        self.log(f"/accept_connection device_id={params.get('device_id')!r} "
+                 f"connect_type={params.get('connect_type')!r}")
+        return {}
+
+    async def discovery_query(self, params: dict) -> dict:
+        raw = params.get("is", params.get("time", 0))
+        try:
+            interval = int(raw)
+        except (TypeError, ValueError):
+            interval = 0
+        self.discovery_interval = interval
+        self.log(f"/discovery_query is={interval}")
+        await self._engine_call("discovery_query", interval)
+        return {}
+
+    async def probe_devices(self, params) -> dict:
+        if isinstance(params, dict):
+            devices = params.get("devices")
+            if not isinstance(devices, list):
+                devices = [params]
+        elif isinstance(params, list):
+            devices = params
+        else:
+            devices = []
+        self.log(f"/probe_devices {len(devices)} device(s)")
+        await self._engine_call("probe_devices", devices)
+        return {}
+
+    async def enable_senseless_discovery(self, params: dict) -> dict:
+        self.senseless_discovery = bool(params.get("enable", True))
+        self.log(f"/enable_senseless_discovery enable={self.senseless_discovery}")
+        await self._engine_call("enable_senseless_discovery", self.senseless_discovery)
+        return {}
+
+    async def update_senseless_toggle_status(self, params: dict) -> dict:
+        raw = params.get("senseless_toggle", params.get("value", 0))
+        try:
+            value = 1 if int(raw) else 0
+        except (TypeError, ValueError):
+            value = 1 if raw else 0
+        self.senseless_toggle = value
+        self.log(f"/update_senseless_toggle_status senseless_toggle={value}")
+        await self._engine_call("update_senseless_toggle_status", value)
+        return {}
+
+    def qr_info_data(self) -> str:
+        self._refresh_local_from_engine()
+        device = self.devices.local_device()
+        device_id = str(device.get("deviceId") or "")
+        device_name = str(device.get("deviceName") or "")
+        ports = getattr(self.engine, "ports", {}) if self.engine is not None else {}
+        scp_port = 10152
+        if isinstance(ports, dict) and ports.get("scp"):
+            scp_port = ports["scp"]
+        info = {
+            "cp": "linux",
+            "device_id": device_id,
+            "device_name": device_name,
+            "device_type": 6,
+            "ip": self.settings.LOCAL_IP,
+            "lan_connect": {
+                "ip": self.settings.LOCAL_IP,
+                "port": scp_port,
+                "device_id": device_id,
+                "device_name": device_name,
+                "device_type": 6,
+                "connect_type": 8,
+            },
+        }
+        self.log(f"/get_qr_info ip={self.settings.LOCAL_IP} port={scp_port} "
+                 f"device={device_id}")
+        return json.dumps(info, separators=(",", ":"))
+
+    async def usb_device_list(self) -> str:
+        devices = await usb_mod.list_usb_devices()
+        self.log(f"/get_usb_device_list -> {len(devices)} device(s) adb")
+        return json.dumps(devices, separators=(",", ":"))
+
+    def check_local_network_permission(self) -> str:
+        self.log("/check_local_network_permission granted=true (Linux)")
+        return json.dumps({"granted": True}, separators=(",", ":"))
+
+    def logout(self) -> dict:
+        self.log("/logout (pas de compte cloud sous Linux)")
+        return {}
+
+    def login_and_get_user_info(self, params: dict) -> str:
+        self.log(f"/login_and_get_user_info brand={params.get('brand')!r} "
+                 f"(pas de compte cloud sous Linux)")
+        return json.dumps("{}")
+
     def start_child_process(self, params: dict) -> int:
         path = params.get("path")
         name = str(params.get("name") or "")
@@ -451,6 +639,13 @@ class DspService:
         self.statistics_events += 1
         self.statistics_last = dict(params)
         self.log(f"/statistics_record eventID={params.get('eventID')!r}")
+        return {}
+
+    def statistics_record_raw(self, params) -> dict:
+        self.statistics_raw_events += 1
+        self.statistics_raw_last = params
+        event_id = params.get("eventID") if isinstance(params, dict) else None
+        self.log(f"/statistics_record_raw eventID={event_id!r}")
         return {}
 
     def file_transfer_status(self, params: dict) -> dict:
