@@ -11,9 +11,9 @@ const patches = [
   {
     id: 'P04-ipc-socket-paths-linux',
     file: 'background.js',
-    note: 'getDspUrl/getRcUrl/getCastUrl only know the Windows named pipe and the macOS unix socket -> undefined on linux, so every local RPC goes to http://undefined:80 (ECONNREFUSED ::1:80). Reuse the macOS unix-socket transport.',
+    note: "getDspUrl/getRcUrl/getCastUrl only know the Windows named pipe and the macOS unix socket -> undefined on linux, so every local RPC goes to http://undefined:80 (ECONNREFUSED ::1:80). Reuse the macOS unix-socket transport on linux, with DSP_IPC_SOCKET/RC_IPC_SOCKET/CAST_IPC_SOCKET overrides for isolated test stacks.",
     find: 'getDspUrl(){return s.a.isMac()?"/tmp/oplus-dsp-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\dspipc`:void 0}getRcUrl(){return s.a.isMac()?"/tmp/dsprc-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\dsprcipc`:void 0}getCastUrl(){return s.a.isMac()?"/tmp/oplus-cast-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\castipc`:void 0}',
-    replace: 'getDspUrl(){return "darwin"===process.platform||"linux"===process.platform?"/tmp/oplus-dsp-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\dspipc`:void 0}getRcUrl(){return "darwin"===process.platform||"linux"===process.platform?"/tmp/dsprc-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\dsprcipc`:void 0}getCastUrl(){return "darwin"===process.platform||"linux"===process.platform?"/tmp/oplus-cast-ipc":s.a.isWin()?String.raw`\\\\.\\pipe\\castipc`:void 0}',
+    replace: "getDspUrl(){return \"linux\"===process.platform?(process.env.DSP_IPC_SOCKET||\"/tmp/oplus-dsp-ipc\"):s.a.isMac()?\"/tmp/oplus-dsp-ipc\":s.a.isWin()?String.raw`\\\\.\\pipe\\dspipc`:void 0}getRcUrl(){return \"linux\"===process.platform?(process.env.RC_IPC_SOCKET||\"/tmp/dsprc-ipc\"):s.a.isMac()?\"/tmp/dsprc-ipc\":s.a.isWin()?String.raw`\\\\.\\pipe\\dsprcipc`:void 0}getCastUrl(){return \"linux\"===process.platform?(process.env.CAST_IPC_SOCKET||\"/tmp/oplus-cast-ipc\"):s.a.isMac()?\"/tmp/oplus-cast-ipc\":s.a.isWin()?String.raw`\\\\.\\pipe\\castipc`:void 0}",
   },
   {
     id: 'P05-phonecast-service-linux',
@@ -35,6 +35,13 @@ const patches = [
     note: 'Official 16.0.33 bug: handleNotificationInit() calls Object(c.getLoclIp)() although module 15 no longer exports getLoclIp -> unhandled TypeError as soon as dsp-service delivers on_dbs_status_result. Skip the missing call (the rest of the init already ran).',
     find: 'a.logger.info(A,"start getloclip "),await Object(c.getLoclIp)(),a.logger.info(A,"end getloclip ")',
     replace: 'a.logger.info(A,"start getloclip "),"function"==typeof c.getLoclIp&&await Object(c.getLoclIp)(),a.logger.info(A,"end getloclip ")',
+  },
+  {
+    id: "P08-renderer-ipc-socket-paths-linux",
+    file: "js/chunk-common.c5d81261.js",
+    note: "Renderer copy of getDspUrl/getRcUrl/getCastUrl/getRcUiUrl only knows mac/win -> undefined on linux, so every renderer RPC goes to http://127.0.0.1:80 (ECONNREFUSED, 6372 errors in render.log 2026-12-18). Add the linux branch with env overrides (DSP_IPC_SOCKET/RC_IPC_SOCKET/CAST_IPC_SOCKET/RCUI_IPC_SOCKET).",
+    find: "getDspUrl(){return i.A.isMac()?\"/tmp/oplus-dsp-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\dspipc`:void 0}getRcUrl(){return i.A.isMac()?\"/tmp/dsprc-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\dsprcipc`:void 0}getCastUrl(){return i.A.isMac()?\"/tmp/oplus-cast-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\castipc`:void 0}getRcUiUrl(){return i.A.isMac()?\"\":i.A.isWin()?String.raw`\\\\.\\pipe\\dsprcuiipc`:void 0}",
+    replace: "getDspUrl(){return \"linux\"===process.platform?(process.env.DSP_IPC_SOCKET||\"/tmp/oplus-dsp-ipc\"):i.A.isMac()?\"/tmp/oplus-dsp-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\dspipc`:void 0}getRcUrl(){return \"linux\"===process.platform?(process.env.RC_IPC_SOCKET||\"/tmp/dsprc-ipc\"):i.A.isMac()?\"/tmp/dsprc-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\dsprcipc`:void 0}getCastUrl(){return \"linux\"===process.platform?(process.env.CAST_IPC_SOCKET||\"/tmp/oplus-cast-ipc\"):i.A.isMac()?\"/tmp/oplus-cast-ipc\":i.A.isWin()?String.raw`\\\\.\\pipe\\castipc`:void 0}getRcUiUrl(){return \"linux\"===process.platform?(process.env.RCUI_IPC_SOCKET||\"/tmp/dsprcui-ipc\"):i.A.isMac()?\"\":i.A.isWin()?String.raw`\\\\.\\pipe\\dsprcuiipc`:void 0}",
   },
 ];
 

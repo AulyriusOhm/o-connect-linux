@@ -68,6 +68,13 @@ export DSP_ANNOUNCE_INTERVAL="$ANNOUNCE_INTERVAL"
 export CAST_SERVER_IP="$HOST_IP"
 export CAST_SIGNALING_HOST="0.0.0.0"
 export CAST_SIGNALING_PORT="${CAST_SIGNALING_PORT:-7236}"
+# sockets IPC/événements : surchargeables pour un run isolé ; verrou de propriétaire unique cast-service
+export CAST_IPC_SOCKET="${CAST_IPC_SOCKET:-/tmp/oplus-cast-ipc}"
+export CAST_EVENT_SOCKET="${CAST_EVENT_SOCKET:-/tmp/oplus-cast-event}"
+export DSP_IPC_SOCKET="${DSP_IPC_SOCKET:-/tmp/oplus-dsp-ipc}"
+export DSP_EVENT_SOCKET="${DSP_EVENT_SOCKET:-/tmp/oplus-dsp-event}"
+export CAST_OWNER_LOCK="${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}"
+IDENTITY_JSON="${CAST_IDENTITY_PUBLISH:-/tmp/oplus-cast-identity.json}"
 export DISPLAY="${DISPLAY:-:0}"
 # GStreamer GL : fenêtre X11 réelle pour glimagesink (sinon backend Wayland/EGL invisible pour xwininfo)
 export GST_GL_WINDOW="${GST_GL_WINDOW:-x11}"
@@ -95,6 +102,22 @@ stop_pidfile() {
   rm -f "$f"
 }
 
+kill_scoped_electrons() {
+  local pid cwd cmdline
+  for pid in $(pgrep -f "[n]ode_modules/electron/dist/electron" 2>/dev/null); do
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+    cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+    case "$cmdline" in
+      *"$ROOT/harness/app"*) kill -9 "$pid" 2>/dev/null ;;
+      *) [ "$cwd" = "$ROOT" ] && kill -9 "$pid" 2>/dev/null ;;
+    esac
+  done
+}
+
+port_holder() {  # port_holder <port> : processus (pid/cmd) qui écoute ce port TCP
+  ss -tlnp 2>/dev/null | grep -E "[:.]$1[[:space:]]" | awk '{print $NF}' | paste -sd, - || true
+}
+
 kill_worktree_services() {
   local pid cwd
   for pid in $(pgrep -f "python3 -m main" 2>/dev/null); do
@@ -108,7 +131,7 @@ kill_worktree_services() {
 stop_all() {
   # ordre inverse du démarrage : UI, puis cast-service, puis dsp-service
   stop_pidfile "$LOG_DIR/electron.pid"
-  pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
+  kill_scoped_electrons
   stop_pidfile "$LOG_DIR/cast-service.pid"
   stop_pidfile "$LOG_DIR/dsp-service.pid"
   kill_worktree_services
@@ -158,10 +181,10 @@ tcp_bound() {  # tcp_bound <port> : le port est-il en écoute (ss)
 # appelle /tmp/oplus-cast-event et vérifie que cast_service_enable est rejoué
 cast_enable_replayed() {
   python3 - <<'PY' 2>/dev/null
-import json, socket, sys
+import json, os, socket, sys
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(3)
-sock.connect("/tmp/oplus-cast-event")
+sock.connect(os.environ.get("CAST_EVENT_SOCKET", "/tmp/oplus-cast-event"))
 data = b""
 while b"\n" not in data:
     chunk = sock.recv(4096)
@@ -180,9 +203,9 @@ PY
 
 identity_ok() {
   python3 - <<'PY' 2>/dev/null
-import json, sys
+import json, os, sys
 try:
-    with open("/tmp/oplus-cast-identity.json", encoding="utf-8") as fh:
+    with open(os.environ.get("CAST_IDENTITY_PUBLISH", "/tmp/oplus-cast-identity.json"), encoding="utf-8") as fh:
         obj = json.load(fh)
 except (OSError, ValueError) as exc:
     print(f"illisible: {exc}")
@@ -218,8 +241,14 @@ status() {
       say "  port $p : FERMÉ"
     fi
   done
+  say "  cast-service port $CAST_SIGNALING_PORT : tenu par $(port_holder "$CAST_SIGNALING_PORT")"
+  local lockstate="libre (aucun propriétaire)"
+  if [ -e "$CAST_OWNER_LOCK" ] && ! flock -n "$CAST_OWNER_LOCK" -c true 2>/dev/null; then
+    lockstate="TENU (propriétaire unique actif)"
+  fi
+  say "  verrou propriétaire cast-service $CAST_OWNER_LOCK : $lockstate"
   say "  identité ODMF : $(identity_ok 2>&1 | head -1)"
-  say "  sockets : $(ls /tmp/oplus-dsp-ipc /tmp/oplus-dsp-event /tmp/oplus-cast-ipc /tmp/oplus-cast-event 2>/dev/null | paste -sd' ' -)"
+  say "  sockets : $(ls "$DSP_IPC_SOCKET" "$DSP_EVENT_SOCKET" "$CAST_IPC_SOCKET" "$CAST_EVENT_SOCKET" 2>/dev/null | paste -sd' ' -)"
   if [ -f "$LOG_DIR/dsp-service.log" ]; then
     say "  dsp : $(grep -c 'SDP ANNOUNCE envoyé' "$LOG_DIR/dsp-service.log" 2>/dev/null) ANNOUNCE envoyé(s), $(grep -c 'SDP QUERY' "$LOG_DIR/dsp-service.log" 2>/dev/null) QUERY reçue(s)"
     grep -E 'SDP (ANNOUNCE|QUERY)|CAST |moteur protocole prêt|\[epi\]' "$LOG_DIR/dsp-service.log" 2>/dev/null | tail -n 8 | sed 's/^/    /'
@@ -293,21 +322,32 @@ if [ "${OC_LAN_GST:-1}" = 1 ] && [ -f "$ROOT/scripts/oc_gst_env.sh" ]; then
 fi
 
 # --- 2. nettoyage des reliquats ---------------------------------------------
-pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
+kill_scoped_electrons
 kill_worktree_services
 sleep 0.5
-rm -f /tmp/oplus-dsp-ipc /tmp/oplus-dsp-event /tmp/oplus-cast-ipc /tmp/oplus-cast-event
+rm -f "$DSP_IPC_SOCKET" "$DSP_EVENT_SOCKET" "$CAST_IPC_SOCKET" "$CAST_EVENT_SOCKET"
 
 # --- 3. cast-service : identité ODMF + signalisation 7236 -------------------
+# Propriétaire unique : le processus qui tient le verrou $CAST_OWNER_LOCK possède le socket
+# IPC et le port de signalisation. Un 2e lancement (UI/phoneCast.exe) réutilise le socket.
+if [ -e "$CAST_OWNER_LOCK" ] && ! flock -n "$CAST_OWNER_LOCK" -c true 2>/dev/null; then
+  say "ÉCHEC cast-service : verrou $CAST_OWNER_LOCK déjà tenu par $(port_holder "$CAST_SIGNALING_PORT")"
+  exit 1
+fi
 printf '===== %s cast-service (identité ODMF, signalisation %s) =====\n' "$(date -Is)" "$CAST_SIGNALING_PORT" >> "$LOG_DIR/cast-service.log"
-( cd "$ROOT/src/cast-service" && exec python3 -m main ) >> "$LOG_DIR/cast-service.log" 2>&1 &
+(
+  cd "$ROOT/src/cast-service" || exit 1
+  exec 9>"$CAST_OWNER_LOCK"
+  flock -n 9 || { echo "$(date -Is) cast-service: verrou $CAST_OWNER_LOCK déjà tenu, refus de démarrer un doublon" >&2; exit 3; }
+  exec python3 -m main
+) >> "$LOG_DIR/cast-service.log" 2>&1 &
 echo $! > "$LOG_DIR/cast-service.pid"
-if ! wait_file /tmp/oplus-cast-event 20 || ! wait_tcp "$CAST_SIGNALING_PORT" 20 || ! wait_file /tmp/oplus-cast-identity.json 20; then
+if ! wait_file "$CAST_EVENT_SOCKET" 20 || ! wait_tcp "$CAST_SIGNALING_PORT" 20 || ! wait_file "$IDENTITY_JSON" 20; then
   say "ÉCHEC cast-service : socket événements / port $CAST_SIGNALING_PORT / identité absents"
   tail -n 20 "$LOG_DIR/cast-service.log" >&2
   exit 1
 fi
-say "cast-service prêt : 7236 en écoute, identité $(identity_ok)"
+say "cast-service prêt : port $CAST_SIGNALING_PORT tenu par $(port_holder "$CAST_SIGNALING_PORT"), verrou $CAST_OWNER_LOCK, identité $(identity_ok)"
 if ev=$(cast_enable_replayed); then
   say "cast-service : événement rejoué sur /tmp/oplus-cast-event : $ev"
 else
@@ -322,7 +362,7 @@ say "cast-service laissé actif : 7236 en écoute (signalisation ODMF)"
 printf '===== %s dsp-service (PC=%s téléphone=%s) =====\n' "$(date -Is)" "$HOST_IP" "$PHONE_IP" >> "$LOG_DIR/dsp-service.log"
 ( cd "$ROOT/src/dsp-service" && exec python3 -m main ) >> "$LOG_DIR/dsp-service.log" 2>&1 &
 echo $! > "$LOG_DIR/dsp-service.pid"
-if ! wait_file /tmp/oplus-dsp-event 20 || ! wait_file /tmp/oplus-dsp-ipc 20; then
+if ! wait_file "$DSP_EVENT_SOCKET" 20 || ! wait_file "$DSP_IPC_SOCKET" 20; then
   say "ÉCHEC dsp-service : sockets IPC/événements absents"
   tail -n 30 "$LOG_DIR/dsp-service.log" >&2
   exit 1
@@ -359,21 +399,15 @@ fi
 
 # --- 5. UI officielle 16.0.33 sous harnais Electron -------------------------
 cp -p "$ROOT/harness/harness-main.js" "$ROOT/harness/app/resources/app/harness-main.js"
-# Le lanceur phoneCast.exe du harnais écrit dans un pipe que l'UI jette : on le régénère
-# (artéfact runtime ignoré par git) avec redirection vers $LOG_DIR/cast-service.log pour
-# voir le cast-service que l'UI spawne (même contenu que harness/reset.sh + log).
-cat > "$ROOT/harness/app/app_process/cast_service/phoneCast.exe" <<SHIM
-#!/usr/bin/env bash
-# HARNESS ONLY - stand-in for the Windows Qt binary app_process/cast_service/phoneCast.exe.
-cd "\$(dirname "\$0")/../../../../src/cast-service" || exit 1
-exec python3 -m main "\$@" >> "\${OC_CAST_LOG:-$LOG_DIR/cast-service.log}" 2>&1
-SHIM
-chmod +x "$ROOT/harness/app/app_process/cast_service/phoneCast.exe"
+# phoneCast.exe est généré par harness/reset.sh : il prend le verrou $CAST_OWNER_LOCK (ou
+# réutilise le socket du propriétaire existant) et journalise stdout/stderr dans OC_CAST_LOG.
+[ -x "$ROOT/harness/app/app_process/cast_service/phoneCast.exe" ] || { say "manquant : phoneCast.exe (lancer harness/reset.sh)"; exit 1; }
+export OC_CAST_LOG="$LOG_DIR/cast-service.log"
 export HARNESS_NO_DSP=1 HARNESS_EXIT_MS="$EXIT_MS" HARNESS_LOG="$LOG_DIR/harness-internal.log"
 HARD=$(( EXIT_MS / 1000 + 40 ))
 
 while :; do
-  pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
+  kill_scoped_electrons
   sleep 0.5
   printf '===== %s UI officielle (HARNESS_EXIT_MS=%s DISPLAY=%s) =====\n' "$(date -Is)" "$EXIT_MS" "$DISPLAY" >> "$LOG_DIR/harness.log"
   say "lancement UI officielle (run borné ${EXIT_MS}ms)"

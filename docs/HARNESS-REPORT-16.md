@@ -2,8 +2,9 @@
 
 Portage 1:1 : le **main process officiel** (`official/asar/background.js`, 10 408 627 o,
 8 628 779 caractères, 1 557 modules webpack, non modifié) est exécuté par Electron 26.6.10
-sous Linux après **5 micro-patchs** sur la **copie** `harness/app/resources/app/background.js`
-(`verify.js` prouve que la copie = officiel + patchs uniquement, sha256(16) `bb14ce96a17f73da`).
+sous Linux après **6 micro-patchs** sur la **copie** `harness/app/resources/app/`
+(`verify.js` prouve que chaque copie patchée = officiel + patchs uniquement : `background.js`
+sha256(16) `bb14ce96a17f73da`, `js/chunk-common.c5d81261.js` sha256(16) `79d86d322e03308a`).
 
 **Résultat : les deux fenêtres s'ouvrent et chargent l'UI officielle.**
 `win#1` (`index.html#/`, titre `O+ Connect`, 452×619 à la création) affiche l'écran
@@ -47,14 +48,16 @@ s'il manque (jamais commité).
 | # | Fonction | Module | Motif | Effort | État |
 |---|---|---|---|---|---|
 | **P01** | `getAppExePath()` | 4 (`C.a`) | `if("win32"…)return t;if("darwin"…)return o.a.dirname(t)` sans branche linux → `undefined` → `path.dirname(undefined)` à l'init. Ajout `;if("linux"===process.platform)return t` | S | **résolu** |
-| **P04** | `getDspUrl/getRcUrl/getCastUrl()` | 4 | seuls `\\.\pipe\*` (win) et `/tmp/oplus-*-ipc` (mac) → `undefined` sur linux → `http.request` sans `socketPath` = `localhost:80` (`ECONNREFUSED ::1:80`). Ajout `\|"linux"===process.platform` sur les 3 (transport socket Unix déjà géré) | S | **résolu** |
+| **P04** | `getDspUrl/getRcUrl/getCastUrl()` | 4 | seuls `\\.\pipe\*` (win) et `/tmp/oplus-*-ipc` (mac) → `undefined` sur linux → `http.request` sans `socketPath` = `localhost:80` (`ECONNREFUSED ::1:80`). Branche linux avec surcharge env `DSP_IPC_SOCKET`/`RC_IPC_SOCKET`/`CAST_IPC_SOCKET` (défauts `/tmp/oplus-*-ipc`, transport socket Unix déjà géré) | S | **résolu** |
 | **P05** | `CastManager.getDevProcessPath/getProdProcessPath()` | 83 | `""` sur linux → `spawn("")` ENOENT, cast impossible. Branches linux → `harness/app/app_process/cast_service/phoneCast.exe` (lanceur `exec python3 -m main "$@"` dans `src/cast-service`) | S | **résolu** (lanceur testé : cast-service démarre, sockets `/tmp/oplus-cast-ipc` + `/tmp/oplus-cast-event` en écoute) |
 | **P06** | `WsClientManager.initNetworkListener()` | 878/`WsClientManager` | `setTimeout(…,0)` avant `initLog()` : `i.logger` est `null` au boot → `TypeError: Cannot read properties of null (reading 'info')` **non capturé** (Electron afficherait sa boîte d'erreur). Garde `i.logger&&i.logger.info(…)` | S | **résolu** |
 | **P07** | `handleNotificationInit()` | 878/`databusManager` | bug officiel 16.0.33 : appelle `Object(c.getLoclIp)()` alors que le module 15 n'exporte plus `getLoclIp` → `TypeError: Object(...) is not a function` (rejet non géré) dès `on_dbs_status_result`. Garde `"function"==typeof c.getLoclIp&&await Object(c.getLoclIp)()` | S | **résolu** |
+| **P08** | `getDspUrl/getRcUrl/getCastUrl/getRcUiUrl()` du **renderer** | `js/chunk-common.c5d81261.js` (module 4) | copie renderer non patchée : seuls mac/win → `undefined` sur linux → toutes les RPC renderer (carte, découverte, QR, USB, permissions) partaient vers `http://127.0.0.1:80` (`ECONNREFUSED`, 6 372 erreurs `render.log` 2026-12-18). Branche linux + surcharges `DSP_IPC_SOCKET`/`RC_IPC_SOCKET`/`CAST_IPC_SOCKET`/`RCUI_IPC_SOCKET` | S | **résolu** |
 
-Vérification : `node harness/patches/apply.js` → 5 APPLY (idempotent : SKIP ensuite) ;
-`node harness/patches/verify.js` → `REVERT … occurrences=1` ×5, sha256 identiques →
-`OK: copy == official + patches only`.
+Vérification : `node harness/patches/apply.js` → 6 APPLY (idempotent : SKIP ensuite) ;
+`node harness/patches/verify.js` → `REVERT … occurrences=1` par fichier,
+sha256 identiques → `OK: background.js == official + patches only` et
+`OK: js/chunk-common.c5d81261.js == official + patches only`.
 
 Notes :
 - `getRcUiUrl()` (mac `""` / win `…\\.\pipe\dsprcuiipc` / linux `undefined`) n'est appelé que
@@ -69,11 +72,11 @@ Notes :
 
 | Chemin | Rôle |
 |---|---|
-| `harness/reset.sh` | **déplacé** depuis `harness/patches/reset.sh` ; chemins locaux (`official/asar`, Wine `O+Connect`), idempotent : copie l'asar, `index.node` (trace), `assets/`, réécrit `main=harness-main.js`, copie `harness-main.js`, crée `harness/app/app_process/cast_service/phoneCast.exe` (bash → `cd …/src/cast-service && exec python3 -m main "$@"`), applique + vérifie les patchs. |
-| `harness/patches/patches.js` | P01, P04, P05, P06, P07 (ci-dessus). |
-| `harness/patches/apply.js` / `verify.js` | inchangés (idempotence + preuve copie = officiel + patchs). |
-| `harness/harness-main.js` | intercepte `Module._extensions['.node']` **et** `process.dlopen` (16.0.33 utilise `dlopen`) : `index.node` → `harness/shims/neon-bridge/index.js` si présent, sinon `harness/stubs/neon-bridge/index.js` (Proxy journalisant) ; `network-interface.node` → `harness/shims/network-interface.js` / `harness/stubs/network-interface.js` / proxy ; spawne `python3 -m main` dans `src/dsp-service` (log `harness/logs/dsp-service.log`) si `src/dsp-service/main.py` existe, sinon repli `harness/stubs/dsp-stub.js` ; trace et **tue** tous les enfants spawnés à la sortie ; logs `[HARNESS]`, captures, auto-exit. |
-| `harness/run.sh` | borné : `timeout` dur, auto-exit, `pkill` Electron avant/après, purge des sockets `/tmp/oplus-{dsp,cast}-{ipc,event}`, arrêt des `python3 -m main` dont le cwd est dans **ce** worktree (`src/cast-service|src/dsp-service`), `--no-sandbox` par défaut. |
+| `harness/reset.sh` | **déplacé** depuis `harness/patches/reset.sh` ; chemins locaux (`official/asar`, Wine `O+Connect`), idempotent : copie l'asar, `index.node` (trace), `assets/`, réécrit `main=harness-main.js`, copie `harness-main.js`, crée `harness/app/app_process/cast_service/phoneCast.exe` (bash : verrou `flock` exclusif sur `${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}` ; si le verrou est déjà tenu par le cast-service permanent, réutilise le socket IPC existant et reste en keepalive `sleep` pour l'UI ; sinon `exec python3 -m main "$@"` en journalisant stdout/stderr dans `${OC_CAST_LOG:-harness/logs/cast-service.log}`), applique + vérifie les patchs. |
+| `harness/patches/patches.js` | P01, P04, P05, P06, P07, P08 (ci-dessus), multi-fichiers (`background.js` + `js/chunk-common.c5d81261.js`). |
+| `harness/patches/apply.js` / `verify.js` | idempotence côte à côte ; `verify.js` vérifie **chaque** fichier patché (copie = officiel + patchs uniquement, sha256 par fichier). |
+| `harness/harness-main.js` | intercepte `Module._extensions['.node']` **et** `process.dlopen`… ; `HARNESS_USER_DATA` isole `userData`/`sessionData` (test sans toucher `~/.config/O+Connect`) ; spawn `phoneCast.exe` court-circuité si le socket IPC répond **ou** si le verrou `flock` est tenu (keepalive, pas de 2e instance) ; logs `[HARNESS]`, captures, auto-exit. |
+| `harness/run.sh` | borné : `timeout` dur, auto-exit, `pkill` Electron avant/après **limité à ce worktree** (cmdline `$PWD/harness/app` ou cwd `$PWD`), purge des sockets **selon `DSP_IPC_SOCKET`/`DSP_EVENT_SOCKET`/`CAST_IPC_SOCKET`/`CAST_EVENT_SOCKET`** (défauts `/tmp/oplus-*`), arrêt des `python3 -m main` dont le cwd est dans **ce** worktree (`src/cast-service|src/dsp-service`), `--no-sandbox` par défaut. Un run isolé (`HARNESS_USER_DATA` + sockets + ports + `XDG_CONFIG_HOME`) ne touche pas une pile live. |
 | `package.json` | `harness:rebuild` → `./harness/reset.sh`. |
 | `docs/HARNESS-REPORT-16.md` | ce document. |
 
@@ -91,11 +94,13 @@ APPLY P04-ipc-socket-paths-linux -> background.js
 APPLY P05-phonecast-service-linux -> background.js
 APPLY P06-network-listener-logger-guard -> background.js
 APPLY P07-notification-init-getloclip-guard -> background.js
-5 patch(es) applied, 0 skipped
-REVERT … occurrences=1 (×5)
-official sha256(16) = bb14ce96a17f73da len=8628779
-reverted sha256(16) = bb14ce96a17f73da len=8628779
-OK: copy == official + patches only
+APPLY P08-renderer-ipc-socket-paths-linux -> js/chunk-common.c5d81261.js
+6 patch(es) applied, 0 skipped
+REVERT … occurrences=1 (background.js ×5, js/chunk-common.c5d81261.js ×1)
+background.js official sha256(16) = bb14ce96a17f73da len=8628779
+OK: background.js == official + patches only
+js/chunk-common.c5d81261.js official sha256(16) = 79d86d322e03308a len=4220823
+OK: js/chunk-common.c5d81261.js == official + patches only
 harness/app rebuilt
 
 $ RUN_TAG=run-2 HARNESS_EXIT_MS=10000 HARNESS_TIMEOUT=45 ./harness/run.sh
@@ -133,6 +138,40 @@ Extraits de `harness/logs/run-2.log` :
 
 ---
 
+## 4.1 Run isolé (B1/B3) sans toucher une pile live
+
+Toutes les voies sont surchargeables par env : `DSP_IPC_SOCKET`, `DSP_EVENT_SOCKET`,
+`CAST_IPC_SOCKET`, `CAST_EVENT_SOCKET`, `CAST_OWNER_LOCK`, `HARNESS_USER_DATA`,
+`XDG_CONFIG_HOME`, ports `DSP_SDP_PORT`/`DSP_SCP_PORT`/`DSP_EPI_PORTS`/`SYNERGY_WSS_PORT`
+(sous 32768 : la plage éphémère Linux 32768-60999 peut les voler), `CAST_SIGNALING_PORT`,
+`CAST_TIMESYNC_PORT`, `CAST_PORT`, identités `CAST_IDENTITY_*`/`DSP_IDENTITY_PATH`.
+
+```console
+$ XDG_CONFIG_HOME=/tmp/oc-t26-iso/config HARNESS_USER_DATA=/tmp/oc-t26-iso/userdata \
+  DSP_IPC_SOCKET=/tmp/oc-t26-iso/dsp-ipc DSP_EVENT_SOCKET=/tmp/oc-t26-iso/dsp-event \
+  DSP_SDP_PORT=21050 DSP_SCP_PORT=21052 DSP_EPI_PORTS=26888,27888,28888 \
+  SYNERGY_WSS_PORT=18080 CAST_SIGNALING_PORT=17236 CAST_TIMESYNC_PORT=17238 CAST_PORT=17236 \
+  CAST_IDENTITY_PUBLISH=/tmp/oc-t26-iso/cast-identity.json \
+  CAST_IDENTITY_KEY=/tmp/oc-t26-iso/cast-identity.pem CAST_IDENTITY_ID=/tmp/oc-t26-iso/cast-identity.id \
+  DSP_IDENTITY_PATH=/tmp/oc-t26-iso/cast-identity.json \
+  OCONNECT_SCP_IDENTITY_KEY=/tmp/oc-t26-iso/dsp-scp-identity.pem WFD_SINK_ENABLE=0 \
+  RUN_TAG=t26-iso HARNESS_EXIT_MS=12000 HARNESS_TIMEOUT=45 ./harness/run.sh
+```
+
+Résultats observés (2026-12-18, pile live du lead laissée intacte : Electron `$PWD`-scopé,
+sockets `$PWD` isolés) :
+- `EXIT=0`, 0 `UNCAUGHT`/`REJECTION`, 0 Electron résiduel ;
+- `render.log` : `{"socketPath":"/tmp/oc-t26-iso/dsp-ipc"}` pour `/statistics_record`,
+  `/check_local_network_permission`, `/enable_senseless_discovery`, `/get_qr_info` —
+  **0 `ECONNREFUSED`**, 0 `127.0.0.1:80` ;
+- `dsp-service.log` : `/statistics_record -> 200` (dont 2 appels renderer déclenchés par
+  clic CDP sur l'onglet Appareils), routes B2 encore `404` (§3.1 de la matrice) ;
+- B3 (shim seul, ports 17336/17338) : 1er `phoneCast.exe 1 0` prend verrou+socket+port et
+  journalise stdout/stderr ; 2e lancement → `propriétaire unique déjà actif … keepalive`,
+  port toujours détenu par le 1er pid ; arrêt → verrou/socket/port libérés.
+
+---
+
 ## 5. Ce qui ne marche pas encore / limites connues
 
 | Sujet | Constat | Traitement |
@@ -140,7 +179,8 @@ Extraits de `harness/logs/run-2.log` :
 | **Quitter proprement** | `app.quit()` déclenche `before-quit` (`background.js:2:379956`) : si le hash vaut `#/` il rappelle `app.quit()` en boucle ; et le `close` de `win#2` fait `j.window=null, j.window.blur()` → `TypeError: Cannot set property window … has only a getter`. Sur non-win, `close` de la fenêtre principale fait `preventDefault()+hide()` (comportement macOS). | **harnais** : auto-exit par `app.exit(0)` (sortie immédiate propre, enfants tués). Le chemin de fermeture officiel n'est pas patché (hors chemin de boot, ~4 ko minifiés, comportement tray à redéfinir). |
 | **dsp-service réel** | `src/dsp-service/main.py` est livré par T1 (branche `plasma/swarm-dsp-ipc-sw-dsp-ipc`, commit `47c3aff`) mais pas encore mergé ici. | `harness-main.js` le détecte et lance `python3 -m main` (cwd `src/dsp-service`, log `harness/logs/dsp-service.log`) ; sinon repli `harness/stubs/dsp-stub.js`. **Testé** en copiant temporairement `src/dsp-service` de T1 : `dsp-service (real, …) pid=…`, `dsp-service prêt : IPC /tmp/oplus-dsp-ipc, événements /tmp/oplus-dsp-event`, `IPC GET /logout -> 404`, fenêtres chargées, 0 `UNCAUGHT`/`REJECTION`, exit 0 (`harness/logs/run-dsp*.log`). |
 | **shim neon-bridge (T3)** | `harness/shims/neon-bridge/index.js` pas encore livré ; repli Proxy `harness/stubs/neon-bridge/index.js`. | chemin surveillé : `process.dlopen` charge le shim s'il existe (vérifié avec un shim temporaire : `-> shim …/harness/shims/neon-bridge/index.js`). |
-| **cast / phoneCast** | `cast-service` n'est lancé par l'app qu'à `phoneStartMirror` ; pas déclenché pendant un run de boot. | lanceur testé isolément : `harness/app/app_process/cast_service/phoneCast.exe 1 0` → cast-service démarre (`odmf_id=…`, signalisation `0.0.0.0:7236`, sockets IPC/événements), arrêt SIGTERM propre. |
+| **cast / phoneCast** | `cast-service` n'est lancé par l'app qu'à `phoneStartMirror` ; pas déclenché pendant un run de boot. **Propriétaire unique** (B3) : verrou `flock` sur `${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}` tenu par le propriétaire du socket/port 7236 ; le lanceur `phoneCast.exe` et `harness-main.js` réutilisent le socket existant (keepalive `sleep`, journalisé) au lieu d'ouvrir une 2e instance. `./scripts/run-lan.sh --status` affiche le pid qui tient le port et l'état du verrou. | lanceur testé isolément : `phoneCast.exe 1 0` prend verrou + socket + port, journalise stdout/stderr ; un 2e lancement reste keepalive et ne prend ni socket ni port ; arrêt → verrou/socket/port libérés. `harness-main.js` court-circuite le spawn si socket active ou verrou tenu. |
+| **B1 renderer** | `js/chunk-common.c5d81261.js` patché (P08). Run isolé (`HARNESS_USER_DATA`, `XDG_CONFIG_HOME`, sockets `/tmp/oc-t26-iso/*`, ports 21050/21052/26888-28888/18080/17236) : le renderer émet `{\"socketPath\":\"/tmp/oc-t26-iso/dsp-ipc\"}` (0 `ECONNREFUSED`, 0 `127.0.0.1:80`), `/statistics_record` renderer → 200, 0 `UNCAUGHT`/`REJECTION`. Les routes renderer encore en 404 (`/check_local_network_permission`, `/enable_senseless_discovery`, `/get_qr_info`) sont les routes **B2** absentes du socle (T24). | P08 résolu ; B2 hors périmètre harnais. |
 | **B07 cast-service/output** | `读取目录失败: ENOENT … /cast-service/output` au constructeur `CastManager` : bruit non bloquant (fenêtre d'erreur). | laissé tel quel (ne pas créer le dossier). |
 | **Xvfb absent** | pas de `xvfb-run`/`Xvfb`, `--ozone-platform=headless` segfaultait sur 17.x. | runs bornés sur `DISPLAY=:0` (`HARNESS_EXIT_MS`, `timeout`, `--no-sandbox`). |
 | **`getRcUrl`/RC/EX** | pas de service RC/EX Linux (hors périmètre) ; les appels échouent proprement (ENOENT socket). | — |

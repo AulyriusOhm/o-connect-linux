@@ -181,12 +181,22 @@ function fmtArg(a) {
 
 const rawSpawnSync = cp.spawnSync;
 const CAST_IPC = process.env.CAST_IPC_SOCKET || '/tmp/oplus-cast-ipc';
+const CAST_LOCK = process.env.CAST_OWNER_LOCK || (CAST_IPC + '.lock');
 function castServiceActive() {
   if (!fs.existsSync(CAST_IPC)) return false;
   const probe = 'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(0.2)\ntry:\n s.connect(sys.argv[1])\nexcept OSError:\n sys.exit(1)\nfinally:\n s.close()';
   try {
     const r = rawSpawnSync('python3', ['-c', probe, CAST_IPC], { timeout: 1500, stdio: 'ignore' });
     return r.status === 0;
+  } catch (_) {
+    return false;
+  }
+}
+function castLockHeld() {
+  if (!fs.existsSync(CAST_LOCK)) return false;
+  try {
+    const r = rawSpawnSync('flock', ['-n', CAST_LOCK, '-c', 'true'], { timeout: 1500, stdio: 'ignore' });
+    return r.status === 1;
   } catch (_) {
     return false;
   }
@@ -202,11 +212,16 @@ for (const fn of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFil
         ' cwd=' + (opts && opts.cwd) + ' shell=' + (opts && opts.shell) +
         ' windowsHide=' + (opts && opts.windowsHide) + ' detached=' + (opts && opts.detached));
     try {
-      if (fn === 'spawn' && /(?:^|[\\/])phoneCast\.exe$/.test(cmd) && castServiceActive()) {
-        log('SPAWN phoneCast.exe court-circuité : cast-service permanent actif sur ' + CAST_IPC + ' -> keepalive (pas de 2e instance)');
-        const keep = orig.call(this, '/bin/sleep', ['2147483647'], opts);
-        trackChild(keep, cmd);
-        return keep;
+      if (fn === 'spawn' && /(?:^|[\\/])phoneCast\.exe$/.test(cmd)) {
+        const socketActive = castServiceActive();
+        const lockHeld = castLockHeld();
+        if (socketActive || lockHeld) {
+          log('SPAWN phoneCast.exe court-circuité : propriétaire unique actif (socket ' + CAST_IPC + ' active=' + socketActive + ', verrou ' + CAST_LOCK + ' tenu=' + lockHeld + ') -> keepalive, réutilisation du socket existant (pas de 2e instance)');
+          const keep = orig.call(this, '/bin/sleep', ['2147483647'], opts);
+          trackChild(keep, cmd);
+          return keep;
+        }
+        log('SPAWN phoneCast.exe : aucun propriétaire actif (verrou libre, socket absente) -> lancement du shim ' + cmd);
       }
       const out = orig.apply(this, args);
       if (fn !== 'spawnSync' && fn !== 'execSync' && fn !== 'execFileSync') trackChild(out, cmd);
@@ -254,6 +269,13 @@ net.connect = function (...args) {
 
 const { app, BrowserWindow } = require('electron');
 const SHOTS = path.join(HARNESS_ROOT, 'logs', 'shots');
+
+if (process.env.HARNESS_USER_DATA) {
+  fs.mkdirSync(process.env.HARNESS_USER_DATA, { recursive: true });
+  app.setPath('userData', process.env.HARNESS_USER_DATA);
+  app.setPath('sessionData', process.env.HARNESS_USER_DATA);
+  log('userData isolé = ' + process.env.HARNESS_USER_DATA);
+}
 
 if (process.env.HARNESS_HEADLESS === '1') {
   app.commandLine.appendSwitch('ozone-platform', 'headless');

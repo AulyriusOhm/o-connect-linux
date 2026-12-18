@@ -39,21 +39,33 @@ fs.writeFileSync(p, JSON.stringify(j, null, 2));
 cp -a harness/harness-main.js "$APP/resources/app/harness-main.js"
 
 # phoneCast.exe -> real cast-service (src/cast-service, python3 -m main <argv...>).
+# Un seul propriétaire à la fois (flock sur $CAST_OWNER_LOCK) : le socket IPC et le port 7236
+# appartiennent au processus qui tient le verrou ; un 2e lancement (UI) réutilise le socket
+# existant et reste vivant pour l'UI, sans jamais prendre /tmp/oplus-cast-event.
 cat > "$APP/app_process/cast_service/phoneCast.exe" <<'SHIM'
 #!/usr/bin/env bash
 # HARNESS ONLY - stand-in for the Windows Qt binary app_process/cast_service/phoneCast.exe.
-# Un cast-service permanent répond déjà sur la socket IPC (docs/CAST-E2E.md §6) :
-# rester vivant pour l'UI au lieu de lancer une 2e instance qui échouerait.
+set -u
+DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$DIR/../../../.." && pwd)
 IPC="${CAST_IPC_SOCKET:-/tmp/oplus-cast-ipc}"
-if [ -S "$IPC" ] && python3 -c 'import socket,sys
-s=socket.socket(socket.AF_UNIX); s.settimeout(0.2)
-try: s.connect(sys.argv[1])
-except OSError: sys.exit(1)
-finally: s.close()' "$IPC" 2>/dev/null; then
+LOCK="${CAST_OWNER_LOCK:-$IPC.lock}"
+LOG="${OC_CAST_LOG:-$ROOT/harness/logs/cast-service.log}"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+say() { printf '%s phoneCast.exe[%s] %s\n' "$(date -Is)" "$$" "$*" >> "$LOG"; }
+exec 9>"$LOCK" || { say "verrou $LOCK non ouvrable"; exit 1; }
+if ! flock -n 9; then
+  say "propriétaire unique déjà actif ($LOCK) -> réutilisation de $IPC, keepalive (argv: $*)"
+  for _ in $(seq 1 50); do [ -S "$IPC" ] && break; sleep 0.1; done
+  if [ ! -S "$IPC" ]; then
+    say "ERREUR: verrou $LOCK tenu mais socket $IPC absente"
+    exit 3
+  fi
   exec sleep 2147483647
 fi
-cd "$(dirname "$0")/../../../../src/cast-service" || exit 1
-exec python3 -m main "$@"
+say "verrou acquis ($LOCK) -> démarrage cast-service (argv: $*)"
+cd "$ROOT/src/cast-service" || { say "src/cast-service introuvable"; exit 1; }
+exec python3 -m main "$@" >> "$LOG" 2>&1
 SHIM
 chmod +x "$APP/app_process/cast_service/phoneCast.exe" harness/run.sh
 

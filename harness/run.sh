@@ -17,8 +17,30 @@ HARD="${HARNESS_TIMEOUT:-70}"
 
 ELECTRON=node_modules/.bin/electron
 
+# Sockets surchargeables (RUN isolé sans toucher une pile live) : mêmes noms que src/*-service.
+DSP_IPC_SOCKET="${DSP_IPC_SOCKET:-/tmp/oplus-dsp-ipc}"
+DSP_EVENT_SOCKET="${DSP_EVENT_SOCKET:-/tmp/oplus-dsp-event}"
+CAST_IPC_SOCKET="${CAST_IPC_SOCKET:-/tmp/oplus-cast-ipc}"
+CAST_EVENT_SOCKET="${CAST_EVENT_SOCKET:-/tmp/oplus-cast-event}"
+export DSP_IPC_SOCKET DSP_EVENT_SOCKET CAST_IPC_SOCKET CAST_EVENT_SOCKET
+
+SCOPED_ELECTRONS=""
+list_scoped_electrons() {
+  SCOPED_ELECTRONS=""
+  local pid cwd cmdline
+  for pid in $(pgrep -f "[n]ode_modules/electron/dist/electron" 2>/dev/null); do
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+    cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+    case "$cmdline" in
+      *"$PWD/harness/app"*) SCOPED_ELECTRONS="$SCOPED_ELECTRONS $pid" ;;
+      *) [ "$cwd" = "$PWD" ] && SCOPED_ELECTRONS="$SCOPED_ELECTRONS $pid" ;;
+    esac
+  done
+}
+
 kill_leftovers() {
-  pkill -9 -f "[n]ode_modules/electron/dist/electron" 2>/dev/null
+  list_scoped_electrons
+  [ -n "$SCOPED_ELECTRONS" ] && kill -9 $SCOPED_ELECTRONS 2>/dev/null
   # services spawned by a previous harness run (matched by cwd inside this worktree only)
   for pid in $(pgrep -f "python3 -m main" 2>/dev/null); do
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
@@ -30,7 +52,7 @@ kill_leftovers() {
 
 kill_leftovers
 sleep 1
-rm -f /tmp/oplus-dsp-ipc /tmp/oplus-dsp-event /tmp/oplus-cast-ipc /tmp/oplus-cast-event
+rm -f "$DSP_IPC_SOCKET" "$DSP_EVENT_SOCKET" "$CAST_IPC_SOCKET" "$CAST_EVENT_SOCKET"
 mkdir -p harness/logs
 cp -p harness/harness-main.js harness/app/resources/app/harness-main.js
 
@@ -39,9 +61,11 @@ HARNESS_LOG="$PWD/$INT" HARNESS_EXIT_MS="$EXIT_MS" \
 RC=$?
 
 # Electron leaves zygote/utility helpers behind once the browser is gone: sweep them, otherwise
-# they keep ~/.config/O+Connect/SingletonLock and the next run exits silently with code 0.
+# they keep the userData SingletonLock and the next run exits silently with code 0.
 kill_leftovers
-LEFT=$(pgrep -cf "[n]ode_modules/electron/dist/electron")
+list_scoped_electrons
+LEFT=0
+for pid in $SCOPED_ELECTRONS; do LEFT=$((LEFT + 1)); done
 
 echo "EXIT=$RC (124 = hard timeout, 0 = app self-exited) log=$OUT internal=$INT leftover-electron=$LEFT"
 grep -E "WINDOW created|did-finish-load|ready-to-show|did-fail-load|SELF-EXIT|UNCAUGHT|REJECTION|APP call" "$INT" 2>/dev/null | tail -20
