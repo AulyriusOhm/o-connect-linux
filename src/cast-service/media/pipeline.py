@@ -28,7 +28,7 @@ from gi.repository import Gst  # noqa: E402
 
 log = logging.getLogger(__name__)
 
-STUN_SERVER = "stun://stun.l.google.com:19302"
+STUN_SERVER = os.environ.get("CAST_STUN_SERVER", "stun://stun.l.google.com:19302")
 
 VIDEO_CHAINS: dict[str, dict] = {
     "H265": {
