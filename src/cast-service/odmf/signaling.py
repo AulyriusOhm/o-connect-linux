@@ -103,10 +103,14 @@ class ControlConfig:
         return self.width, self.height, False
 
     def wants_video_only(self) -> bool:
-        """Offre sans `m=audio` : Extended Display, sortie audio téléphone, ou forcé."""
-        if self.force_video_only is not None:
-            return bool(self.force_video_only)
-        return self.cast_mode == 3 or self.audio_output_source != 0
+        """Offre sans `m=audio` : défaut (tél 17.x refuse `m=audio`), Extended Display,
+        sortie audio téléphone, ou forcé. `force_video_only=False` ne réactive l'audio
+        que hors Extended Display et hors sortie téléphone (`CAST_VIDEO_ONLY=0`)."""
+        if self.cast_mode == 3 or self.audio_output_source != 0:
+            return True
+        if self.force_video_only is None:
+            return True
+        return bool(self.force_video_only)
 
 
 def _pick(params: dict, *names: str):

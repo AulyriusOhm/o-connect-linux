@@ -11,8 +11,9 @@ avec des sockets isolés dans un dossier temporaire, puis joue le téléphone :
   l'officiel, avec les `}}` parasites) -> cible 1272x2772@60 ;
 * deux sockets ODMF (bus vidéo 8 chiffres, bus audio 13 chiffres) sur loopback :
   auth ECDH P-256, `AuthSuccess`, `PairRequest`/`PairSuccess` ;
-* offre du PC : `a=group:BUNDLE`, `m=video`, `a=recvonly`, H265, `b=AS:10000` /
-  `x-google-min/max-bitrate` ; `SET_PARAMETER` 1272x2772@60 ; `TimeSyncServer` ;
+* offre du PC : `a=group:BUNDLE video0`, `m=video` seul (le tél 17.x refuse
+  `m=audio`), `a=recvonly`, H265, `b=AS:10000` / `x-google-min/max-bitrate` ;
+  `SET_PARAMETER` 1272x2772@60 ; `TimeSyncServer` ;
 * le téléphone répond (webrtcbin `sendonly`) et envoie un vrai flux H.265 (capture) ;
 * le PC décode (`libde265dec`) et émet `onCastSuccess` sur la socket d'événements ;
 * `REMOTE_DISCONNECT` du téléphone -> `onCastEnd`, puis arrêt propre (SIGTERM, code 0).
@@ -164,11 +165,10 @@ def _make(factory: str, **properties) -> Gst.Element:
 class PhoneMedia:
     """Le téléphone : répond à l'offre du PC (`sendonly`), envoie le H.265 et l'OPUS.
 
-    L'offre du PC est `recvonly` (m=audio puis m=video) : on ajoute deux
-    transceivers `sendonly` (OPUS puis H265) AVANT `set-remote-description`, sinon
-    webrtcbin crée des transceivers `recvonly` et l'answer reste sans média. Les
-    chaînes `audiotestsrc ! opusenc ! rtpopuspay` et `filesrc ! qtdemux ! h265parse !
-    rtph265pay ! queue` sont montées sur les pads entrants dès qu'ils existent.
+    L'offre par défaut est `m=video` seul (`recvonly`) : on n'ajoute qu'un transceiver
+    vidéo `sendonly` AVANT `set-remote-description`, sinon webrtcbin crée un
+    transceiver `recvonly` et l'answer reste sans média. Si l'offre porte `m=audio`
+    (`CAST_VIDEO_ONLY=0`), on ajoute aussi le transceiver audio OPUS `sendonly`.
     """
 
     def __init__(self, source: str, runner: Runner, *, on_answer, on_candidate) -> None:
@@ -188,11 +188,9 @@ class PhoneMedia:
         video_caps = Gst.Caps.from_string(
             "application/x-rtp,media=video,encoding-name=H265,clock-rate=90000,payload=96;"
             "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=97")
+        self.audio_caps = audio_caps
+        self.video_caps = video_caps
         self.keep.extend((audio_caps, video_caps))
-        self.webrtc.emit("add-transceiver",
-                         GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, audio_caps)
-        self.webrtc.emit("add-transceiver",
-                         GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, video_caps)
 
         self.audio = Gst.parse_bin_from_description(
             "audiotestsrc is-live=true wave=silence ! audio/x-raw,rate=48000,channels=2 "
@@ -214,8 +212,16 @@ class PhoneMedia:
             raise RuntimeError(f"offre du PC illisible ({result})")
         remote = GstWebRTC.WebRTCSessionDescription.new(
             GstWebRTC.WebRTCSDPType.OFFER, message)
+        kinds = sdp_tools.media_kinds(sdp)
 
         def apply() -> None:
+            if "audio" in kinds:
+                self.webrtc.emit(
+                    "add-transceiver",
+                    GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, self.audio_caps)
+            self.webrtc.emit(
+                "add-transceiver",
+                GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, self.video_caps)
             self.webrtc.emit(
                 "set-remote-description", remote,
                 Gst.Promise.new_with_change_func(self._on_remote_set, None, None))
@@ -502,6 +508,7 @@ class EventLog:
 def child_env(tmpdir: Path, port: int, timesync_port: int, sink: str) -> dict:
     env = dict(os.environ)
     env.pop("ODMF_AUTH", None)
+    env.pop("CAST_VIDEO_ONLY", None)
     env.update({
         "CAST_IPC_SOCKET": str(tmpdir / "cast-ipc.sock"),
         "CAST_EVENT_SOCKET": str(tmpdir / "cast-event.sock"),
@@ -665,17 +672,17 @@ async def run(args) -> int:
               f"{len(offer)} o" if offer else str(phone.video.commands_seen()[-6:]))
         if offer:
             lines = offer.splitlines()
-            check("a=group:BUNDLE" in offer, "offre avec a=group:BUNDLE (max-bundle)")
-            check(sdp_tools.media_kinds(offer) == ["audio", "video"],
-                  "F13 : audio_output_source=0 (PC) -> offre m=audio puis m=video",
+            check("a=group:BUNDLE video0" in offer,
+                  "offre avec a=group:BUNDLE video0 (max-bundle)")
+            check(sdp_tools.media_kinds(offer) == ["video"]
+                  and "m=audio" not in offer,
+                  "T44 : offre vidéo seule par défaut (le tél 17.x refuse m=audio)",
                   str(sdp_tools.media_kinds(offer)))
             directions = sdp_tools.directions(offer)
-            check(directions.get("video") == "recvonly"
-                  and directions.get("audio") == "recvonly",
-                  "m=audio et m=video recvonly", json.dumps(directions))
-            check(any(l.startswith("a=rtpmap:111 OPUS/48000") for l in lines),
-                  "transceiver audio OPUS/48000 payload 111",
-                  str([l for l in lines if "opus" in l.lower()][:2]))
+            check(directions.get("video") == "recvonly" and "audio" not in directions,
+                  "m=video recvonly, aucun m=audio", json.dumps(directions))
+            check("m=video 9 " in offer and "a=bundle-only" not in offer,
+                  "transport vidéo actif (port 9), pas bundle-only")
             check("a=rtpmap:96 H265/90000" in offer and "b=AS:10000" in offer
                   and "a=x-google-min-bitrate:10000" in offer
                   and "a=x-google-max-bitrate:10000" in offer,
@@ -711,8 +718,8 @@ async def run(args) -> int:
         answer_lines = [l for l in answer.splitlines()
                         if l.startswith(("m=", "a=send", "a=recv", "a=mid", "a=rtpmap"))]
         check("a=sendonly" in answer and "m=video" in answer
-              and "a=mid:video1" in answer and "m=audio" in answer,
-              "answer du téléphone : m=audio + m=video a=sendonly (mid audio0/video1)",
+              and "a=mid:video0" in answer and "m=audio" not in answer,
+              "answer du téléphone : m=video a=sendonly (mid video0), sans m=audio",
               str(answer_lines))
 
         try:
@@ -734,15 +741,11 @@ async def run(args) -> int:
               and ("glimagesink" in render or "waylandsink" in render
                    or "fakesink" in render),
               "branche vidéo montée (glimagesink/waylandsink, fakesink si sans écran)")
-        audio_render = next((l.strip() for l in log_text.splitlines()
-                             if "branche audio" in l), "")
-        print(f"  audio PC : {audio_render[-140:]}", flush=True)
-        check("première trame audio décodée (OPUS -> PCM)" in log_text,
-              "F13 : première trame audio OPUS décodée/routée vers la sortie PC",
-              audio_render[-120:])
-        check("branche audio" in audio_render and "rtpopusdepay" in audio_render,
-              "branche audio montée (rtpopusdepay -> opusdec -> sortie PC)",
-              audio_render[-120:])
+        check("branche audio" not in log_text
+              and "première trame audio décodée" not in log_text,
+              "T44 : offre vidéo seule → aucune branche audio montée")
+        check("pad entrant ignoré" not in log_text,
+              "T44 : aucun pad entrant ignoré (pas de m=audio résiduel)")
         check("MEDIA STATS (consult" in log_text and "frames=" in log_text,
               "B7 : MediaStats (frames/fps/bitrate) journalisés au consult",
               next((l.strip() for l in log_text.splitlines()
@@ -807,8 +810,8 @@ async def run(args) -> int:
               and audio_evt and events.audio_output_body == {"audio_output_source": 1},
               "F13 : /change_audio_output 1 -> 200 + onAudioOutputChanged",
               json.dumps(reply) + " " + str(events.audio_output_body))
-        check("première trame audio décodée" in log_path.read_text(errors="replace"),
-              "F13 : trame audio effectivement décodée pendant la session")
+        check("branche vidéo H265" in log_path.read_text(errors="replace"),
+              "T44 : session vidéo toujours active après /change_audio_output")
 
         section("(g) fin de session : REMOTE_DISCONNECT -> onCastEnd")
         await phone.send_remote_disconnect()

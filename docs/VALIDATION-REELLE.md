@@ -204,7 +204,7 @@ pilote XTest/uinput).
 | Notification | `VerificationCode` ou `SYNERGY_NOTIFICATION_ADD` | `receiveNotificationAdd` / toast natif (`gdbus`/`notify-send`) + clic/fermeture |
 | Fichiers | demander la liste (1001) puis envoyer/recevoir | `FileTransferCmdBody` 1001→1002, 1004, 2001, 2003 dans les logs dsp/canal B |
 | Input PC→tél | (T28) taper/cliquer côté PC | publication `input_service` sur `Oplus_Cast` (dispatch 61) / socket KMS 36931 |
-| Audio | `/start_mirror` avec `audio_output_source=0` (défaut UI = sortie PC) puis attendre la trame OPUS ; bascule `curl --unix-socket /tmp/oplus-cast-ipc 'http://localhost/change_audio_output?scope=1&params=eyJhdWRpb19vdXRwdXRfc291cmNlIjoxfQ=='` (= base64 de `{"audio_output_source":1}` = téléphone) | `première trame audio décodée (OPUS -> PCM)` dans `cast-service.log` (branche `rtpopusdepay ! opusdec`), événement `onAudioOutputChanged` |
+| Audio | lancer cast-service avec `CAST_VIDEO_ONLY=0` (opt-in ; par défaut vidéo seule, le tél 17.x refuse `m=audio`), `/start_mirror` avec `audio_output_source=0` (sortie PC) puis attendre la trame OPUS ; bascule `curl --unix-socket /tmp/oplus-cast-ipc 'http://localhost/change_audio_output?scope=1&params=eyJhdWRpb19vdXRwdXRfc291cmNlIjoxfQ=='` (= base64 de `{"audio_output_source":1}` = téléphone) | `première trame audio décodée (OPUS -> PCM)` dans `cast-service.log` (branche `rtpopusdepay ! opusdec`), événement `onAudioOutputChanged` |
 | Appels | appel entrant sur le téléphone | `incallui_info` (databus) + notification d'appel |
 | Déconnexion UI | bouton Déconnecter ou `/stop_connection` | `connect_callback onDisconnected`, `onAgentLost`, carte retirée, session EPI fermée |
 
@@ -226,7 +226,7 @@ python3 src/dsp-service/selftest_filetransfer.py  # 53/53
 python3 src/rc-service/selftest.py                # 68/68
 source scripts/oc_gst_env.sh
 python3 src/cast-service/ipc/selftest.py          # 52/52
-python3 src/cast-service/odmf/selftest.py         # 77/77
+python3 src/cast-service/odmf/selftest.py         # 79/79
 python3 src/cast-service/media/selftest.py        # VERDICT OK
 python3 src/cast-service/selftest_e2e.py          # 47/47
 node harness/shims/neon-bridge/selftest.js        # 147/147

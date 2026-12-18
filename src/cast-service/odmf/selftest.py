@@ -242,8 +242,8 @@ async def check_signaling() -> None:
     media = factory.last()
     check("create_offer" in [call[0] for call in media.calls],
           "la MediaSession a reçu create_offer (bus initiateur)")
-    check(media.video_only is False,
-          "F13 : audio_output_source=0 (PC) -> offre avec transceiver audio (video_only=False)")
+    check(media.video_only is True,
+          "T44 : audio_output_source=0 → offre vidéo seule par défaut (le tél 17.x refuse m=audio)")
     # `SetVideoResolutionAndBitrate` doit précéder la négociation : la plage de débit
     # n'existe que dans la description locale (spec §4.4, docs/DIAGNOSTIC-VIDEO.md).
     names = [call[0] for call in media.calls]
@@ -426,6 +426,14 @@ async def check_signaling() -> None:
     cfg_ext = ControlConfig(port=0, host="127.0.0.1", cast_mode=3, audio_output_source=0)
     check(cfg_ext.wants_video_only() is True,
           "cast_mode=3 (Extended Display) -> video_only=True")
+    cfg_audio = ControlConfig(port=0, host="127.0.0.1", force_video_only=False,
+                              audio_output_source=0)
+    check(cfg_audio.wants_video_only() is False,
+          "CAST_VIDEO_ONLY=0 (force_video_only=False) -> m=audio réactivé en mode standard PC")
+    cfg_audio_phone = ControlConfig(port=0, host="127.0.0.1", force_video_only=False,
+                                    audio_output_source=1)
+    check(cfg_audio_phone.wants_video_only() is True,
+          "CAST_VIDEO_ONLY=0 + sortie téléphone -> vidéo seule malgré tout")
 
 
 def cfg_fields_ok(cfg) -> bool:

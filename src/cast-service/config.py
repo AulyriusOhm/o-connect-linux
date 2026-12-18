@@ -64,10 +64,10 @@ DEFAULT_HEIGHT = int(os.environ.get("CAST_DEFAULT_HEIGHT", "0"))
 # téléphone 17.x du run 2026-12-18) au lieu de 0x0. `0x0` désactive le repli.
 FALLBACK_WIDTH = int(os.environ.get("CAST_FALLBACK_WIDTH", "1272"))
 FALLBACK_HEIGHT = int(os.environ.get("CAST_FALLBACK_HEIGHT", "2772"))
-# Transceiver audio : par défaut (`auto`) l'audio est offert quand la sortie est le PC
-# (`audio_output_source == 0`) et jamais en Extended Display (`cast_mode == 3`).
-# `1` force l'offre vidéo seule (repli si le téléphone refuse `m=audio`), `0` l'offre
-# audio sauf Extended Display.
+# Transceiver audio : le téléphone 17.x refuse `m=audio` sur le chemin PC_CAST
+# (`Source Release` ~100 ms après ON_ALLOW ; 20/11 et 18/12 19:21) → offre vidéo
+# seule par défaut (`auto`). `CAST_VIDEO_ONLY=0` réactive `m=audio` hors Extended
+# Display et hors sortie téléphone, pour un futur téléphone qui l'accepterait.
 VIDEO_ONLY = os.environ.get("CAST_VIDEO_ONLY", "auto").strip().lower()
 # §4.2 : les clés sont prouvées, les valeurs par défaut ne le sont pas.
 ROTATES_WITH_CONTENT = os.environ.get("CAST_ROTATES_WITH_CONTENT", "1") != "0"
@@ -156,9 +156,10 @@ def make_media_session(
     `odmf/signaling.py` l'appelle une fois par session appairée, avec exactement ces
     quatre callbacks nommés ; les tests injectent `media.fake.FakeMediaSession`.
 
-    `video_only=True` : pas de transceiver audio dans l'offre (Extended Display,
-    sortie audio téléphone, ou repli `CAST_VIDEO_ONLY=1`). Sinon l'offre porte
-    `m=audio` (OPUS `recvonly`) puis `m=video`, comme le SDP officiel.
+    `video_only=True` (défaut) : pas de transceiver audio dans l'offre (téléphone
+    17.x qui refuse `m=audio`, Extended Display, sortie audio téléphone).
+    `CAST_VIDEO_ONLY=0` (`video_only=False`) ajoute `m=audio` (OPUS `recvonly`) puis
+    `m=video`, comme le SDP officiel, hors Extended Display et hors sortie téléphone.
     """
     factory = _resolve_session_class()
     return factory(on_local_description=on_local_description,

@@ -3,8 +3,11 @@
 Répartition officielle reproduite ici (`docs/ODMF-SINK-SPEC.md` §3.2 et §4.4) :
 
 * l'officiel ajoute un transceiver **audio** puis un transceiver **vidéo**, tous deux
-  `kRecvOnly` (`PCC/FUN_18044ebb0`) : le SDP local porte donc `m=audio` puis
-  `m=video`, chacun `a=recvonly` ;
+  `kRecvOnly` (`PCC/FUN_18044ebb0`) : quand l'audio est activé (`video_only=False`),
+  le SDP local porte `m=audio` puis `m=video`, chacun `a=recvonly` ; par défaut
+  (`video_only=True`, `CAST_VIDEO_ONLY=auto`) l'offre est **vidéo seule** car le
+  téléphone 17.x refuse `m=audio` sur le chemin PC_CAST (`Source Release` ~100 ms
+  après ON_ALLOW) ;
 * les codecs proposés sont ceux que le téléphone encode réellement (captures :
   H265 puis H264 en tête, VP8/VP9 en secours — cf. `odmf_sdp_answer_10nov_*.txt`) ;
 * le levier de qualité n°1 (`SetVideoResolutionAndBitrate`) est traduit en

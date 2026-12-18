@@ -8,7 +8,7 @@ que `media.base.MediaSession` : chaînes SDP, candidats ICE, `MediaStats`.
 ```
 base.py       frontière plan de contrôle <-> plan média (NE PAS MODIFIER)
 quality.py    tables de débit (SetVideoResolutionAndBitrate) et de fps (GetMaxCastFrameRate)
-sdp.py        SDP local : m=audio puis m=video recvonly, H265/H264 en tête, plage de débit
+sdp.py        SDP local : vidéo recvonly par défaut (audio opt-in CAST_VIDEO_ONLY=0), H265/H264 en tête, plage de débit
 pipeline.py   webrtcbin + STUN officiel, branches de réception montées dynamiquement
 session.py    GstMediaSession(MediaSession) : GStreamer isolé dans un thread GLib
 selftest.py   preuve autonome : émetteur local -> GstMediaSession, sans téléphone
@@ -81,9 +81,13 @@ contrôle doit appeler `set_bitrate_range()` **avant** `create_offer()` /
 
 ## SDP
 
-* `m=audio` puis `m=video`, tous deux `a=recvonly` (ordre des transceivers de
-  `PCC/FUN_18044ebb0`) ; `sdp.validate_local_description()` refuse toute autre
-  forme avant l'envoi.
+* **Par défaut, offre vidéo seule** : le téléphone 17.x refuse `m=audio` sur le
+  chemin PC_CAST (`Source Release` ~100 ms après ON_ALLOW, mesuré 20/11 et 18/12
+  19:21) ; `video_only=True` par défaut dans `config.make_media_session` et
+  `ControlConfig.wants_video_only()`. `CAST_VIDEO_ONLY=0` réactive `m=audio` (OPUS
+  `recvonly`) puis `m=video`, tous deux `a=recvonly` (ordre des transceivers de
+  `PCC/FUN_18044ebb0`), hors Extended Display et hors sortie téléphone ;
+  `sdp.validate_local_description()` refuse toute autre forme avant l'envoi.
 * Codecs proposés : **H265, H264, VP8, VP9** (numéros de payload 96..99 fixés par
   les caps du transceiver ; `a=rtpmap`/`a=fmtp` restent ceux de GStreamer).
   H265 en tête : c'est le codec des captures réelles
@@ -139,8 +143,9 @@ webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun
   `DISPLAY`), sinon `fakesink` (`--sink fake` pour forcer un test sans écran).
   `CAST_MEDIA_SINK` (`auto|gl|wayland|fake`) porte ce choix dans cast-service.
 * La branche audio n'est montée que si le téléphone envoie de l'audio (pad
-  `OPUS`) : le PC offre `m=audio` quand `audio_output_source == 0` (sortie PC) et
-  jamais en Extended Display / sortie téléphone (`video_only=True`).
+  `OPUS`). L'offre par défaut est vidéo seule (téléphone 17.x qui refuse
+  `m=audio`) ; `m=audio` n'est offert qu'avec `CAST_VIDEO_ONLY=0`, hors Extended
+  Display et hors sortie téléphone (`video_only=True` dans les autres cas).
 * Candidats ICE annoncés : IPv4 `UDP` `host` (hors loopback) et `srflx` seulement
   (`sdp.is_useful_ice_candidate`) ; les IPv6/TCP sont comptés et filtrés.
 * Le SDP retouché (`strip_rtcp_mux_only`, `inject_bitrate`) garde un seul
@@ -155,7 +160,8 @@ webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun
 | Plage de débit | `RtpParameters.encodings` du sender | `b=AS:` + `x-google-min/max-bitrate` dans le SDP |
 | Capacité matérielle | `support_h265_hardware_decoder` D3D11 | décodeur VA-API si présent, sinon logiciel ; `PC_HARDWARE_INFO.hardware_acceleration` doit être publié par le plan de contrôle |
 | SRTP désactivable (`ODMF-Srtp/Disabled/`) | field trial | non implémenté (DTLS-SRTP toujours actif) |
-| Extended Display (`cast_mode == 3`, vidéo seule) | pas de transceiver audio | `GstMediaSession(..., video_only=True)` (aussi `audio_output_source == 1` ou `CAST_VIDEO_ONLY=1`) |
+| Extended Display (`cast_mode == 3`, vidéo seule) | pas de transceiver audio | `GstMediaSession(..., video_only=True)` (défaut ; aussi `audio_output_source == 1` ou `CAST_VIDEO_ONLY=1`) |
+| Téléphone 17.x qui refuse `m=audio` | offre vidéo seule observée le 10:48 | défaut `video_only=True` ; audio opt-in `CAST_VIDEO_ONLY=0` |
 
 ## Autotest
 

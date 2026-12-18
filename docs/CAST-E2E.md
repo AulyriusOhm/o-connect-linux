@@ -53,10 +53,10 @@ second échouerait et l'UI verrait `PROCESS_EXIT`).
 
 ```
 source scripts/oc_gst_env.sh
-python3 src/cast-service/odmf/selftest.py     # 66/66
-python3 src/cast-service/ipc/selftest.py      # 42/42
+python3 src/cast-service/odmf/selftest.py     # 79/79
+python3 src/cast-service/ipc/selftest.py      # 52/52
 python3 src/cast-service/media/selftest.py    # VERDICT: OK (glimagesink + autoaudiosink)
-python3 src/cast-service/selftest_e2e.py      # 31/31, faux téléphone complet
+python3 src/cast-service/selftest_e2e.py      # 47/47, faux téléphone complet
 cd src/dsp-service && python3 -m engine.selftest && python3 selftest.py
 ```
 
@@ -65,19 +65,23 @@ avec des sockets dans un dossier temporaire et joue le téléphone : `cast_servi
 (t avec identité déjà publiée), `/start_mirror` (forme officielle `?scope=1&params=<b64>}}`,
 24 clés dont les 11 auparavant ignorées), deux sockets ODMF loopback (bus vidéo 8 chiffres,
 bus audio 13 chiffres), auth ECDH, `PairRequest`/`PairSuccess`, contrôle de l'offre
-(`a=group:BUNDLE`, `m=audio` OPUS + `m=video`, `recvonly`, `H265`, `b=AS:10000` +
-`x-google-min/max-bitrate`, pas de `rtcp-mux-only`), `SET_PARAMETER 1272x2772@60`,
+(`a=group:BUNDLE video0`, `m=video` à l'écoute port 9, `recvonly`, `H265`, `b=AS:10000` +
+`x-google-min/max-bitrate`, pas de `m=audio` ni de `rtcp-mux-only`), `SET_PARAMETER` 1272x2772@60,
 `TimeSyncServer`, candidats ICE (host IPv4 LAN + srflx seulement : IPv6/TCP filtrés et
 journalisés, `192.168.42.1` s'il est porté par l'hôte), réponse WebRTC du faux téléphone
-(webrtcbin `sendonly` audio OPUS + vidéo, VRAI flux H.265 + OPUS de capture), décodage PC
-(`première trame décodée (1272x2772)` et `première trame audio décodée (OPUS -> PCM)`),
-branches vidéo (`glimagesink`, sink `auto` ; `--sink fake` pour un runner sans écran) et
-audio (`rtpopusdepay ! opusdec ! audioconvert ! audioresample ! autoaudiosink`),
-lignes `MEDIA STATS` (frames/fps/bitrate) au consult, compteurs de bascules ICE,
-événement `onCastSuccess` sur la socket d'événements, routes chaudes
-`/change_welt_auto_hide`, `/change_show_front_windows` -> `onShowFrontWindows`,
-`/change_audio_output` -> `onAudioOutputChanged`, `REMOTE_DISCONNECT` -> `onCastEnd`,
-`/stop_all_cast` -> 0 session, arrêt SIGTERM code 0.
+(webrtcbin `sendonly`, VRAI flux H.265 de capture), décodage PC
+(`première trame décodée (1272x2772)`), branche vidéo
+(`glimagesink`, sink `auto` ; `--sink fake` pour un runner sans écran), lignes `MEDIA STATS`
+(frames/fps/bitrate) au consult, compteurs de bascules ICE, événement `onCastSuccess` sur la
+socket d'événements, routes chaudes `/change_welt_auto_hide`, `/change_show_front_windows` ->
+`onShowFrontWindows`, `/change_audio_output` -> `onAudioOutputChanged` (sans branche audio sur
+l'offre vidéo seule), `REMOTE_DISCONNECT` -> `onCastEnd`, `/stop_all_cast` -> 0 session, arrêt
+SIGTERM code 0.
+
+L'audio OPUS réel côté PC (`m=audio` dans l'offre) reste couvert par `media/selftest.py`
+(VRAI flux H.265 + OPUS décodé) et n'est proposé au téléphone qu'avec `CAST_VIDEO_ONLY=0` ;
+le téléphone 17.x réel refuse `m=audio` et relâche la capture (`REMOTE_DISCONNECT`
+« Source Release » ~100 ms après ON_ALLOW, §8).
 
 Port de signalisation : 7236 sur `127.0.0.1` s'il est libre, sinon port éphémère
 (la pile réelle n'est jamais perturbée ; forçable par `E2E_FAKE_PHONE_PORT`, ex.
@@ -202,3 +206,25 @@ cd "$(dirname "$0")/../../../../src/cast-service" && exec python3 -m main "$@"
    décodage, selftest 10/10). Au 15:5x le téléphone n'a aucun `:1C44`/7236 en
    écoute : le processus `com.oplus.cast` s'arrête après `startMirror` (à corriger
    côté tél) ; lancer `wfd_sink.py --host 192.168.42.10 --port 7236` dès qu'il écoute.
+
+## 8. T44 — offre vidéo seule par défaut (le téléphone 17.x refuse `m=audio`)
+
+Run réel du 2026-12-18 19:21 (tél CPH2791 17.20.11, `RecordVideoPermissionActivity`
+accepté → `screen_record_authorize allow_value=2` → PC répond `0` → 2 sockets ODMF
+7236, `AUTH SUCCESS` ×2, `PAIRED`, `SET_PARAMETER 1272x2772@60`, offre SDP avec
+`a=group:BUNDLE audio0 video1`, `m=audio` OPUS + `m=video` `bundle-only`, candidats
+ICE) : le téléphone envoie `REMOTE_DISCONNECT {"error":"Source Release"}` ~25–45 ms
+après l'offre, sans `SDP answer`. Même résultat aux tentatives 19:16 (avec/sans
+`/start_mirror`) ; le run 10:48 qui avait produit `SDP answer reçu (929 o)` et
+`première trame décodée` était en offre **vidéo seule** (`make_media_session` forçait
+`video_only=True` avant `ed33177`).
+
+Cause : le moteur ODMF/libortc du téléphone refuse `m=audio` sur le chemin PC_CAST
+(et, la vidéo étant `bundle-only`, le transport RTCP mux casse : `MEDIA_FAILED` /
+`SIG_LOCAL_LOST` → `OdmfManager.b0` envoie « Source Release »). Correctif :
+`ControlConfig.wants_video_only()` et `config.make_media_session` repassent à
+**vidéo seule par défaut** (`a=group:BUNDLE video0`, `m=video 9`, pas de `m=audio`,
+vidéo non `bundle-only`). `CAST_VIDEO_ONLY=0` réactive `m=audio` + `m=video` pour un
+futur téléphone qui l'accepterait (hors Extended Display et hors sortie téléphone).
+`media/selftest.py` garde la preuve du décodage OPUS dans ce mode opt-in ;
+`selftest_e2e.py` vérifie l'offre et la réponse **vidéo seule** par défaut.
