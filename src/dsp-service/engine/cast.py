@@ -567,6 +567,8 @@ async def cast_sequence(session, *, local_ip: str, identity_path: str,
     """
     state: CastState = session.cast
     state.last_error = None
+    state.cast_sent = False
+    state.record_authorized_reply = False
     step = float(os.environ.get("CAST_STEP_DELAY", "0.2"))
     delay = float(os.environ.get("CAST_SEQ_DELAY", "0.3"))
     try:

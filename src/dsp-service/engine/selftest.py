@@ -568,7 +568,7 @@ def setup_env(tmpdir: str) -> None:
                  "CAST_MIRAGE_KEYS", "SCP_IDENTITY_JSON", "CAST_IDENTITY_WAIT",
                  "DSP_KMS_PORT", "DSP_KMS_POINTER_PORT", "DSP_KMS_ENABLE",
                  "DSP_KMS_CRYPTO", "DSP_KMS_PASSWORD", "DSP_KMS_TEST_DATA",
-                 "DSP_KMS_DISPLAY_ID"):
+                 "DSP_KMS_DISPLAY_ID", "DSP_PC_START_MIRROR"):
         os.environ.pop(name, None)
     os.environ.update({
         "DSP_HOST": "127.0.0.1",
@@ -2033,6 +2033,88 @@ async def run() -> int:
     ok_recast_post = await wait_for(lambda: sum(
         1 for i in cast_items(phone) if i["cmd"] == "resolution") >= 4, 5)
     check(ok_recast_post, "extras post de la recast reçus")
+
+    # --------------------------- /start_mirror PC sans canal B (tél 17.x)
+    section("/start_mirror PC sans client canal B -> Oplus_Cast rsp_odmf_key (tél 17.x)")
+    sess_main = next((s for s in engine._epi.sessions if not s.closed), None)
+    if sess_main is not None:
+        await wait_for(lambda: sess_main.cast.cast_task is None
+                       or sess_main.cast.cast_task.done(), 4)
+    check(engine._wss.client_count == 0,
+          "aucun client WS canal B connecté (téléphone 17.x legacy)",
+          f"clients={engine._wss.client_count}")
+    trigger_file = os.environ.get("SYNERGY_TRIGGER_FILE", "")
+    items_before = len(cast_items(phone))
+    rsp_before_pc = sum(1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key")
+    with open(trigger_file, "w", encoding="utf-8") as handle:
+        json.dump({"event": "start_mirror", "source": "cast-service",
+                   "ts": int(time.time() * 1000),
+                   "params": {"deviceId": PHONE_ID}}, handle,
+                  separators=(",", ":"))
+    ok_pc = await wait_for(lambda: sum(
+        1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key")
+        >= rsp_before_pc + 1, 5)
+    check(ok_pc,
+          "/start_mirror (cast-service) -> nouveau rsp_odmf_key Oplus_Cast sans client WS",
+          f"rsp={sum(1 for i in cast_items(phone) if i['cmd'] == 'rsp_odmf_key')}")
+    check(not os.path.exists(trigger_file),
+          "fichier trigger /start_mirror PC consommé (supprimé)")
+    new_items = cast_items(phone)[items_before:]
+    new_cmds = [i["cmd"] for i in new_items]
+    check("pc_devicetype_supportodmf" in new_cmds
+          and "screen_record_authorize" in new_cmds
+          and "rsp_odmf_key" in new_cmds,
+          "séquence Oplus_Cast PC : sync -> extras -> rsp_odmf_key",
+          str(new_cmds[:6]))
+    new_rsp = next((i for i in new_items if i["cmd"] == "rsp_odmf_key"), None)
+    new_params = (json.loads(new_rsp["msg"]["msg_body"])
+                  if new_rsp and new_rsp["msg"].get("msg_body") else {})
+    check(new_params.get("port") == 7236
+          and new_params.get("server_ip") == "127.0.0.1"
+          and new_params.get("component_name") == ""
+          and bool(new_params.get("odmf_auth_info")),
+          "CastParams du /start_mirror PC : port 7236 + odmf_auth_info",
+          json.dumps({k: v for k, v in new_params.items()
+                      if k != "odmf_auth_info"}))
+    check(engine.wss_start_mirror_sent == 0
+          and any("aucun téléphone connecté" in line for line in logs),
+          "aucun envoi WS : déclenchement par le databus Oplus_Cast",
+          f"wss_sent={engine.wss_start_mirror_sent}")
+    if sess_main is not None:
+        await wait_for(lambda: sess_main.cast.cast_task is None
+                       or sess_main.cast.cast_task.done(), 4)
+    # garde d'autorisation par tentative de cast_sequence
+    allow_before = sum(1 for i in cast_items(phone)
+                       if i["cmd"] == "screen_record_authorize"
+                       and isinstance(i["body"], dict)
+                       and i["body"].get("allow_value") == 1)
+    phone.send_phone_ability("screen_record_authorize", {"allow_value": 0})
+    await asyncio.sleep(0.05)
+    phone.send_phone_ability("screen_record_authorize", {"allow_value": 0})
+    ok_auth_pc = await wait_for(lambda: sum(
+        1 for i in cast_items(phone) if i["cmd"] == "screen_record_authorize"
+        and isinstance(i["body"], dict)
+        and i["body"].get("allow_value") == 1) >= allow_before + 1, 2)
+    await asyncio.sleep(0.25)
+    allow_after = sum(1 for i in cast_items(phone)
+                      if i["cmd"] == "screen_record_authorize"
+                      and isinstance(i["body"], dict)
+                      and i["body"].get("allow_value") == 1)
+    check(ok_auth_pc and allow_after - allow_before == 1,
+          "nouvelle tentative PC : une réponse {allow_value: 1} (garde par séquence)",
+          f"avant={allow_before} après={allow_after}")
+    # switch DSP_PC_START_MIRROR=0 : plus de déclenchement databus sans client WS
+    os.environ["DSP_PC_START_MIRROR"] = "0"
+    rsp_off = sum(1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key")
+    with open(trigger_file, "w", encoding="utf-8") as handle:
+        json.dump({"event": "start_mirror", "source": "cast-service",
+                   "params": {}}, handle, separators=(",", ":"))
+    await wait_for(lambda: not os.path.exists(trigger_file), 2)
+    await asyncio.sleep(0.3)
+    check(sum(1 for i in cast_items(phone)
+              if i["cmd"] == "rsp_odmf_key") == rsp_off,
+          "DSP_PC_START_MIRROR=0 : /start_mirror sans client WS n'émet pas rsp_odmf_key")
+    os.environ.pop("DSP_PC_START_MIRROR", None)
 
     # --------------------------------------------------------- remote_devices
     section("appareils distants et cycle de vie")

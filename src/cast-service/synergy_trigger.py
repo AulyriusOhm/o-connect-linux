@@ -1,10 +1,12 @@
-"""Signal canal B (téléphone 17.x) déposé par cast-service sur `/start_mirror`.
+"""Trigger `start_mirror` déposé par cast-service sur `/start_mirror`.
 
 La route IPC `/start_mirror` de cast-service correspond au clic « Screencast » de
-l'UI 16.0.33. Le canal B `SynergyCmd` (WebSocket wss 8080) appartient à dsp-service :
-on dépose donc atomiquement un petit fichier JSON que `DspEngine` consomme pour
-émettre `SynergyCmd start_mirror` vers le téléphone connecté. Le déclencheur 14.x
-(adb, `emulator_trigger`) reste inchangé et indépendant.
+l'UI 16.0.33. dsp-service consomme ce fichier JSON pour : (a) émettre `SynergyCmd
+start_mirror` sur le canal B wss 8080 si un téléphone y est connecté, et (b)
+relancer la séquence databus `Oplus_Cast` (`rsp_odmf_key` + extras) sur la session
+TL du téléphone (chemin téléphone 17.x même sans client WebSocket, switch
+`DSP_PC_START_MIRROR`). Le déclencheur 14.x (adb, `emulator_trigger`) reste
+inchangé et indépendant.
 
 Chemin : `SYNERGY_TRIGGER_FILE` (défaut `/tmp/oplus-synergy-start-mirror`).
 """
@@ -45,5 +47,5 @@ def notify_start_mirror(params: Optional[dict] = None,
         except OSError:
             pass
         if log is not None:
-            log(f"signal canal B start_mirror non écrit ({path}) : {exc}")
+            log(f"trigger start_mirror non écrit ({path}) : {exc}")
         return False

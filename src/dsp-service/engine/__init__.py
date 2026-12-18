@@ -49,9 +49,14 @@ Points tranchés pour le portage Linux (à connaître du socle `dsp-ipc`) :
      session (`DSP_CAST_AUTOSTART=1`, équivalent legacy `EPI_CAST=1`), (b) à la
      réception de `phone_start_mirror` du téléphone (`Oplus_MacConnect` ou
      `cast_ability_sync`), (c) par `publish()` sur `Oplus_MacConnect`/`Oplus_Cast`
-     avec `key="phone_start_mirror"`. Correctifs ETAT-CAST : `screen_record_authorize`
+     avec `key="phone_start_mirror"`, (d) par le trigger `/start_mirror` de
+     cast-service (`SYNERGY_TRIGGER_FILE`) : envoi `SynergyCmd start_mirror` sur
+     le canal B s'il y a un client WS **et** publication `Oplus_Cast`
+     (`rsp_odmf_key` + extras) sur les sessions TL même sans client WS (chemin
+     téléphone 17.x legacy, switch `DSP_PC_START_MIRROR`, défaut 1).
+     Correctifs ETAT-CAST : `screen_record_authorize`
      reçu ⇒ réponse `{allow_value: 1}` (garde `record_authorized_reply` par
-     session), `CAST_EXTRA` par défaut
+     tentative de séquence), `CAST_EXTRA` par défaut
      `resolution=12722772,screen_record_authorize=1`.
   9. **Événements** : `on_event(event, body)` est appelé de façon synchrone dans
      la boucle — le socle relaie sur `/tmp/oplus-dsp-event` :
@@ -540,22 +545,44 @@ class DspEngine:
                     self.log("[wss] trigger /start_mirror reçu de cast-service "
                              f"{params}")
                     sent = self.start_mirror_from_pc(params)
-                    if sent:
+                    if sent or self.pc_start_mirror_databus_enabled():
                         self._trigger_cast_pc_start(params)
         except asyncio.CancelledError:
             return
 
-    def _trigger_cast_pc_start(self, params: dict) -> None:
-        """`/start_mirror` initié PC : publier aussi `Oplus_Cast` (rsp_odmf_key)."""
+    @staticmethod
+    def pc_start_mirror_databus_enabled() -> bool:
+        raw = os.environ.get("DSP_PC_START_MIRROR", "1").strip().lower()
+        return raw not in ("0", "false", "off", "no")
+
+    def _trigger_cast_pc_start(self, params: dict) -> int:
+        """`/start_mirror` initié PC : publier `Oplus_Cast` (rsp_odmf_key) sur
+        les sessions TL, avec ou sans client canal B (téléphone 17.x).
+
+        Le téléphone 17.x (OPSynergy 17.20.11 `pc.cast.scene` / `CastDbsReceiver`)
+        démarre le miroir sur `cast_ability_sync` `rsp_odmf_key` reçu du databus
+        `Oplus_Cast` ; le canal B `start_mirror` (`PCSynergyReceive` → scène 42 →
+        `restartCast`) ne s'applique qu'au plugin une fois son WebSocket ouvert
+        (`rspksc` → scène 2 → `startCast`).
+        """
         wanted = str(params.get("deviceId") or params.get("device_id")
                      or "").upper()
+        triggered = 0
         for session in list(self._epi.sessions):
             if session.closed or not session.qcqs or not session.peer_id:
                 continue
             did = (session.device_id or session.peer_id or "").upper()
             if wanted and did != wanted and session.peer_id.upper() != wanted:
                 continue
-            self._trigger_cast(session, "start_mirror canal B")
+            self._trigger_cast(session, "start_mirror PC")
+            triggered += 1
+        if triggered:
+            self.log(f"[cast] /start_mirror PC : cast_sequence Oplus_Cast "
+                     f"(rsp_odmf_key) demandée sur {triggered} session(s) TL")
+        else:
+            self.log("[cast] /start_mirror PC : aucune session TL appairée "
+                     "(téléphone non connecté SCP/EPI/TL)")
+        return triggered
 
     def _consume_synergy_trigger(self) -> Optional[dict]:
         path = self._synergy_trigger_file

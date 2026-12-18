@@ -84,9 +84,10 @@ class CastRoutes:
         result = self.service.start_mirror(params)
         try:
             if synergy_trigger.notify_start_mirror(params):
-                self.log("/start_mirror : signal canal B déposé pour dsp-service")
+                self.log("/start_mirror : trigger start_mirror (canal B + databus "
+                         "Oplus_Cast) déposé pour dsp-service")
         except Exception as exc:                              # noqa: BLE001
-            self.log(f"/start_mirror : signal canal B échoué: {exc!r}")
+            self.log(f"/start_mirror : trigger start_mirror échoué: {exc!r}")
         try:
             self.trigger()
         except Exception as exc:                              # noqa: BLE001
