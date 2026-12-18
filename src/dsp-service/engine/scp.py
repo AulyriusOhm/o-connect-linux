@@ -420,6 +420,10 @@ class ScpResponder:
         key_type = fields.get(2, 1)
         if not isinstance(key_type, int):
             key_type = 1
+        # Téléphone avec compte O+ : keyType=OOBKEY(2). On répond BOTH(3) pour tenter
+        # le handshake UKEY2 (aucun OOBKEY implémenté côté PC) ; le client accepte
+        # == local ou BOTH.
+        key_type_out = 3 if key_type == 2 else key_type
         phone_custom = fields.get(3, b"")
         if not isinstance(phone_custom, bytes):
             phone_custom = b""
@@ -436,7 +440,7 @@ class ScpResponder:
         link = fields.get(7, 1)
         if not isinstance(link, int):
             link = 1
-        sub = (pb_bytes(1, self.device_name.encode()) + pb_int(2, key_type)
+        sub = (pb_bytes(1, self.device_name.encode()) + pb_int(2, key_type_out)
                + pb_bytes(3, custom) + pb_int(4, 6) + pb_int(5, active)
                + pb_bytes(6, self.model_id.encode()) + pb_int(7, link))
         session.state["key_type"] = key_type
