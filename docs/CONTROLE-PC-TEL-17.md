@@ -170,15 +170,23 @@ modificateurs seuls sont ignorés), la répétition automatique d'une touche ten
 n'est pas générée, et la molette dépend de la saisie X11 passive (à vérifier
 en réel ; `/kms_scroll` reste disponible pour un appel direct).
 
+Limite téléphone 17.20.11 (T47) : le pointeur KMS (socket 36932) n'est armé par
+`KmsDbsReceiver` que si `CommonUtils.isLocalDeviceSupportKMShare()` est vrai,
+c.-à-d. un appareil **pliant** (`oplus.hardware.type.fold`) sous Oplus OS > 37.
+Sur CPH2791 non pliant, `kms_ability_sync` est bien reçu puis ignoré :
+`pointer.connected` reste `false`, les routes tactiles renvoient 501 ; le
+clavier/texte via `input_service` (socket 36931) fonctionne. `dbs_msg_payload`
+est sérialisé en chaîne JSON (format natif) depuis T47.
+
 ---
 
 ## 5. Tests
 
-* `python3 src/dsp-service/engine/selftest.py` : **252/252 OK** (+6 T46) —
+* `python3 src/dsp-service/engine/selftest.py` : **253/253 OK** (+6 T46, +1 T47) —
   `kms_click` bouton 2 down/up, `kms_long_press`, `kms_drag` (type 1/2/1),
   `kms_move` relatif type 0 vs `drag=True` type 2, `kms_input_text("café")`
-  → `key_events` commitText, et `mirror_input` pur (fractions/pixels, masque
-  boutons X11, keysyms texte/spécial/mod, arêtes clavier).
+  → `key_events` commitText, `dbs_msg_payload` en chaîne JSON (T47) et
+  `mirror_input` pur (fractions/pixels, masque boutons X11, keysyms texte/spécial/mod, arêtes clavier).
 * `python3 src/dsp-service/selftest.py` : **156/156 OK** (+20 T46) — 56 routes
   au contrat (44 + 12 KMS), toutes les routes `/kms_*` via HTTP Unix (params
   fractions/pixels/hex, `mode=commit`, 400 paramètres, 501 canal déconnecté,

@@ -100,6 +100,8 @@ def build_offer(*, device_id: str, device_name: str, device_type: int,
 
 def dbs_envelope(payload, *, topic: Optional[str], kind: str, device_id: str,
                  to_device: str = "") -> dict:
+    if isinstance(payload, (dict, list)):
+        payload = json.dumps(payload, separators=(",", ":"))
     env = {
         "dbs_msg_encrypt": False,
         "dbs_msg_from_device": device_id.upper(),

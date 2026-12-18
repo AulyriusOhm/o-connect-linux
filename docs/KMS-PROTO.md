@@ -390,7 +390,9 @@ Sources : `/home/user/Documents/perso/developpement/oconnect_emulator/apks17/`
 
 ## 8. Tests (`src/dsp-service/engine/selftest.py`, section « KMS (T28) »)
 
-Section KMS mise à jour T43 et étendue T46 ; total moteur **252/252** (233 à T43, +6 T46 et +13 T44/T37) :
+Section KMS mise à jour T43 et étendue T46/T47 ; total moteur **253/253** (233 à T43, +6 T46, +13 T44/T37, +1 T47) :
+
+* `dbs_msg_payload` sérialisé en chaîne JSON (format natif 17.x, T47) ;
 
 * armement `input_service` (CastMessage 61, `kms_socket_port/local_ip/
   display_id/event_type`) et `kms_ability_sync` (KmsMessage snake_case 5
@@ -437,3 +439,32 @@ un `DISPLAY` existe) sont décrits dans [`docs/CONTROLE-PC-TEL-17.md`](CONTROLE-
 L'armement et le format des trames restent ceux des §1–§7 ; T46 ajoute
 `INJECT type 1` (clic/appui), `type 2` (glisser), `long_press`/`drag`, le texte
 `mode=commit` (`key_events`) et les conversions fractions/pixels.
+
+## 10. T47 — pointeur KMS bloqué sur CPH2791 non pliant
+
+Preuve réelle (CPH2791, Android 17 / OPSynergy 17.20.11, 2026-12-18) :
+
+* `KmsDbsReceiver` est bien un receiver statique exporté
+  `com.oplus.onet.DBS_STATIC_SUBSCRIBER` dans le processus principal
+  `com.oplus.linker` (pas de `:multiscreen` en 17.20.11). Il s'exécute à la
+  réception de `Oplus_KeyMouseLink` (log debug `KmsDbsReceiver:` + `payload`),
+  mais s'arrête aussitôt : aucun `message_key`, aucun
+  `KmsDataBusImpl.dispatch`, aucun `KmsMsgSyncImpl.handleReceiveData`.
+* Cause côté téléphone : `KmsDbsReceiver` (et `KmsMsgSyncImpl.handleReceiveData`)
+  exige `CommonUtils.isLocalDeviceSupportKMShare()`. Dans 17.20.11,
+  `s00.l(ctx)` renvoie false si `!zw0.g() || t()` ; `zw0.g()` =
+  `OplusFeatureConfigManager.hasFeature("oplus.hardware.type.fold") &&
+  !hasFeature("oplus.software.fold_remap_display_disabled")`. CPH2791 n'est pas
+  pliant (`cmd package has-feature oplus.hardware.type.fold` → `false`), donc
+  la garde renvoie false et le message est ignoré (seul le 1er message logge
+  en debug « ignore Oplus_KeyMouseLink, device does not support KM share »,
+  `OPLog.dd` filtré par `log.tag`).
+* Correctif PC T47 : `dbs_msg_payload` est désormais une **chaîne JSON** (comme
+  les messages natifs du téléphone, ex. `batteryInfo`), et non un objet JSON.
+  `DbsMessage.payload` reste alors une `String` ; `l.a` met un JSON valide dans
+  `key_msg_payload` et `DataBusSubscriberBroadcastReceiver` (Gson
+  `value:String`) ne lève plus `JsonSyntaxException: Expected a string but was
+  BEGIN_OBJECT at line 1 column 31 path $.value`. Cette correction ne lève pas
+  la garde pliante : le pointeur KMS restera `connected=false` sur un
+  téléphone non pliant ; le clavier/texte via `input_service` (socket 36931)
+  reste fonctionnel.

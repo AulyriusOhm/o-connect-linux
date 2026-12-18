@@ -722,8 +722,18 @@ async def kms_client_expect(reader, event_type: int, timeout: float = 2.0) -> di
 
 
 async def check_kms(engine, phone, events) -> None:
+    from engine import epi as epi_mod
     from engine import kms as km
     section("KMS (T28) : input_service -> socket cast/pointeur, tap, touche Home, texte")
+
+    env = epi_mod.dbs_envelope({"key": "kms_ability_sync", "value": "{}"},
+                                topic="Oplus_KeyMouseLink",
+                                kind="msg_normal_topic_data",
+                                device_id=ENGINE_ID)
+    check(isinstance(env["dbs_msg_payload"], str)
+          and json.loads(env["dbs_msg_payload"])
+          == {"key": "kms_ability_sync", "value": "{}"},
+          "dbs_msg_payload sérialisé en chaîne JSON (format natif 17.x)")
 
     # ---- armement databus à l'ouverture de session
     ok_in = await wait_for(lambda: any(

@@ -75,8 +75,9 @@ Points tranchés pour le portage Linux (à connaître du socle `dsp-ipc`) :
   10. **`publish(topic, payload, device_id=None) -> int`** : envoie un message
       `msg_normal_topic_data` (DBR 42) aux sessions TL connectées (`device_id`
       filtre sur l'id hexadécimal 12 o.) et rend le nombre de destinataires
-      joignables. `payload` dict est passé tel quel dans `dbs_msg_payload`
-      (`{"key":…,"value":…}`) ; une chaîne JSON est désérialisée.
+      joignables. `payload` dict/list est sérialisé en chaîne JSON dans
+      `dbs_msg_payload` (format natif 17.x) ; une chaîne est transmise telle
+      quelle (`{"key":…,"value":…}`).
   11. **`device_id`** : 12 hexadécimaux (ex. `9F0928687F48`), normalisé en
       majuscules côté API (`deviceId`), en minuscules dans les trames DBR.
   12. **Limite connue** : le socle (`ipc/`) adapte la forme exacte des charges
