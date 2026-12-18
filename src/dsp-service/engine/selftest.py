@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -568,7 +569,10 @@ def setup_env(tmpdir: str) -> None:
                  "CAST_MIRAGE_KEYS", "SCP_IDENTITY_JSON", "CAST_IDENTITY_WAIT",
                  "DSP_KMS_PORT", "DSP_KMS_POINTER_PORT", "DSP_KMS_ENABLE",
                  "DSP_KMS_CRYPTO", "DSP_KMS_PASSWORD", "DSP_KMS_TEST_DATA",
-                 "DSP_KMS_DISPLAY_ID", "DSP_PC_START_MIRROR"):
+                 "DSP_KMS_DISPLAY_ID", "DSP_PC_START_MIRROR",
+                 "DSP_FILE_HTTP", "DSP_FILE_HTTP_PORT", "DSP_FILE_HTTP_HOST",
+                 "DSP_FILE_HTTP_PUBLIC_IP", "DSP_FILE_RECV_DIR",
+                 "DSP_FILE_AUTO_DONE", "DSP_FILE_MAX_UPLOAD"):
         os.environ.pop(name, None)
     os.environ.update({
         "DSP_HOST": "127.0.0.1",
@@ -594,6 +598,8 @@ def setup_env(tmpdir: str) -> None:
         "SYNERGY_CERT": os.path.join(tmpdir, "wss-cert.pem"),
         "SYNERGY_KEY": os.path.join(tmpdir, "wss-key.pem"),
         "SYNERGY_TRIGGER_FILE": os.path.join(tmpdir, "synergy-trigger.json"),
+        "DSP_FILE_RECV_DIR": os.path.join(tmpdir, "file-recv"),
+        "DSP_FILE_HTTP_PORT": "0",
     })
 
 
@@ -625,6 +631,31 @@ async def _wss_server_frame(reader, timeout: float = 3.0) -> tuple[int, bytes]:
 async def _wss_send_json(writer, obj: dict) -> None:
     writer.write(await _wss_client_frame(0x1, json.dumps(obj).encode()))
     await writer.drain()
+
+
+async def _http_raw(port: int, method: str, target: str, *,
+                    body: bytes = b"",
+                    headers: dict | None = None) -> tuple[int, dict, bytes]:
+    """Faux client HTTP minimal (une requête, réponse lue jusqu'à EOF)."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    lines = [f"{method} {target} HTTP/1.1", "Host: 127.0.0.1"]
+    for name, value in (headers or {}).items():
+        lines.append(f"{name}: {value}")
+    if "Content-Length" not in (headers or {}) and (
+            body or method in ("POST", "PUT")):
+        lines.append(f"Content-Length: {len(body)}")
+    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+    await writer.drain()
+    raw = await asyncio.wait_for(reader.read(), 5)
+    writer.close()
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    head_lines = head.decode("latin-1").split("\r\n")
+    status = int(head_lines[0].split(" ")[1])
+    parsed: dict[str, str] = {}
+    for line in head_lines[1:]:
+        name, _, value = line.partition(":")
+        parsed[name.strip().lower()] = value.strip()
+    return status, parsed, rest
 
 
 async def _wss_connect(port: int, *, expected_key: str = "dGhlIHNhbXBsZSBub25jZQ=="):
@@ -1535,6 +1566,164 @@ async def check_synergy_wss(tmpdir: str) -> None:
                       and b.get("cmd") == 1003 for e, b in events3),
               "réponse 1003 -> FileTransferError + last_failed/événement",
               fail_text)
+
+        # ------------- T39 : serveur HTTP de fichiers (download/upload/2002)
+        section("T39 : serveur HTTP de fichiers via DspEngine (2001/1004/1006/2002)")
+        fh_port = engine3.ports.get("file_http")
+        check(bool(fh_port) and fh_port == engine3._filehttp.port
+              and engine3.file_http_endpoint() == ("127.0.0.1", fh_port)
+              and engine3.filetransfer.file_http is engine3._filehttp
+              and any(f.get("uploadUrl") and f.get("fileName") == "b.jpg"
+                      for f in engine3.filetransfer.incoming_files),
+              "DspEngine.start : serveur HTTP lié (ports/file_http, endpoint) "
+              "+ 1004 précédent avec uploadUrl", str(fh_port))
+
+        push_bytes = bytes((i * 13 + 5) & 0xFF for i in range(12345))
+        push_md5 = hashlib.md5(push_bytes).hexdigest()
+        push_path = os.path.join(tmpdir, "a_push.bin")
+        with open(push_path, "wb") as handle:
+            handle.write(push_bytes)
+        engine3.push_file_to_phone({"path": push_path},
+                                   session_code="http-push")
+        _, payload = await _wss_server_frame(reader3)
+        http_msg = (json.loads(payload.decode()).get("msg_body") or {})
+        http_inner = json.loads(http_msg.get("cmd_body") or "{}")
+        http_file = (http_inner.get("files") or [{}])[0]
+        check(http_msg.get("cmd_type") == "file_transfer"
+              and http_inner.get("cmd") == 2001
+              and http_inner.get("fileServerIp") == "127.0.0.1"
+              and http_inner.get("fileServerPort") == fh_port
+              and http_file.get("fileName") == "a_push.bin"
+              and http_file.get("fileSize") == len(push_bytes)
+              and http_file.get("file_md5") == push_md5
+              and http_file.get("fileUri", "").startswith(
+                  f"http://127.0.0.1:{fh_port}/file/")
+              and "path" not in http_file,
+              "push_file_to_phone(path) : 2001 avec IP/port HTTP réels + fileUri HTTP",
+              str(http_file)[:160])
+        http_path = urllib.parse.urlsplit(http_file["fileUri"]).path
+        got_status, got_head, got_body = await _http_raw(
+            fh_port, "GET", http_path)
+        check(got_status == 200 and got_body == push_bytes
+              and got_head.get("x-file-md5") == push_md5
+              and got_head.get("accept-ranges") == "bytes",
+              "faux client HTTP : GET fileUri -> fichier complet")
+        rng_status, rng_head, rng_body = await _http_raw(
+            fh_port, "GET", http_path, headers={"Range": "bytes=100-199"})
+        check(rng_status == 206 and rng_body == push_bytes[100:200]
+              and rng_head.get("content-range") ==
+              f"bytes 100-199/{len(push_bytes)}",
+              "faux client HTTP : Range -> 206 partiel")
+        check(any(e == "filehttp" and b.get("event") == "download"
+                  and b.get("state") == "done"
+                  and b.get("name") == "a_push.bin" for e, b in events3),
+              "événement on_event('filehttp', download) émis")
+
+        up_bytes = b"hello t39 upload\n" * 500
+        up_md5 = hashlib.md5(up_bytes).hexdigest()
+        ft_1004_up = json.dumps(synergy.file_transfer_body(
+            synergy.FT_SEND_FILE_TO_PC, file_type="image",
+            session_code="up-9",
+            files=[synergy.transfer_file_info(
+                "up9.bin", len(up_bytes), up_md5, "content://up9", "")]))
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "file_transfer", "cmd_body": ft_1004_up,
+                         "cmd_value": -1}, "src_role": "synergy",
+            "timestamp": int(time.time() * 1000)})
+        ok_slot = await wait_for(lambda: any(
+            f.get("fileName") == "up9.bin" and f.get("sessionCode") == "up-9"
+            and f.get("uploadUrl") for f in engine3.filetransfer.incoming_files), 2)
+        entry9 = next((f for f in reversed(engine3.filetransfer.incoming_files)
+                       if f.get("fileName") == "up9.bin"), {})
+        check(ok_slot and entry9.get("uploadUrl", "").startswith(
+                  f"http://127.0.0.1:{fh_port}/upload/")
+              and entry9.get("received") is False,
+              "1004 (up-9) : uploadId/uploadUrl réservés dans incoming_files",
+              str(entry9.get("uploadUrl")))
+        up_status, up_head, up_body = await _http_raw(
+            fh_port, "POST", urllib.parse.urlsplit(entry9["uploadUrl"]).path,
+            body=up_bytes)
+        up_reply = json.loads(up_body)
+        _, payload = await _wss_server_frame(reader3)
+        done_inner = json.loads((json.loads(payload.decode()).get("msg_body")
+                                 or {}).get("cmd_body") or "{}")
+        saved_list = [f for f in engine3.filetransfer.incoming_files
+                      if f.get("fileName") == "up9.bin"]
+        check(up_status == 200 and up_reply.get("status") == "ok"
+              and up_reply.get("md5") == up_md5
+              and up_reply.get("savedPath", "").startswith(
+                  engine3._filehttp.recv_dir)
+              and open(up_reply["savedPath"], "rb").read() == up_bytes,
+              "faux client HTTP : POST uploadUrl -> 200, fichier écrit + MD5")
+        check(done_inner.get("cmd") == 1006
+              and done_inner.get("sessionCode") == "up-9",
+              "upload terminé -> 1006 SEND_FILE_TO_PC_DONE émis sur le canal B",
+              str(done_inner)[:120])
+        check(saved_list and saved_list[-1].get("received") is True
+              and saved_list[-1].get("status") == "done"
+              and saved_list[-1].get("savedPath") == up_reply.get("savedPath")
+              and any(e == "filehttp" and b.get("event") == "upload"
+                      and b.get("state") == "done"
+                      and b.get("uploadId") == entry9.get("uploadId")
+                      for e, b in events3),
+              "incoming_files à jour (received/savedPath) + événement filehttp upload")
+
+        bad_bytes = b"mauvais md5"
+        ft_1004_bad = json.dumps(synergy.file_transfer_body(
+            synergy.FT_SEND_FILE_TO_PC, file_type="image",
+            session_code="up-bad",
+            files=[synergy.transfer_file_info(
+                "bad.bin", len(bad_bytes), "deadbeef" * 4,
+                "content://bad", "")]))
+        await _wss_send_json(writer3, {
+            "category": "synergy", "msg_type": "cmd",
+            "msg_body": {"cmd_type": "file_transfer", "cmd_body": ft_1004_bad,
+                         "cmd_value": -1}, "src_role": "synergy",
+            "timestamp": int(time.time() * 1000)})
+        await wait_for(lambda: any(
+            f.get("fileName") == "bad.bin" and f.get("uploadUrl")
+            for f in engine3.filetransfer.incoming_files), 2)
+        entry_bad = next(f for f in reversed(engine3.filetransfer.incoming_files)
+                         if f.get("fileName") == "bad.bin")
+        bad_status, _, bad_body = await _http_raw(
+            fh_port, "POST", urllib.parse.urlsplit(entry_bad["uploadUrl"]).path,
+            body=bad_bytes)
+        _, payload = await _wss_server_frame(reader3)
+        cancel_inner = json.loads((json.loads(payload.decode()).get("msg_body")
+                                   or {}).get("cmd_body") or "{}")
+        bad_saved = os.path.join(engine3._filehttp.recv_dir, "bad.bin")
+        check(bad_status == 400 and "MD5" in json.loads(bad_body)["error"]
+              and not os.path.exists(bad_saved)
+              and entry_bad.get("received") is False
+              and entry_bad.get("status") == "failed",
+              "upload MD5 faux : 400, aucun fichier, incoming_files failed")
+        check(cancel_inner.get("cmd") == 1005
+              and cancel_inner.get("sessionCode") == "up-bad",
+              "upload échoué -> 1005 SEND_FILE_TO_PC_CANCEL émis",
+              str(cancel_inner)[:120])
+
+        engine3.push_file_to_phone({"path": push_path},
+                                   session_code="http-cut")
+        _, payload = await _wss_server_frame(reader3)
+        cut_inner = json.loads((json.loads(payload.decode()).get("msg_body")
+                                or {}).get("cmd_body") or "{}")
+        cut_url = (cut_inner.get("files") or [{}])[0].get("fileUri", "")
+        cut_token = urllib.parse.urlsplit(cut_url).path.split("/")[2]             if cut_url else ""
+        engine3.send_file_to_phone_cancel(session_code="http-cut",
+                                          reason="stop")
+        _, payload = await _wss_server_frame(reader3)
+        c2002 = json.loads((json.loads(payload.decode()).get("msg_body")
+                            or {}).get("cmd_body") or "{}")
+        cut_status, _, _ = await _http_raw(
+            fh_port, "GET", urllib.parse.urlsplit(cut_url).path)
+        check(c2002.get("cmd") == 2002
+              and c2002.get("sessionCode") == "http-cut"
+              and cut_token
+              and engine3._filehttp.downloads[cut_token]["state"] == "cancelled"
+              and cut_status == 410,
+              "2002 émis : download HTTP de la session annulé (GET -> 410)",
+              f"token={cut_token} status={cut_status}")
 
         # /start_mirror initié PC : SynergyCmd + cast_sequence (rsp_odmf_key)
         class _StubSession:

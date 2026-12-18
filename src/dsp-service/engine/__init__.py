@@ -81,6 +81,18 @@ Points tranchés pour le portage Linux (à connaître du socle `dsp-ipc`) :
   12. **Limite connue** : le socle (`ipc/`) adapte la forme exacte des charges
       `databus_callback` / `onAgentFound` / `get_local_device` / `get_remote_device`
       aux attentes du JS officiel ; le moteur fournit les objets ci-dessus.
+  13. **Serveur HTTP de fichiers (T39)** : `filehttp.FileHttpServer` démarre avec
+      le moteur (`DSP_FILE_HTTP=1` par défaut ; `0/false/off/no` le désactive) sur
+      `DSP_FILE_HTTP_HOST` (défaut `DSP_HOST`) et `DSP_FILE_HTTP_PORT` (défaut `0`
+      = éphémère ; port réel dans `ports["file_http"]`). IP annoncée :
+      `DSP_FILE_HTTP_PUBLIC_IP` sinon `local_ip` (127.0.0.1 si 0.0.0.0). Dossier de
+      réception tél→PC : `DSP_FILE_RECV_DIR` (défaut `/tmp/oplus-file-recv`),
+      taille max `DSP_FILE_MAX_UPLOAD`. `send_file_to_phone`/`push_file_to_phone`
+      injectent l'IP/le port réels dans 2001 quand ils sont omis (ou 0) et
+      enregistrent les entrées `path` (fichier local → `fileUri` = URL HTTP) ;
+      1004 réserve un `uploadUrl` par fichier dans `incoming_files` ; un upload
+      terminé (taille+MD5 vérifiés) émet 1006 (`DSP_FILE_AUTO_DONE=1`), un échec
+      émet 1005. 2002/1005 annulent les flux HTTP de la session.
 """
 
 from __future__ import annotations
@@ -92,7 +104,7 @@ import subprocess
 from typing import Callable, Optional
 
 from . import cast as cast_mod
-from . import epi, filetransfer, kms, scp, sdp, synergy, wfd
+from . import epi, filehttp, filetransfer, kms, scp, sdp, synergy, wfd
 from .cast import CastConfigError
 
 __all__ = ["DspEngine", "CastConfigError", "switch_status"]
@@ -100,6 +112,26 @@ __all__ = ["DspEngine", "CastConfigError", "switch_status"]
 SWITCH_STATUS_KEY = "switchStatus"
 SWITCH_STATUS_RESOLUTION = "1272*2772"
 KEY_INCALLUI_INFO = "incallui_info"
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+def _filehttp_public_ip(local_ip: str, override: str) -> str:
+    text = (override or "").strip()
+    if text:
+        return text
+    local = (local_ip or "").strip()
+    if local and local not in ("0.0.0.0", "::"):
+        return local
+    return "127.0.0.1"
 
 
 def _norm_device_id(device_id: str) -> str:
@@ -162,7 +194,8 @@ class DspEngine:
             "KSC_HEX", "44656570507572706c654b5343303031"))
         self.ksc_alias = bytes.fromhex(os.environ.get("KSC_ALIAS_HEX", "deadbeef0001"))
         self.ports: dict = {"sdp": None, "scp": None, "epi": [],
-                            "kms": None, "kms_pointer": None}
+                            "kms": None, "kms_pointer": None,
+                            "file_http": None}
         self._kms_tasks: set[asyncio.Task] = set()
         self._kms = kms.KmsInputServer(
             host=self.host,
@@ -224,10 +257,28 @@ class DspEngine:
         self.synergy_last_cmd: Optional[dict] = None
         self.synergy_mirror_ready: Optional[bool] = None
         self.wss_start_mirror_sent = 0
+        self._filehttp_enabled = (
+            os.environ.get("DSP_FILE_HTTP", "1").strip().lower()
+            not in ("0", "false", "off", "no"))
+        self._filehttp_auto_done = (
+            os.environ.get("DSP_FILE_AUTO_DONE", "1").strip().lower()
+            not in ("0", "false", "off", "no"))
+        self._filehttp = filehttp.FileHttpServer(
+            host=os.environ.get("DSP_FILE_HTTP_HOST", self.host),
+            port=_env_int("DSP_FILE_HTTP_PORT", 0),
+            public_ip=_filehttp_public_ip(
+                self.local_ip, os.environ.get("DSP_FILE_HTTP_PUBLIC_IP", "")),
+            recv_dir=os.environ.get("DSP_FILE_RECV_DIR",
+                                    filehttp.DEFAULT_RECV_DIR),
+            max_upload_bytes=_env_int("DSP_FILE_MAX_UPLOAD",
+                                      filehttp.DEFAULT_MAX_UPLOAD),
+            log=lambda text: self.log(f"[filehttp] {text}"),
+            on_event=self._on_filehttp_event)
         self.filetransfer = filetransfer.FileTransferService(
             send=lambda text: self.send_file_transfer(text),
             log=lambda text: self.log(f"[filetransfer] {text}"),
-            on_event=self._on_filetransfer_event)
+            on_event=self._on_filetransfer_event,
+            file_http=self._filehttp)
         self.filetransfer_events: list[dict] = []
         self._synergy_trigger_file = os.environ.get(
             "SYNERGY_TRIGGER_FILE", "/tmp/oplus-synergy-start-mirror")
@@ -242,10 +293,13 @@ class DspEngine:
         sdp_port = await self._sdp.start(self.host, self._sdp_port)
         epi_ports = await self._epi.start(self.host, self._epi_ports)
         wss_port = await self._wss.start()
+        file_http_port = (await self._filehttp.start()
+                          if self._filehttp_enabled else None)
         kms_ports = await self._kms.start()
         self.ports = {"sdp": sdp_port, "scp": scp_port, "epi": epi_ports,
                       "wss": wss_port, "kms": kms_ports.get("cast"),
-                      "kms_pointer": kms_ports.get("pointer")}
+                      "kms_pointer": kms_ports.get("pointer"),
+                      "file_http": file_http_port}
         if os.environ.get("SYNERGY_TRIGGER_WATCH", "1") != "0":
             self._synergy_trigger_task = asyncio.ensure_future(
                 self._synergy_trigger_loop())
@@ -253,6 +307,8 @@ class DspEngine:
         self.log(f"moteur protocole prêt : SDP {sdp_port}, SCP {scp_port}, "
                  f"EPI {', '.join(map(str, epi_ports))} "
                  f"wss {wss_port if wss_port else 'non démarré'} "
+                 f"fichiers http://{self._filehttp.public_ip}:"
+                 f"{file_http_port if file_http_port else '-'} "
                  f"(device_id={self.device_id}, nom={self.device_name})")
         targets = [t.strip() for t in os.environ.get("DSP_ANNOUNCE_TARGETS", "").split(",")
                    if t.strip()]
@@ -284,6 +340,7 @@ class DspEngine:
         await self._scp.stop()
         await self._epi.stop()
         await self._wss.stop()
+        await self._filehttp.stop()
         self._started = False
         self.log("moteur protocole arrêté")
 
@@ -458,6 +515,42 @@ class DspEngine:
             del self.filetransfer_events[:128]
         self._emit("filetransfer", entry)
 
+    def _on_filehttp_event(self, event: str, entry: dict) -> None:
+        """Transfert HTTP terminé/échoué : état filetransfer + 1006/1005."""
+        if event == "upload":
+            state = entry.get("state")
+            self.log(f"[filehttp] upload {entry.get('name')!r} "
+                     f"id={entry.get('uploadId')} état={state} "
+                     f"{entry.get('bytesReceived')} o "
+                     f"md5={entry.get('md5') or '-'}")
+            if state == "done":
+                self.filetransfer.mark_upload_received(entry)
+                if self._filehttp_auto_done:
+                    try:
+                        self.send_file_to_pc_done(
+                            session_code=entry.get("sessionCode") or "",
+                            reason="http-upload")
+                    except filetransfer.FileTransferError as exc:
+                        self.log(f"[filehttp] 1006 non émis : {exc}")
+            else:
+                self.filetransfer.mark_upload_failed(entry)
+                if self._filehttp_auto_done and entry.get("sessionCode"):
+                    try:
+                        self.send_file_to_pc_cancel(
+                            session_code=entry.get("sessionCode") or "",
+                            reason=entry.get("error") or "http-upload")
+                    except filetransfer.FileTransferError as exc:
+                        self.log(f"[filehttp] 1005 non émis : {exc}")
+        else:
+            self.log(f"[filehttp] download {entry.get('name')!r} "
+                     f"token={entry.get('token')} état={entry.get('state')} "
+                     f"{entry.get('bytesSent')}/{entry.get('size')} o")
+        self._emit("filehttp", {"event": event, **entry})
+
+    def file_http_endpoint(self) -> tuple[str, int]:
+        """(ip publique, port) du serveur HTTP de fichiers (port 0 si arrêté)."""
+        return self._filehttp.endpoint() if self._filehttp_enabled else ("", 0)
+
     # -------------------------------------------- API filetransfer (canal B)
     def send_file_list_request(self, *, x: int = 0, y: int = 0,
                                cast_width: int = 0, cast_height: int = 0,
@@ -479,15 +572,15 @@ class DspEngine:
             file_type=file_type, session_code=session_code,
             left_num=left_num, timeout=timeout)
 
-    def send_file_to_phone(self, files, *, file_server_ip: str,
-                           file_server_port: int, **kwargs) -> dict:
-        """2001 (`SEND_FILE_TO_PHONE`) : le tél se connecte à `ip:port`."""
+    def send_file_to_phone(self, files, *, file_server_ip: str = "",
+                           file_server_port: int = 0, **kwargs) -> dict:
+        """2001 (`SEND_FILE_TO_PHONE`) : `fileServerIp/Port` = serveur HTTP si omis."""
         return self.filetransfer.send_file_to_phone(
             files, file_server_ip=file_server_ip,
             file_server_port=file_server_port, **kwargs)
 
-    def push_file_to_phone(self, file: dict, *, file_server_ip: str,
-                           file_server_port: int, **kwargs) -> dict:
+    def push_file_to_phone(self, file: dict, *, file_server_ip: str = "",
+                           file_server_port: int = 0, **kwargs) -> dict:
         """Raccourci 2001 pour un unique `TransferFileInfo`."""
         return self.filetransfer.push_file_to_phone(
             file, file_server_ip=file_server_ip,

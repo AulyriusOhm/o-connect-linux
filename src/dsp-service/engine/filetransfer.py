@@ -19,6 +19,8 @@ import time
 from collections import deque
 from typing import Any, Callable, Optional
 
+from .filehttp import FileHttpError
+
 # FileTransferCmdBody constants (wisetransfer.fileservice.protocol.filetransfer)
 FT_SEND_FILE_PREVIEW_TO_PC = 1001
 FT_SEND_FILE_PREVIEW_TO_PC_DONE = 1002
@@ -202,11 +204,13 @@ class FileTransferService:
     def __init__(self, send: Optional[Callable[[str], Any]] = None, *,
                  log: Optional[Callable[[str], None]] = None,
                  on_event: Optional[Callable[[str, dict], None]] = None,
-                 max_history: int = 128) -> None:
+                 max_history: int = 128,
+                 file_http: Optional[Any] = None) -> None:
         self.send = send
         self.log = log or (lambda _msg: None)
         self.on_event = on_event
         self.max_history = max(1, int(max_history))
+        self.file_http = file_http
 
         self.files: list[dict] = []
         self.file_type = ""
@@ -323,17 +327,71 @@ class FileTransferService:
         return self._pending_lists.popleft() if self._pending_lists else None
 
     # -------------------------------------------------------- envois 2001+
-    def send_file_to_phone(self, files: Any, *, file_server_ip: str,
-                           file_server_port: int, file_type: str = "",
+    def _register_download(self, path: str, entry: dict,
+                           session_code: str) -> dict:
+        if self.file_http is None or not getattr(self.file_http, "port", 0):
+            raise FileTransferError(
+                "fichier local à servir sans serveur HTTP de fichiers")
+        try:
+            return self.file_http.register_download(
+                path, name=str(entry.get("fileName") or ""),
+                md5=str(entry.get("file_md5") or ""),
+                session_code=session_code)
+        except FileHttpError as exc:
+            raise FileTransferError(f"download {path!r} : {exc}") from None
+
+    def send_file_to_phone(self, files: Any, *, file_server_ip: str = "",
+                           file_server_port: int = 0, file_type: str = "",
                            left_num: int = 0, x: int = 0, y: int = 0,
                            cast_width: int = 0, cast_height: int = 0,
                            session_code: str = "", file_num: Optional[int] = None,
                            reason: str = "") -> dict:
-        """2001 (`SEND_FILE_TO_PHONE`) : le tél se connecte à `ip:port`."""
+        """2001 (`SEND_FILE_TO_PHONE`) : le tél se connecte à `ip:port`.
+
+        `file_server_ip`/`file_server_port` absents (ou 0) : IP/port réels du
+        serveur HTTP de fichiers (`file_http`). Une entrée `files[]` portant
+        `path` (chemin local) est servie en HTTP : `fileName`/`fileSize`/
+        `file_md5` manquants sont dérivés du fichier et `fileUri` reçoit l'URL
+        `http://<ip>:<port>/file/<token>/<nom>` si absent ; `path` est retiré
+        du corps émis.
+        """
         if isinstance(files, dict):
             files = [files]
+        if not isinstance(files, (list, tuple)):
+            raise FileTransferError(f"files doit être une liste: {files!r}")
+        entries = [dict(entry) if isinstance(entry, dict) else entry
+                   for entry in files]
+        if ((not str(file_server_ip or "").strip()
+             or int(file_server_port or 0) <= 0)
+                and self.file_http is not None
+                and getattr(self.file_http, "port", 0)):
+            http_ip, http_port = self.file_http.endpoint()
+            if not str(file_server_ip or "").strip():
+                file_server_ip = http_ip
+            if int(file_server_port or 0) <= 0:
+                file_server_port = http_port
+        if (not str(file_server_ip or "").strip()
+                or int(file_server_port or 0) <= 0):
+            raise FileTransferError(
+                "file_server_ip/file_server_port requis (serveur HTTP de "
+                "fichiers non démarré)")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.pop("path", "")
+            if not path:
+                continue
+            registration = self._register_download(path, entry, session_code)
+            if not entry.get("fileUri"):
+                entry["fileUri"] = registration["url"]
+            if not entry.get("fileName"):
+                entry["fileName"] = registration["name"]
+            if not entry.get("fileSize"):
+                entry["fileSize"] = registration["size"]
+            if not entry.get("file_md5"):
+                entry["file_md5"] = registration["md5"]
         body = file_transfer_body(
-            FT_SEND_FILE_TO_PHONE, files=files, file_type=file_type,
+            FT_SEND_FILE_TO_PHONE, files=entries, file_type=file_type,
             file_num=file_num, left_num=left_num, x=x, y=y,
             cast_width=cast_width, cast_height=cast_height,
             file_server_ip=file_server_ip, file_server_port=file_server_port,
@@ -342,8 +400,8 @@ class FileTransferService:
         self._send_body(body)
         return body
 
-    def push_file_to_phone(self, file: dict, *, file_server_ip: str,
-                           file_server_port: int, **kwargs) -> dict:
+    def push_file_to_phone(self, file: dict, *, file_server_ip: str = "",
+                           file_server_port: int = 0, **kwargs) -> dict:
         """Convenience : pousse un unique fichier (2001, `files[0]`)."""
         return self.send_file_to_phone(
             [file], file_server_ip=file_server_ip,
@@ -354,6 +412,9 @@ class FileTransferService:
         body = self.send_cmd(FT_SEND_FILE_TO_PHONE_CANCEL,
                              session_code=session_code, reason=reason)
         self._mark_push_status(body)
+        if self.file_http is not None and session_code:
+            self.file_http.cancel_session(session_code, reason,
+                                          kind="download")
         return body
 
     def send_file_to_phone_done(self, *, session_code: str = "",
@@ -415,13 +476,29 @@ class FileTransferService:
         elif cmd == FT_SEND_FILE_PREVIEW_TO_PC_FAIL:
             self._on_list_failed(body)
         elif cmd == FT_SEND_FILE_TO_PC:
-            self.incoming_files.extend(dict(entry) for entry in body["files"])
+            for raw in body["files"]:
+                entry = dict(raw)
+                if (self.file_http is not None
+                        and getattr(self.file_http, "port", 0)):
+                    entry["received"] = False
+                    entry["sessionCode"] = body["sessionCode"]
+                    self._attach_upload(entry, body["sessionCode"])
+                self.incoming_files.append(entry)
         elif cmd == FT_SEND_FILE_TO_PC_CANCEL:
             self.last_cancel = body
+            if self.file_http is not None:
+                self.file_http.cancel_session(body["sessionCode"],
+                                              body["reason"] or "1005",
+                                              kind="upload")
         elif cmd == FT_SEND_FILE_TO_PC_DONE:
             self.last_done = body
         elif cmd in (FT_SEND_FILE_TO_PHONE_CANCEL, FT_SEND_FILE_TO_PHONE_DONE):
             self._mark_push_status(body)
+            if (cmd == FT_SEND_FILE_TO_PHONE_CANCEL
+                    and self.file_http is not None):
+                self.file_http.cancel_session(body["sessionCode"],
+                                              body["reason"] or "2002",
+                                              kind="download")
         elif cmd == FT_PLAY_FILE_ON_PC:
             self.play_requests.append(body)
         elif cmd in (FT_PLAY_FILE_ON_PC_CANCEL, FT_PLAY_FILE_ON_PC_DONE):
@@ -460,6 +537,59 @@ class FileTransferService:
         else:
             self._unsolicited_lists.append(body)
 
+    def _attach_upload(self, entry: dict, session_code: str) -> None:
+        try:
+            slot = self.file_http.register_upload(
+                name=str(entry.get("fileName") or ""),
+                size=int(entry.get("fileSize") or 0),
+                md5=str(entry.get("file_md5") or ""),
+                session_code=session_code)
+        except FileHttpError as exc:
+            self.log(f"1004 {entry.get('fileName')!r} : upload HTTP non "
+                     f"réservé ({exc})")
+            return
+        entry["uploadId"] = slot["uploadId"]
+        entry["uploadUrl"] = slot["url"]
+
+    def _match_incoming_upload(self, upload: dict) -> Optional[dict]:
+        upload_id = upload.get("uploadId") or ""
+        if upload_id:
+            for entry in reversed(self.incoming_files):
+                if entry.get("uploadId") == upload_id:
+                    return entry
+        session = upload.get("sessionCode") or ""
+        name = upload.get("name") or ""
+        for entry in reversed(self.incoming_files):
+            if entry.get("fileName") == name and (
+                    not session or entry.get("sessionCode") == session):
+                return entry
+        return None
+
+    def mark_upload_received(self, upload: dict) -> Optional[dict]:
+        """Upload tél→PC terminé (HTTP) : met à jour `incoming_files`."""
+        target = self._match_incoming_upload(upload)
+        if target is None:
+            return None
+        target["received"] = True
+        target["status"] = "done"
+        target["savedPath"] = upload.get("savedPath", "")
+        if upload.get("size") is not None:
+            target["fileSize"] = upload["size"]
+        if upload.get("md5"):
+            target["file_md5"] = upload["md5"]
+        return target
+
+    def mark_upload_failed(self, upload: dict) -> Optional[dict]:
+        """Upload tél→PC échoué/annulé : met à jour `incoming_files`."""
+        target = self._match_incoming_upload(upload)
+        if target is None:
+            return None
+        target["received"] = False
+        target["status"] = "failed"
+        target["error"] = upload.get("error") or ""
+        target["uploadState"] = upload.get("state") or "failed"
+        return target
+
     def _mark_push_status(self, body: dict) -> None:
         session = body["sessionCode"]
         for push in reversed(self.outgoing_pushes):
@@ -488,4 +618,6 @@ class FileTransferService:
                                  if not fut.done()),
             "unsolicited_lists": len(self._unsolicited_lists),
             "history_count": len(self.history),
+            **({"file_http": self.file_http.snapshot()}
+               if self.file_http is not None else {}),
         }

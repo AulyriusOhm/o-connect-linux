@@ -10,14 +10,20 @@ les événements et l'état `snapshot()`.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import shutil
 import sys
+import tempfile
+import time
+import urllib.parse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from engine import filehttp as fh                                # noqa: E402
 from engine import filetransfer as ft                           # noqa: E402
 from engine.filetransfer import (                                # noqa: E402
     CMD_NAMES, FT_PLAY_FILE_ON_PC, FT_PLAY_FILE_ON_PC_CANCEL,
@@ -406,11 +412,438 @@ def check_incoming_and_play() -> None:
           "snapshot() sérialisable JSON sans perte")
 
 
+# ------------------------------------------------ T39 : serveur HTTP de fichiers
+async def _http_request(port: int, method: str, target: str, *,
+                        body: bytes = b"",
+                        headers: dict | None = None) -> tuple[int, dict, bytes]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    lines = [f"{method} {target} HTTP/1.1", "Host: 127.0.0.1"]
+    for name, value in (headers or {}).items():
+        lines.append(f"{name}: {value}")
+    if "Content-Length" not in (headers or {}) and (
+            body or method in ("POST", "PUT")):
+        lines.append(f"Content-Length: {len(body)}")
+    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+    await writer.drain()
+    raw = await asyncio.wait_for(reader.read(), 5)
+    writer.close()
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    head_lines = head.decode("latin-1").split("\r\n")
+    status = int(head_lines[0].split(" ")[1])
+    parsed: dict[str, str] = {}
+    for line in head_lines[1:]:
+        name, _, value = line.partition(":")
+        parsed[name.strip().lower()] = value.strip()
+    return status, parsed, rest
+
+
+async def _wait(predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.01)
+    return bool(predicate())
+
+
+def _md5(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest()
+
+
+async def check_file_http() -> None:
+    section("(e) T39 serveur HTTP de fichiers : download, Range/HEAD, upload, MD5")
+    check(fh.sanitize_filename("../../etc/passwd") == "passwd"
+          and fh.sanitize_filename("..\\..\\win\\evil.txt") == "evil.txt"
+          and fh.sanitize_filename("a\x00b\n.txt") == "ab.txt"
+          and fh.sanitize_filename("") == "fichier.bin",
+          "sanitize_filename : basename, contrôle, repli")
+    check(fh.parse_range("bytes=0-0", 10) == (0, 0)
+          and fh.parse_range("bytes=5-", 10) == (5, 9)
+          and fh.parse_range("bytes=8-99", 10) == (8, 9)
+          and fh.parse_range("bytes=-3", 10) == (7, 9)
+          and fh.parse_range("bytes=zz", 10) is None
+          and fh.parse_range("bytes=0-1,4-5", 10) is None,
+          "parse_range : plage, ouverte, bornée, suffixe, invalide ignoré")
+
+    tmpdir = tempfile.mkdtemp(prefix="dsp-filehttp-selftest-")
+    recv_dir = os.path.join(tmpdir, "recv")
+    payload = bytes((i * 7 + (i >> 3)) & 0xFF for i in range(200_000))
+    src_path = os.path.join(tmpdir, "source 1.bin")
+    with open(src_path, "wb") as handle:
+        handle.write(payload)
+    src_md5 = _md5(payload)
+    events: list[tuple[str, dict]] = []
+    logs: list[str] = []
+    server = fh.FileHttpServer(
+        host="127.0.0.1", port=0, public_ip="127.0.0.1",
+        recv_dir=recv_dir, max_upload_bytes=1_000_000,
+        log=logs.append, on_event=lambda e, b: events.append((e, b)))
+    port = await server.start()
+    check(port > 0 and server.running and server.endpoint() == ("127.0.0.1", port)
+          and os.path.isdir(recv_dir),
+          "FileHttpServer.start : port lié, recv_dir créé", str(port))
+    try:
+        reg = server.register_download(src_path, session_code="s1")
+        url_path = urllib.parse.urlsplit(reg["url"]).path
+        check(reg["name"] == "source 1.bin" and reg["size"] == len(payload)
+              and reg["md5"] == src_md5
+              and reg["url"].startswith(f"http://127.0.0.1:{port}/file/")
+              and urllib.parse.quote("source 1.bin", safe="") in reg["url"]
+              and reg["state"] == "pending",
+              "register_download : token, URL, nom, taille, MD5", reg["url"])
+        status, hdrs, body = await _http_request(port, "GET", url_path)
+        check(status == 200 and body == payload
+              and hdrs.get("content-length") == str(len(payload))
+              and hdrs.get("accept-ranges") == "bytes"
+              and hdrs.get("x-file-md5") == src_md5
+              and hdrs.get("etag") == f'"{src_md5}"'
+              and hdrs.get("content-disposition", "").startswith(
+                  "attachment; filename*=UTF-8''")
+              and hdrs.get("content-type") == "application/octet-stream",
+              "GET /file/<token> : 200 + octets + en-têtes (md5/range/etag)")
+        state = server.downloads[reg["token"]]
+        check(state["state"] == "done" and state["bytesSent"] == len(payload)
+              and state["requests"] == 1
+              and any(e == "download" and b["state"] == "done"
+                      for e, b in events),
+              "download terminé : état done, bytesSent, événement")
+
+        status, hdrs, body = await _http_request(port, "HEAD", url_path)
+        check(status == 200 and body == b""
+              and hdrs.get("content-length") == str(len(payload))
+              and state["bytesSent"] == len(payload)
+              and state.get("headRequests") == 1,
+              "HEAD /file : en-têtes seuls (pas de corps, pas de progression)")
+
+        status, hdrs, body = await _http_request(
+            port, "GET", url_path, headers={"Range": "bytes=10-19"})
+        check(status == 206 and body == payload[10:20]
+              and hdrs.get("content-range") == f"bytes 10-19/{len(payload)}"
+              and hdrs.get("content-length") == "10"
+              and state["state"] == "partial"
+              and state["bytesSent"] == len(payload) + 10
+              and state["ranges"][-1] == [10, 19],
+              "Range bytes=10-19 : 206 + Content-Range + état partial")
+
+        status, hdrs, body = await _http_request(
+            port, "GET", url_path, headers={"Range": "bytes=-16"})
+        check(status == 206 and body == payload[-16:]
+              and hdrs.get("content-range") ==
+              f"bytes {len(payload) - 16}-{len(payload) - 1}/{len(payload)}",
+              "Range suffixe bytes=-16 : 206 + fin de fichier")
+
+        status, hdrs, body = await _http_request(
+            port, "GET", url_path,
+            headers={"Range": f"bytes={len(payload) - 5}-"})
+        check(status == 206 and body == payload[-5:],
+              "Range ouverte bytes=<taille-5>- : 206 + 5 derniers octets")
+
+        status, hdrs, body = await _http_request(
+            port, "GET", url_path, headers={"Range": f"bytes={len(payload)}-"})
+        check(status == 416
+              and hdrs.get("content-range") == f"bytes */{len(payload)}"
+              and json.loads(body).get("status") == "error",
+              "Range insatisfaisable -> 416 + Content-Range bytes */taille")
+        status, hdrs, body = await _http_request(
+            port, "GET", url_path, headers={"Range": "bytes=zz"})
+        check(status == 200 and body == payload,
+              "Range illisible ignorée -> 200 complet")
+
+        status, hdrs, body = await _http_request(port, "GET", "/info/" + reg["token"])
+        info = json.loads(body)
+        check(status == 200 and info["size"] == len(payload)
+              and info["state"] == "done"
+              and info["bytesSent"] == 2 * len(payload) + 10 + 16 + 5
+              and info["requests"] == 5
+              and info["bytesSent"] == state["bytesSent"],
+              "GET /info/<token> : progression (bytesSent/size/state)",
+              json.dumps(info)[:140])
+        status, _, body = await _http_request(port, "GET", "/transfers")
+        snap = json.loads(body)
+        check(status == 200 and snap["port"] == port
+              and any(d["token"] == reg["token"] for d in snap["downloads"]),
+              "GET /transfers : snapshot JSON")
+        status, _, body = await _http_request(port, "GET", "/health")
+        check(status == 200 and json.loads(body).get("status") == "ok"
+              and json.loads(body).get("port") == port,
+              "GET /health : status ok + port")
+        status, _, _ = await _http_request(port, "POST", url_path)
+        check(status == 405, "POST /file -> 405")
+        status, _, _ = await _http_request(port, "GET", "/file/inconnu")
+        check(status == 404, "GET /file/inconnu -> 404")
+        status, _, _ = await _http_request(port, "GET", "/nimporte")
+        check(status == 404, "route inconnue -> 404")
+        status, hdrs, _ = await _http_request(port, "OPTIONS", url_path)
+        check(status == 204 and hdrs.get("access-control-allow-origin") == "*",
+              "OPTIONS -> 204 + CORS")
+
+        # --- annulation d'un téléchargement (2002) : coupure + 410
+        big = bytes(1024) * 8192          # 8 Mio
+        big_path = os.path.join(tmpdir, "big.bin")
+        with open(big_path, "wb") as handle:
+            handle.write(big)
+        reg_big = server.register_download(big_path, session_code="s-cut")
+        big_url = urllib.parse.urlsplit(reg_big["url"]).path
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {big_url} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        cut = server.cancel_download(reg_big["token"], "2002")
+        rest = await asyncio.wait_for(reader.read(), 3)
+        writer.close()
+        check(cut["state"] == "cancelled"
+              and b"200 OK" in head and len(rest) < len(big)
+              and server.downloads[reg_big["token"]]["state"] == "cancelled"
+              and any(e == "download" and b["state"] == "cancelled"
+                      and b["token"] == reg_big["token"] for e, b in events),
+              "cancel_download : flux coupé, état cancelled, événement",
+              f"reçu={len(rest)}/{len(big)}")
+        status, _, _ = await _http_request(port, "GET", big_url)
+        check(status == 410, "GET après annulation -> 410 Gone")
+
+        # --- upload tél→PC : slot enregistré, succès, anti-collision
+        up_data = b"contenu de la photo\n" * 1000
+        up_md5 = _md5(up_data)
+        slot = server.register_upload(name="photo.jpg", size=len(up_data),
+                                      md5=up_md5, session_code="up-1")
+        status, _, body = await _http_request(
+            port, "POST", urllib.parse.urlsplit(slot["url"]).path, body=up_data)
+        reply = json.loads(body)
+        saved1 = reply.get("savedPath", "")
+        check(status == 200 and reply.get("status") == "ok"
+              and reply.get("fileName") == "photo.jpg"
+              and reply.get("size") == len(up_data)
+              and reply.get("md5") == up_md5
+              and reply.get("sessionCode") == "up-1"
+              and saved1 == os.path.join(recv_dir, "photo.jpg")
+              and os.path.isfile(saved1)
+              and open(saved1, "rb").read() == up_data
+              and server.uploads[slot["uploadId"]]["state"] == "done"
+              and any(e == "upload" and b["state"] == "done"
+                      and b["uploadId"] == slot["uploadId"] for e, b in events),
+              "POST /upload/<id> : 200 + fichier écrit + MD5 vérifié")
+
+        slot2 = server.register_upload(name="photo.jpg", size=len(up_data),
+                                       md5=up_md5, session_code="up-2")
+        status, _, body = await _http_request(
+            port, "POST", urllib.parse.urlsplit(slot2["url"]).path, body=up_data)
+        saved2 = json.loads(body).get("savedPath", "")
+        check(status == 200 and saved2 == os.path.join(recv_dir, "photo (1).jpg")
+              and os.path.isfile(saved2) and saved1 != saved2,
+              "anti-collision : photo (1).jpg au lieu d'écraser", saved2)
+
+        slot3 = server.register_upload(name="photo.jpg", size=len(up_data),
+                                       md5=up_md5, session_code="up-3")
+        status, _, body = await _http_request(
+            port, "POST",
+            urllib.parse.urlsplit(slot3["url"]).path + "?overwrite=1",
+            body=up_data)
+        check(status == 200
+              and json.loads(body).get("savedPath") == saved1,
+              "overwrite=1 : remplace le fichier existant")
+
+        # --- MD5 / taille invalides : 400, fichier supprimé, .part nettoyé
+        bad_slot = server.register_upload(name="corrompu.bin",
+                                          size=len(up_data),
+                                          md5="deadbeef", session_code="up-bad")
+        status, _, body = await _http_request(
+            port, "POST", urllib.parse.urlsplit(bad_slot["url"]).path,
+            body=up_data)
+        reply = json.loads(body)
+        check(status == 400 and reply["status"] == "error"
+              and "MD5" in reply["error"]
+              and not os.path.exists(os.path.join(recv_dir, "corrompu.bin"))
+              and not [f for f in os.listdir(recv_dir) if f.endswith(".part")]
+              and server.uploads[bad_slot["uploadId"]]["state"] == "failed"
+              and any(e == "upload" and b["state"] == "failed"
+                      and b["uploadId"] == bad_slot["uploadId"]
+                      for e, b in events),
+              "upload MD5 faux : 400, rien d'écrit, .part supprimé, événement")
+
+        size_slot = server.register_upload(name="taille.bin", size=10,
+                                           session_code="up-size")
+        status, _, body = await _http_request(
+            port, "POST", urllib.parse.urlsplit(size_slot["url"]).path,
+            body=up_data)
+        check(status == 400 and "taille" in json.loads(body)["error"]
+              and not os.path.exists(os.path.join(recv_dir, "taille.bin")),
+              "upload taille != attendue : 400 avant écriture")
+
+        too_big_slot = server.register_upload(name="geant.bin", size=0,
+                                              session_code="up-big")
+        status, _, body = await _http_request(
+            port, "POST", urllib.parse.urlsplit(too_big_slot["url"]).path,
+            body=up_data, headers={"Content-Length": "1000001"})
+        check(status == 413 and "volumineux" in json.loads(body)["error"],
+              "upload > max_upload_bytes : 413")
+
+        # --- ad hoc /upload?name=… + traversée de chemin
+        adhoc = ("/upload?name="
+                 + urllib.parse.quote("..\\..\\evade.txt", safe="")
+                 + "&md5=" + up_md5)
+        status, _, body = await _http_request(
+            port, "POST", adhoc, body=up_data)
+        reply = json.loads(body)
+        check(status == 200 and reply["fileName"] == "evade.txt"
+              and reply["savedPath"] == os.path.join(recv_dir, "evade.txt")
+              and open(reply["savedPath"], "rb").read() == up_data,
+              "POST /upload?name=../../evade.txt : nom assaini, dans recv_dir")
+
+        status, _, body = await _http_request(port, "POST", "/upload",
+                                              body=up_data)
+        check(status == 400, "POST /upload sans nom -> 400")
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"POST /upload?name=x.bin HTTP/1.1\r\nHost: x\r\n\r\n")
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(), 3)
+        writer.close()
+        check(b"411" in raw, "POST /upload sans Content-Length -> 411")
+
+        # --- upload annulé (1005) et corps incomplet (déconnexion)
+        cut_slot = server.register_upload(name="coupe.bin",
+                                          size=len(up_data),
+                                          session_code="up-cut")
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write((f"POST {urllib.parse.urlsplit(cut_slot['url']).path} "
+                      f"HTTP/1.1\r\nHost: x\r\n"
+                      f"Content-Length: {len(up_data)}\r\n\r\n").encode())
+        writer.write(up_data[:100])
+        await writer.drain()
+        await _wait(lambda: server.uploads[cut_slot["uploadId"]]["state"]
+                    == "active", 2)
+        cancelled = server.cancel_session("up-cut", "1005", kind="upload")
+        raw = await asyncio.wait_for(reader.read(), 3)
+        writer.close()
+        check(cancelled == 1
+              and server.uploads[cut_slot["uploadId"]]["state"] == "cancelled"
+              and raw == b""
+              and not os.path.exists(os.path.join(recv_dir, "coupe.bin"))
+              and not [f for f in os.listdir(recv_dir) if f.endswith(".part")],
+              "cancel_session(upload) : flux coupé, .part supprimé, aucun fichier")
+
+        part_slot = server.register_upload(name="partiel.bin",
+                                           size=len(up_data),
+                                           session_code="up-part")
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write((f"POST {urllib.parse.urlsplit(part_slot['url']).path} "
+                      f"HTTP/1.1\r\nHost: x\r\n"
+                      f"Content-Length: {len(up_data)}\r\n\r\n").encode())
+        writer.write(up_data[:500])
+        await writer.drain()
+        writer.close()
+        ok_part = await _wait(
+            lambda: server.uploads[part_slot["uploadId"]]["state"] == "failed", 3)
+        check(ok_part
+              and "incomplet" in server.uploads[part_slot["uploadId"]]["error"]
+              and not os.path.exists(os.path.join(recv_dir, "partiel.bin"))
+              and not [f for f in os.listdir(recv_dir) if f.endswith(".part")]
+              and any(e == "upload" and b["state"] == "failed"
+                      and b["uploadId"] == part_slot["uploadId"]
+                      for e, b in events),
+              "corps incomplet (client coupé) : failed, .part supprimé, événement")
+
+        # --- FileTransferService branché : IP/port réels dans 2001, 1004→upload
+        sent: list[dict] = []
+        service = FileTransferService(send=lambda text: sent.append(json.loads(text)) or 1,
+                                      file_http=server)
+        push = service.send_file_to_phone(
+            [{"path": src_path}], session_code="sess-push")
+        push_inner = sent[-1]
+        check(push_inner["fileServerIp"] == "127.0.0.1"
+              and push_inner["fileServerPort"] == port
+              and push_inner["files"][0]["fileName"] == "source 1.bin"
+              and push_inner["files"][0]["fileSize"] == len(payload)
+              and push_inner["files"][0]["file_md5"] == src_md5
+              and "path" not in push_inner["files"][0]
+              and push_inner["files"][0]["fileUri"].startswith(
+                  f"http://127.0.0.1:{port}/file/")
+              and push["cmd"] == 2001,
+              "FileTransferService.send_file_to_phone : 2001 ip/port réels + fileUri HTTP",
+              json.dumps(push_inner)[:160])
+        uri_path = urllib.parse.urlsplit(
+            push_inner["files"][0]["fileUri"]).path
+        status, _, body = await _http_request(port, "GET", uri_path)
+        check(status == 200 and body == payload,
+              "le fileUri du 2001 se télécharge via le serveur HTTP")
+
+        incoming = file_transfer_body(
+            FT_SEND_FILE_TO_PC, file_type="image", session_code="up-1004",
+            files=[transfer_file_info("recu.bin", len(up_data), up_md5,
+                                      "content://recu")])
+        service.handle_cmd_body(incoming)
+        entry = service.incoming_files[-1]
+        check(entry.get("uploadId") and entry.get("uploadUrl", "").startswith(
+                  f"http://127.0.0.1:{port}/upload/")
+              and entry["received"] is False,
+              "1004 entrant : uploadId + uploadUrl réservés",
+              str(entry.get("uploadUrl")))
+        status, _, body = await _http_request(
+            port, "POST", urllib.parse.urlsplit(entry["uploadUrl"]).path,
+            body=up_data)
+        upload_entry = server.uploads[entry["uploadId"]]
+        marked = service.mark_upload_received(upload_entry)
+        check(status == 200 and marked is entry
+              and entry["received"] is True and entry["status"] == "done"
+              and entry["savedPath"] == os.path.join(recv_dir, "recu.bin")
+              and entry["file_md5"] == up_md5,
+              "upload 1004 terminé : mark_upload_received -> incoming_files à jour")
+
+        service.incoming_files.append({
+            "fileName": "jamais.bin", "fileSize": 1, "file_md5": "",
+            "fileUri": "", "img_base64": "", "received": False,
+            "sessionCode": "up-x"})
+        failed = service.mark_upload_failed(
+            {**upload_entry, "uploadId": "", "name": "jamais.bin",
+             "sessionCode": "up-x", "state": "failed", "error": "MD5 faux"})
+        check(failed is not None and failed["received"] is False
+              and failed["status"] == "failed"
+              and failed["error"] == "MD5 faux",
+              "mark_upload_failed : incoming_files marqué failed")
+
+        # 2002/annulation : le push sess-push est annulé + download coupé
+        pending = server.register_download(src_path, session_code="sess-push")
+        service.send_file_to_phone_cancel(session_code="sess-push",
+                                          reason="stop")
+        check(sent[-1]["cmd"] == 2002
+              and server.downloads[pending["token"]]["state"] == "cancelled"
+              and server.downloads[reg["token"]]["state"] in ("partial", "done"),
+              "send_file_to_phone_cancel : 2002 + download de la session annulé")
+        status, _, _ = await _http_request(
+            port, "GET", urllib.parse.urlsplit(pending["url"]).path)
+        check(status == 410, "download annulé par 2002 -> 410")
+
+        # 1005 entrant annule les uploads de la session
+        cut_slot2 = server.register_upload(name="stop.bin", size=100,
+                                           session_code="up-1005")
+        service.handle_cmd_body(file_transfer_body(
+            FT_SEND_FILE_TO_PC_CANCEL, session_code="up-1005", reason="stop"))
+        check(server.uploads[cut_slot2["uploadId"]]["state"] == "cancelled",
+              "1005 entrant : upload de la session annulé")
+
+        snap = service.snapshot()
+        check("file_http" in snap and snap["file_http"]["port"] == port
+              and snap["file_http"]["downloads"]
+              and json.loads(json.dumps(snap)) == snap,
+              "snapshot() expose file_http (sérialisable JSON)")
+    finally:
+        await server.stop()
+    check(not server.running, "server.stop : running False")
+    refused = False
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.close()
+    except OSError:
+        refused = True
+    check(refused, "port fermé après stop()")
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def main() -> int:
     check_construction()
     check_list_and_push()
     check_failures()
     check_incoming_and_play()
+    asyncio.run(check_file_http())
     return report()
 
 

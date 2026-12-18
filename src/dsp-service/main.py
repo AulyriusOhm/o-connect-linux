@@ -736,7 +736,11 @@ class DspService:
         return result if isinstance(result, dict) else {"result": result}
 
     def file_transfer_send(self, params: dict) -> dict:
-        """`/file_transfer_send` : push 2001 (`files`, ip/port du serveur fichier)."""
+        """`/file_transfer_send` : push 2001 (`files`, ip/port du serveur fichier).
+
+        `file_server_ip`/`file_server_port` omis (ou 0) : le moteur injecte
+        l'IP/le port réels de son serveur HTTP de fichiers.
+        """
         func = getattr(self.engine, "send_file_to_phone", None)
         if func is None:
             raise HttpError(501, "moteur sans file_transfer (canal B)")
@@ -745,11 +749,10 @@ class DspService:
             files = [files]
         if not isinstance(files, list) or not files:
             raise HttpError(400, "files doit être une liste non vide")
-        ip = params.get("file_server_ip", params.get("fileServerIp"))
-        if not isinstance(ip, str) or not ip.strip():
-            raise HttpError(400, "file_server_ip manquant")
+        raw_ip = params.get("file_server_ip", params.get("fileServerIp"))
+        ip = raw_ip.strip() if isinstance(raw_ip, str) else ""
         port = self._ft_int(params, "file_server_port", "fileServerPort")
-        if port <= 0:
+        if port < 0:
             raise HttpError(400, f"file_server_port invalide: {port}")
         kwargs: dict[str, Any] = {
             "file_type": str(params.get("file_type", params.get("fileType")) or ""),
@@ -764,7 +767,7 @@ class DspService:
         }
         from engine.filetransfer import FileTransferError
         try:
-            return func(files, file_server_ip=ip.strip(),
+            return func(files, file_server_ip=ip,
                         file_server_port=port, **kwargs)
         except FileTransferError as exc:
             raise HttpError(502, str(exc)) from None
