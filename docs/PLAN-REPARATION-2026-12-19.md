@@ -82,3 +82,14 @@
 - Le tél branché (adb `DEMO000000000001`) + une session miroir active (app O+ Connect au premier plan).
 - Un log GStreamer debug de 3-4 minutes : `GST_DEBUG=webrtcbin:6,libnice:6` sur le cast-service, + `docs/` pour comparer avec les captures officielles.
 - Rien à faire côté utilisateur pendant ce temps (l'auto-accept est armé, le tél peut rester branché).
+
+## 5. Reprise (état au 19/12 ~00:25)
+
+- Code : master = `075f0ba` (ce plan) ; commits de la veille : `8c10bf7`, `b4d1ddf`, `f20802b`, `6d5f5a6`, `39db28f`, `de28f55`, `0d48943`, `2a6e8b1` (T48 audio), `d737ccd` (STUN param).
+- Pile PC lancée en daemon (mode stable) :
+  `CAST_STUN_SERVER= HARNESS_EXIT_MS=0 OC_LAN_HOST_IP=192.168.1.29 OC_LAN_PHONE_IP=192.168.1.18 ./scripts/run-lan.sh --daemon`
+  `./scripts/run-lan.sh --stop` pour arrêter.
+- Auto-accept manuel (à relancer si expiré) : `python3 -u /tmp/autoaccept.py 3600` en fond.
+- Tél : CPH2791 brancé USB, série `DEMO000000000001` ; app `com.oplus.linker` (Connexion d'appareils / O+ Connect) à rouvrir sur le tél → page PC → Connecter.
+- Test à lancer en premier (lot A) : session active + `GST_DEBUG=webrtcbin:6,libnice:6` sur le cast-service, 3-4 min, puis analyser les bascules `ice-connection-state` / `failed`.
+- Tâches : Lots A..H enregistrés dans le todo de la session (statut pending).
