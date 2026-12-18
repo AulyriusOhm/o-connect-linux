@@ -35,6 +35,23 @@ Sources :
 
    Ces paquets ne portent **pas** la décision d'autorisation : ce sont les annonces et
    sondes de découverte (`docs/REVERSE-LAN-16.md`).
+
+   Côté scanneur (`com.oplus.pantaconnect.discovery.lanprovider.scan.c.e`), la
+   réception d'un `ANNOUNCE` appelle d'abord `AnnouncePacket.nativePackAnnounce`
+   (JNI `libcpkit.so`) puis `remoteProtocolDeviceId` : le `protocolDeviceId` parsé doit
+   faire **exactement 6 octets** (`discovery.model.i0.a`, ex. `PDID: 9F0928687F48`).
+   En cas de succès, `scan.c.e` logue `LanDiscover: onDiscoveredResult name=…,
+   address=…`, remplit le cache `x0(ip, CSP, PDID, deviceType, accountDigest, DN,
+   transport)` et notifie les écouteurs `zj.e.f(zj.j)` ; il **n'ouvre pas SCP** de
+   lui-même. La connexion n'est déclenchée que par l'action utilisateur
+   (`PTCWrapper.doConnectDevice` → `ConnectionImpl.connect` →
+   `ConnectionServiceClientsImpl.requestConnection` →
+   `AppIpc.remoteRequest(RequestScope.CONNECTION, "requestGlobalDeviceConnection")`
+   → AccessoryFramework `connection.processor.j0`
+   `DeviceConnectionProcessors$RequestGlobalDeviceConnectionProcessor` →
+   `ConnectionCoordinator`). Si le téléphone reçoit l'ANNOUNCE mais n'ouvre aucun SCP
+   après « Se connecter », vérifier les logs `LanDiscover`/`PTCWrapper`/`ApiPtcLog`
+   et les champs `DisplayDevice`/`GlobalDeviceConnectOptions` avant d'incriminer SCP.
 2. **Demande de connexion** — la décision passe par le SDK PantaConnect :
    - `com.oplus.pantaconnect.sdk.Agent` expose `requestConnection()`,
      `acceptConnection()`, `rejectConnection()` ;
@@ -86,6 +103,10 @@ là que le moteur doit suspendre le handshake et demander l'autorisation à l'UI
   - `on_connect_request(session, fiche)` est appelé **une seule fois** ;
   - aucune réponse SYNC n'est envoyée tant que `authorize_session(session)` n'est pas
     appelé ; `reject_session(session)` ferme la session SCP.
+- Le **hello** (corps commençant par `0x12`) reste servi même avant acceptation ; sans
+  cela le téléphone attendrait la réponse au hello sans jamais envoyer son SYNC
+  (`fc2af93`, correctif d'intégration master). Les autres paquets sont ignorés tant
+  que la session n'est pas autorisée.
 - `authorize_session(session)` marque `authorized=True`, retire `pending_sync` et
   rejoue la réponse SYNC via `_reply_for` + `session.send` (le handshake reprend au
   paquet suivant, `ver`).
@@ -138,11 +159,11 @@ existant n'est supprimé ou renommé.
 
 ## 3. Preuves exécutées (sans téléphone)
 
-| Suite | Résultat |
+| Suite | Résultat (master après intégration T41) |
 |---|---|
-| `python3 src/dsp-service/engine/selftest.py` | **213/213 OK** (209 + 4 vérifs T41) |
-| `python3 src/dsp-service/selftest.py` | **130/130 OK** (mêmes 130, assertions d'intégration étendues) |
-| `python3 src/dsp-service/selftest_filetransfer.py` | **53/53 OK** |
+| `python3 src/dsp-service/engine/selftest.py` | **246/246 OK** (dont +4 vérifs T41) |
+| `python3 src/dsp-service/selftest.py` | **136/136 OK** (assertions d'intégration T41 étendues) |
+| `python3 src/dsp-service/selftest_filetransfer.py` | **96/96 OK** |
 | `python3 src/rc-service/selftest.py` | **68/68 OK** |
 | `source scripts/oc_gst_env.sh && python3 src/cast-service/ipc/selftest.py` | **52/52 OK** |
 | `source scripts/oc_gst_env.sh && python3 src/cast-service/selftest_e2e.py` | **47/47 OK** |
@@ -168,7 +189,26 @@ connexion 17.x (T41) ») :
 
 ---
 
-## 4. Reste à valider avec le téléphone réel (CPH2791 17.20.11 / O+ 17.x)
+## 4. État réel observé (téléphone CPH2791, OPSynergy 17.20.11)
+
+Contexte transmis par `@lead` après rebranchement du téléphone :
+
+- `tél 192.168.1.18`, PC `192.168.1.29` ;
+- le téléphone émet ses `QUERY` SDP à 1 Hz depuis le port source UDP 10151 ;
+- le PC répond `ANNOUNCE` en unicast vers `192.168.1.18:10151` (correctif T42) ;
+- le téléphone n'ouvre ensuite **aucun SCP** et `DeepPurple` reste « Non connecté »
+  dans sa liste.
+
+La branche autorisation T41 n'est donc pas encore atteinte en réel. Pistes de reverse
+(détaillées §1.1) : si `LanDiscover: onDiscoveredResult` n'apparaît pas dans les logs
+téléphone, le `nativePackAnnounce` rejette l'ANNOUNCE (vérifier `PDID`/champs) ; s'il
+apparaît, le blocage est en aval de la découverte, dans le flux
+`PTCWrapper.doConnectDevice` → `requestGlobalDeviceConnection` →
+`ConnectionCoordinator` (et non dans SCP).
+
+---
+
+## 5. Reste à valider avec le téléphone réel (CPH2791 17.20.11 / O+ 17.x)
 
 1. **Déclenchement de la demande** : lancer la pile réelle, puis « Se connecter » sur
    le téléphone. Vérifier dans `dsp-service.log` l'arrivée du SCP (`[scp] fiche …`)
