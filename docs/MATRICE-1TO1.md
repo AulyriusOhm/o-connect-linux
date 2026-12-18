@@ -1,6 +1,6 @@
 # MATRICE 1:1 — Windows O+ Connect 16.0.33 ↔ pile Linux
 
-État consolidé au **2026-12-18 (soir)**, master **`60ca5fd`**. Remplace l'audit initial
+État consolidé au **2026-12-18 (soir)**, master **`dead6bc`** (T38 docs ; dernier code : `8aca11f` T32). Remplace l'audit initial
 `docs/livrables-2026-12-18/matrice_1to1.md` (qui reste la photo du run réel de référence du
 2026-12-18 10:47:03 → 11:12:38, blocages B1–B15).
 
@@ -16,8 +16,9 @@ Légende des états :
 
 Références transverses : `docs/PAUSE-2026-12-18.md` (relance), `docs/VALIDATION-REELLE.md`
 (checklist de validation réelle + `tools/real-smoke.sh`), `docs/HARNESS-REPORT-16.md` (patchs
-P01–P11), `docs/livrables-2026-12-18/{win16_features,phone17_features,matrice_1to1}.md`,
-`docs/{FILE-TRANSFER,KMS-PROTO,RC-SERVICE}.md`.
+P01–P11), `docs/START-MIRROR-17.md` (reverse + correctif miroir 17.x), `docs/KMS-PROTO.md`,
+`docs/FILE-TRANSFER.md`, `docs/RC-SERVICE.md`,
+`docs/livrables-2026-12-18/{win16_features,phone17_features,matrice_1to1}.md`.
 
 ---
 
@@ -25,7 +26,7 @@ P01–P11), `docs/livrables-2026-12-18/{win16_features,phone17_features,matrice_
 
 | Élément | Valeur au 2026-12-18 soir |
 |---|---|
-| Master | `60ca5fd` (T36), précédents : `482c7c5` T34, `9d36951` T33, `2ad64db` T29, `6234501` T28, `84cb0a5` fix B15/KMS |
+| Master | `dead6bc` (T38 docs) ; dernier code `8aca11f` T32 ; également `2e5a635` (doc KMS), `60ca5fd` T36, `482c7c5` T34, `9d36951` T33, `2ad64db` T29, `6234501`+`84cb0a5` T28 |
 | Services Linux | `src/dsp-service` (moteur protocole + IPC + databus + KMS + filetransfer), `src/cast-service` (ODMF 7236, média, IPC), `src/rc-service` (RC local), `src/orchestrator` (outils cast) |
 | Interfaces IPC | `dspipc` **44 routes** + flux d'événements **13 événements** ; `castipc` **11 routes** ; `dsprc-ipc` **35 routes** + `dsprcui-ipc` **2 routes** |
 | Moteur protocole (`src/dsp-service/engine/`) | `sdp`, `scp`, `ukey2`, `epi`, `tl`, `cast`, `synergy` (canal B wss 8080), `filetransfer`, `kms`, `wfd` |
@@ -40,16 +41,16 @@ P01–P11), `docs/livrables-2026-12-18/{win16_features,phone17_features,matrice_
 
 | # | Fonctionnalité | État | Preuve / implémentation | Tests | Reste à valider / écarts |
 |---|---|---|---|---|---|
-| 1 | **Découverte / agent SDP** (F04) | ✅ | QUERY SDP tél → ANNOUNCE PC (`SDP 10150/TCP+UDP`, SCP 10152) ; `engine/sdp.py` ; sonde `/probe_devices`, `/discovery_query` (T24) | engine 201/201, dsp 130/130 | — |
-| 2 | **Connexion PTC 17.x** (SCP keyType=2 → UKEY2(1) → SYNC_SECURE → EPI → TL) | ✅ | `SCP-CONNECTED` → `SCP SYNC keyType=2` → `SCP UKEY2 terminé` → `SYNC_SECURE` → `EPI-CONNECTED` → `auth EPI/ksc CONFIRMÉE` → `CAPEX` → `TL SEND HELLO` → `SESSION-CONNECTEE` ; `engine/{scp,ukey2,epi,tl}.py` ; commits `0b19fc0`, `4a5d5da` | engine 201/201 | — |
-| 3 | **Session EPI/TL + databus** | ✅ (+ ⛔ type EPI 2) | heartbeat TL 2 s, databus bidirectionnel (`on_event("databus")` → `databus_callback`) ; `engine/epi.py`, `main.py` | engine 201/201, dsp 130/130 | **B12** : `msg type=2` EPI du tél non décodé (`type EPI inconnu 2`) — ⛔ tant qu'APK 17.x indisponible |
+| 1 | **Découverte / agent SDP** (F04) | ✅ | QUERY SDP tél → ANNOUNCE PC (`SDP 10150/TCP+UDP`, SCP 10152) ; `engine/sdp.py` ; sonde `/probe_devices`, `/discovery_query` (T24) | engine 209/209, dsp 130/130 | — |
+| 2 | **Connexion PTC 17.x** (SCP keyType=2 → UKEY2(1) → SYNC_SECURE → EPI → TL) | ✅ | `SCP-CONNECTED` → `SCP SYNC keyType=2` → `SCP UKEY2 terminé` → `SYNC_SECURE` → `EPI-CONNECTED` → `auth EPI/ksc CONFIRMÉE` → `CAPEX` → `TL SEND HELLO` → `SESSION-CONNECTEE` ; `engine/{scp,ukey2,epi,tl}.py` ; commits `0b19fc0`, `4a5d5da` | engine 209/209 | — |
+| 3 | **Session EPI/TL + databus** | ✅ (+ ⛔ type EPI 2) | heartbeat TL 2 s, databus bidirectionnel (`on_event("databus")` → `databus_callback`) ; `engine/epi.py`, `main.py` | engine 209/209, dsp 130/130 | **B12** : `msg type=2` EPI du tél non décodé (`type EPI inconnu 2`) — ⛔ tant qu'APK 17.x indisponible |
 | 4 | **Carte / Mes appareils** (F03/F04, IPC dsp 16.0.33) | ✅ (routes de base) / 🟡 (ajouts T33) | Run 12:02 : `callbackRes is: {"event":"onConnected",…}`, `switchStatus callback`, `getHaveShowCastButton … result:true`, batterie, apps, wallpaper ; **44 routes** `dspipc` (T24 42 + T33 `/file_transfer_list`, `/file_transfer_send`), `status:0`/`200` conformes, `/get_remote_device`, `/get_qr_info`, `/get_usb_device_list`, `/get_feature_enable` OK | dsp 130/130, e2e 47/47 | Routes T33 : à appeler en réel (nécessite canal B, cf. ligne 10) |
 | 5 | **Miroir vidéo tél→PC** (F06, déclenché par le tél) | ✅ | tap « Activer Screencast » → `CAST RECV phone_start_mirror` → ODMF 7236 `AUTH SUCCESS`/`PAIRED`/`SET_PARAMETER 1272x2772@60` → `première trame décodée (1272x2772)` → UI `setCastMirrorScreenStatus: 1` ; `cast-service/{odmf,media,heycast}` ; commits T27 `ed33177` (B6/B7/B11/B13) | odmf 77/77, media VERDICT OK, e2e 47/47 | — |
-| 6 | **Miroir vidéo PC→tél** (F06, clic « Projeter ») | 🔧 | `/start_mirror` cast → trigger → dsp : `[wss] start_mirror non envoyé : aucun téléphone connecté sur le canal B (wss)`. Le tél 17.x n'ouvre pas le ws 8080 (contrairement à l'émulateur 14.x). Canal B `synergy` opérationnel (T25 `4edd7d8`) + trigger `scripts/run-lan.sh`/`src/cast-service/synergy_trigger.py` | engine 201/201 (canal B simulé) | **T32 en cours** (reverse statique + correctif + doc `STARTMIRROR-17.md`) ; bloque aussi filetransfer (ligne 10) |
-| 7 | **Audio** (F13) | 🟡 | `media/selftest.py` VERDICT OK (H265 + **344 trames OPUS décodées**, ICE filtré, PLI=1) ; routes `castipc` `/change_audio_output`, `/change_image_quality`, `/change_theme`, `/change_hardware_acceleration`, `/change_show_front_windows`, `/change_welt_auto_hide`, `/change_set_short_cut_key`, `/start_gamecast_setting`, `/stop_mirror`, `/stop_all_cast`, `/start_mirror` (11, T27) ; `audio_output_path` 0/1/2 (cast.py) | media VERDICT OK, cast ipc 52/52, e2e 47/47 | **jamais validé en réel** : appeler `/change_audio_output {"audio_output_source":1}` et attendre `première trame audio décodée (OPUS -> PCM)` (par défaut son sur le tél) |
-| 8 | **Input PC→tél — socket KMS** (F07, T28 `6234501`) | 🟡 | `engine/kms.py` : trame `0xAB12` 24 o. BE, serveurs TCP **cast 36931** + **pointeur 36932**, handshake `DEVICE_ID_SYNC`/`SYN_INFO` (+ `arrange direction=3`), heartbeat, `INJECT` tap/swipe/scroll/key/text/3 doigts, `CAST_APP_MESSAGE`, codec crypto isolé (`PlaintextCodec` défaut, `AesGcmCodec` candidat opt-in) ; `_arm_kms` publie `input_service` (Oplus_Cast, 61) puis +10 ms `kms_ability_sync` (Oplus_KeyMouseLink) ; API `DspEngine.kms_*` ; `on_event("kms")` → `onLogBroadcast` | engine 201/201, dsp 130/130 ; `docs/KMS-PROTO.md` | APK 17.x à revérifier (§7 KMS-PROTO) : `MessageCrypto` (KDF/layout nonce/tag), `CastHandlePcInject`/`KmsHandlePcInject`, 2 connexions TCP entrantes après armement, calibrage `DSP_KMS_MOUSE_GAIN`, `displayId`/`window_switch`. Pas de route IPC dédiée (choix : ne pas toucher les 44 routes) |
-| 9 | **Input tél→PC — `input_service`** (B15, T34 `482c7c5`) | 🟡 | `engine/cast.py` `parse_input_service` : `enable_key_event` → `{enabled}`, `synergy_pc_update_cursor_position` → `{x,y}` si décodable sinon `{position}`, `synergy_pc_input_mode_stop` → `{enabled:false}` ; hook `on_input` → `on_event("input")` → événement IPC **`input_service`** | engine 201/201, dsp 130/130 | Aucune souris pilotée (pas de XTest/uinput — choix) ; format réel `msg_body` du curseur (`4120196` non décodé en 2026-12-18) à confirmer |
-| 10 | **Fichiers CrossFile** (F08/F19/F20 ; T30 `a6452de`, T33 `9d36951`) | 🟡 | `engine/filetransfer.py` : `FileTransferCmdBody`/`TransferFileInfo` 1001→1002, 1003, 1004/1005/1006, 2001/2002/2003, 3001–3003 ; `FileTransferService` raccordé au canal B (`DspEngine.send_file_transfer`, routage entrant `cmd_type="file_transfer"`), API `request_file_list`/`send_file_to_phone`/`push_file_to_phone`/…, routes `/file_transfer_list`, `/file_transfer_send`, événement `synergy_file_transfer_callback` (`docs/FILE-TRANSFER.md`) | filetransfer 53/53, engine 201/201, dsp 130/130 | Bloqué par l'ouverture du canal B côté 17.x (T32) ; **shim CrossFile T35 en cours** (serveur HTTP miniatures local `sendprot`, remplacement des proxys muets `oshare*`/`searchRemote*`/`fileSearch*`/`fileMovement`/`StartCopyFile`, agent connecté/callback) — aujourd'hui ces API restent en proxy journalisé |
+| 6 | **Miroir vidéo PC→tél** (F06, clic « Projeter ») | 🟡 | **T32 `8aca11f`** (reverse + correctif, `docs/START-MIRROR-17.md`) : la pile active en réel est `pc.cast.scene`, déclenchée par le **databus `Oplus_Cast`** (`cast_ability_sync`, `msg_cmd=rsp_odmf_key`, `CastParams` port 7236 + `odmf_auth_info`) → le tél ouvre 2 sockets ODMF 7236 ; le trigger `/start_mirror` de cast-service émet désormais la séquence `cast_sequence` (`pc_devicetype_supportodmf` → `resolution` → `screen_record_authorize` → `rsp_odmf_key` → `pc_control`) sur les sessions TL **même sans client WS canal B** (switch `DSP_PC_START_MIRROR`, défaut `1` ; `0/false/off/no` = ancien comportement) ; `cast_sequence` réinitialise `cast_sent`/`record_authorized_reply` par tentative ; canal B `wisecast` = plugin activé par ONet/OAF (`start_mirror` = scène 42 `restartCast` seulement, exige `reqksc`→`rspksc` + cert `server.cer`) | engine **209/209** (+8 : faux tél 17.x sans WS → `rsp_odmf_key`, garde auth par tentative, `DSP_PC_START_MIRROR=0`), dsp 130/130, cast ipc 52/52, odmf 77/77 | **À valider tél branché** : `/start_mirror` sans tap tél → logs dsp `trigger /start_mirror` + `CAST SEND rsp_odmf_key`, cast-service 2 connexions ODMF `tél:* → 7236`, `AUTH SUCCESS`, `PAIRED`, `première trame décodée` (accepter le dialogue MediaProjection s'il s'affiche) ; si rien, logcat pour savoir quelle pile est active (si plugin `wisecast` : découverte ONet/OAF non implémentée) ; effets de bord §6 START-MIRROR-17 (`_on_wss_start_mirror`→`wfd_sink`, clé `ScreenRecordAuthorize` majuscules sur `Oplus_PcConnect` non traitée) |
+| 7 | **Audio** (F13) | 🟡 | `media/selftest.py` VERDICT OK (H265 + **344 trames OPUS décodées**, ICE filtré, PLI=1) ; routes `castipc` `/change_audio_output`, `/change_image_quality`, `/change_theme`, `/change_hardware_acceleration`, `/change_show_front_windows`, `/change_welt_auto_hide`, `/change_set_short_cut_key`, `/start_gamecast_setting`, `/stop_mirror`, `/stop_all_cast`, `/start_mirror` (11, T27) ; `audio_output_path` 0/1/2 (cast.py) | media VERDICT OK, cast ipc 52/52, e2e 47/47 | **jamais validé en réel** : `/start_mirror` avec `audio_output_source=0` (défaut UI = sortie PC) et attendre `première trame audio décodée (OPUS -> PCM)` ; `1` = sortie téléphone (`/change_audio_output`) |
+| 8 | **Input PC→tél — socket KMS** (F07, T28 `6234501`) | 🟡 | `engine/kms.py` : trame `0xAB12` 24 o. BE, serveurs TCP **cast 36931** + **pointeur 36932**, handshake `DEVICE_ID_SYNC`/`SYN_INFO` (+ `arrange direction=3`), heartbeat, `INJECT` tap/swipe/scroll/key/text/3 doigts, `CAST_APP_MESSAGE`, codec crypto isolé (`PlaintextCodec` défaut, `AesGcmCodec` candidat opt-in) ; `_arm_kms` publie `input_service` (Oplus_Cast, 61) puis +10 ms `kms_ability_sync` (Oplus_KeyMouseLink) ; API `DspEngine.kms_*` ; `on_event("kms")` → `onLogBroadcast` | engine 209/209, dsp 130/130 ; `docs/KMS-PROTO.md` | APK 17.x à revérifier (§7 KMS-PROTO) : `MessageCrypto` (KDF/layout nonce/tag), `CastHandlePcInject`/`KmsHandlePcInject`, 2 connexions TCP entrantes après armement, calibrage `DSP_KMS_MOUSE_GAIN`, `displayId`/`window_switch`. Pas de route IPC dédiée (choix : ne pas toucher les 44 routes) |
+| 9 | **Input tél→PC — `input_service`** (B15, T34 `482c7c5`) | 🟡 | `engine/cast.py` `parse_input_service` : `enable_key_event` → `{enabled}`, `synergy_pc_update_cursor_position` → `{x,y}` si décodable sinon `{position}`, `synergy_pc_input_mode_stop` → `{enabled:false}` ; hook `on_input` → `on_event("input")` → événement IPC **`input_service`** | engine 209/209, dsp 130/130 | Aucune souris pilotée (pas de XTest/uinput — choix) ; format réel `msg_body` du curseur (`4120196` non décodé en 2026-12-18) à confirmer |
+| 10 | **Fichiers CrossFile** (F08/F19/F20 ; T30 `a6452de`, T33 `9d36951`) | 🟡 | `engine/filetransfer.py` : `FileTransferCmdBody`/`TransferFileInfo` 1001→1002, 1003, 1004/1005/1006, 2001/2002/2003, 3001–3003 ; `FileTransferService` raccordé au canal B (`DspEngine.send_file_transfer`, routage entrant `cmd_type="file_transfer"`), API `request_file_list`/`send_file_to_phone`/`push_file_to_phone`/…, routes `/file_transfer_list`, `/file_transfer_send`, événement `synergy_file_transfer_callback` (`docs/FILE-TRANSFER.md`) | filetransfer 53/53, engine 209/209, dsp 130/130 | Le canal `file_transfer` passe par le WS canal B : en réel le tél 17.x ne l'ouvre pas (plugin `wisecast` activé par ONet/OAF, cf. `docs/START-MIRROR-17.md` §2) — le miroir PC→tél est indépendant (databus `Oplus_Cast`). **T35 en cours** (shim CrossFile : serveur HTTP miniatures `sendprot`, remplacement des proxys `oshare*`/`searchRemote*`/`fileSearch*`/`fileMovement`/`StartCopyFile`, agent) et **T39 en cours** (serveur HTTP de fichiers PC : download/upload, MD5, cancel, intégrés aux corps 2001/1004) |
 | 11 | **Notifications tél→PC** (F11, B8) | 🟡 / 🔧 | Shim T29 (`2ad64db`) : `notificationShowToast`/`notificationSilentShowToast`/`createNotification`/`createVerificationCodenotification`/`createIncallNotification`/`appNotificationMessage` → toast réel **gdbus** (repli `notify-send`), remplacement/suppression (`CloseNotification`), callbacks `ActionInvoked`/`NotificationClosed`, `hasUnreadNotification`, `openNotificationCenter`, `requestNotificationPermission` ; côté dsp le databus du tél est relayé à l'UI (`on_topic_received`, B14 rejoue `switchStatus`) | shim 147/147 | **Aucun flux notification réel** observé : le firmware 17.x n'a pas de `NotificationListenerService` O+ Connect — seul `VerificationCode` existe côté tél (et `Notice_*`). **T37 en cours** (côté dsp : `VerificationCode`, `incallui_info`, états `clipboard_data`). À valider : toast réel + action + fermeture |
 | 12 | **Presse-papiers** (F12, B8) | 🟡 | Shim T29 : `startClipboardListening` réel (`wl-paste --watch` / polling `xclip`/`xsel`), `setClipboardData` (`wl-copy`/`xclip`/`xsel`) avec anti-écho, `ClipboardBean` `{crossdeviceClipboardVersion, source, data.text{content,encoding}}`, `getClipboardCopyFilePaths` (`text/uri-list`), `stopClipboardListening` ; côté dsp : les messages databus du tél (ex. `Oplus_MacConnect`) sont remis aux abonnés locaux (`on_topic_received`) | shim 147/147 | Aucun échange réel observé (`0 clipboard data:` en 2026-12-18) ; **T37 en cours** (émission/états côté dsp) ; action réelle : copier tél→PC et PC→tél |
 | 13 | **Notes** (F10) | ⛔ | Vue `<webview>` sur le cloud OPPO (`owork-api-cn.oppo.com`) ; aucun compte O+ local | — | Hors portée (cloud) |
@@ -58,7 +59,7 @@ P01–P11), `docs/livrables-2026-12-18/{win16_features,phone17_features,matrice_
 | 16 | **Contrôle PC à distance / RC** (F16, B10 ; T31 `8e9e91d`) | 🟡 | `src/rc-service` : `/tmp/dsprc-ipc` (**35 routes**) + `/tmp/dsprcui-ipc` (**2**), événements `/tmp/dsprc-event` + `/tmp/dsprcui-event` (rejeu `rc_service_connected`), hôte réel (`loginctl`, `systemd-inhibit`, `wpctl`/`pactl`, `/etc/os-release`, historique/queue persistés), stubs typés pour le cloud ; lancé par `scripts/run-lan.sh` | rc 68/68 | Valider en réel : plus d'`ECONNREFUSED`/ENOENT sur scope 5, historique, verrouillage/mute/veille réels ; cloud WS OPPO ⛔ (pas de compte) |
 | 17 | **Multi-écran / pad / écran étendu** (F06 variantes, `Oplus_ExpandCast`) | ⛔ | Non implémenté (Sink/UIBC, `pc_device_info`, `ExpandSceneManager`) | — | Hors périmètre de la reprise |
 | 18 | **Appels / SMS / VerificationCode** (F11) | 🟡 / 🔧 | Shim T29 : `createVerificationCodenotification`, `createIncallNotification` (décrocher/raccrocher/réponse SMS), `notificationShowToast` ; UI : `incallui_info`, `VerificationCode`, `reject_connection`/`accept_connection`… ; dsp : relais databus générique + `onLogBroadcast` | shim 147/147, dsp 130/130 | Aucun appel/VerificationCode réel ; **T37 en cours** côté dsp ; réponse SMS passe par l'UI tél, pas de service SMS PC |
-| 19 | **Fenêtres de prévisualisation / miniatures** (F19) | 🔧 | `cast-service` `/preview`… (UI) ; shim `getSystemFileThumbnail` → `''`, aperçus gérés par T35 | — | **T35 en cours** (serveur HTTP local de miniatures + `sendprot`) |
+| 19 | **Fenêtres de prévisualisation / miniatures** (F19) | 🔧 | shim : `getSystemFileThumbnail` → `''` (pas de génération native) ; miniatures/aperçus portés par T35 (serveur HTTP local `/thumbnail/<id>/<b64>` + `sendprot`, port poussé au renderer) | — | **T35 en cours** (`@wire-t33`) ; à valider en réel (URLs `http://localhost:<port>/thumbnail/...`) |
 | 20 | **Recherche IA / multi-source** (F09) | ⛔ | Cloud OPPO / pas de route locale | — | Hors portée |
 | 21 | **Floating ball / Xiaobu** (F15) | — | Non traité (UI local) | — | Hors périmètre de la reprise |
 | 22 | **Mise à jour** (F18) | ⛔ | `updateWebApi` cloud en erreur (`getUpdateInfo`) ; `/get_system_version` servi par rc-service | rc 68/68 | Hors portée (cloud) |
@@ -82,13 +83,13 @@ P01–P11), `docs/livrables-2026-12-18/{win16_features,phone17_features,matrice_
 | **B6** 1re paire ODMF avant résolution | ✅ | **T27** (`ed33177`) | odmf 77/77, miroir réel 10:48 | — |
 | **B7** ICE instable / pas de compteurs | 🟡 | **T27** (stats ICE + filtre candidats) | media VERDICT OK, e2e 47/47 | stabilité ICE en session longue à réobserver |
 | **B8** notifications / appels / presse-papiers sans émetteur natif | 🟡 | **T29** shim (`2ad64db`) ; **T37** en cours côté dsp | shim 147/147 | flux réels tél→PC à valider |
-| **B9** fichiers CrossFile (oShare + agent absents) | 🟡 | **T30** (`a6452de`), **T33** (`9d36951`) ; **T35** en cours (shim) | filetransfer 53/53, engine 201/201, dsp 130/130 | canal B 17.x (T32) + shim T35 |
+| **B9** fichiers CrossFile (oShare + agent absents) | 🟡 | **T30** (`a6452de`), **T33** (`9d36951`) ; **T35** en cours (shim) | filetransfer 53/53, engine 209/209, dsp 130/130 | canal B 17.x (T32) + shim T35 |
 | **B10** aucun service `dsprc-ipc` | 🟡 | **T31** (`8e9e91d`) | rc 68/68 | validation réelle (§4) |
 | **B11** `/change_show_front_windows`, `/change_welt_auto_hide` | ✅ | **T27** | cast ipc 52/52 | — |
 | **B12** `msg type=2` EPI non décodé | ⛔ | — | — | nécessite l'APK 17.x |
 | **B13** 11 clés `start_mirror` ignorées | ✅ | **T27** | cast ipc 52/52, e2e 47/47 | — |
 | **B14** mini-fenêtre : état non rejoué | ✅ (hors tél) | **T34** (`482c7c5`) | dsp 130/130 (abonné tardif, oubli à `onDisconnected`) | confirmer en réel (relance UI pendant session) |
-| **B15** `input_service` tél→PC ignoré | ✅ (parse) | **T34** | engine 201/201, dsp 130/130 | réel : format du curseur ; pas d'injection souris |
+| **B15** `input_service` tél→PC ignoré | ✅ (parse) | **T34** | engine 209/209, dsp 130/130 | réel : format du curseur ; pas d'injection souris |
 | UI-1 `getWifiSSID` (`undefined.ssid`) | ✅ | **P09/P09b** (`60ca5fd`) | verify 4×OK, `real-smoke` jalon `NO_UI_MINOR_ERRORS` | — |
 | UI-2 `IDBObjectStore put` (`deviceId` absent) | ✅ | **P10** (`60ca5fd`) | idem | persistance wallpaper/apps tant que `deviceId` absent (re-téléchargé) |
 | UI-3 `FM_MINI_FailureMessage` (`device_name` null) | ✅ | **B14** + **P11** (`60ca5fd`) | idem | — |
@@ -141,6 +142,10 @@ Voir `docs/RC-SERVICE.md` (table complète). Familles : lock/veille/audio (`logi
 | `Oplus_KeyMouseLink` | PC→tél | `kms_ability_sync` (pointeur KMS, `pc_device_info` + `KmsLinkSync`, port 36932) | `engine/kms.py` (`kms_ability_payload`) |
 | `Oplus_HeySynergy_PcConnect_SyncNotification*` | UI↔tél | notifications (`SYNERGY_NOTIFICATION_ADD/DELETE`, `receiveNotificationAdd`) | UI main (databus socle) + shim T29 |
 
+Note (T32, `docs/START-MIRROR-17.md` §6) : le plugin 17.x peut publier `Oplus_PcConnect` /
+`ScreenRecordAuthorize` (majuscules, entier) — non traité par `engine/cast.py` (qui gère
+`screen_record_authorize` minuscule sur `Oplus_Cast`). Sans effet sur le chemin `rsp_odmf_key`.
+
 ### 4.6 `neon-bridge` (shim Linux)
 
 - **Réel** : notifications natives (gdbus/notify-send + callbacks), presse-papiers écoute+écriture+anti-écho,
@@ -152,17 +157,20 @@ Voir `docs/RC-SERVICE.md` (table complète). Familles : lock/veille/audio (`logi
 
 ---
 
-## 5. Écarts restants ordonnés par impact (soir 2026-12-18)
+## 5. Écarts restants ordonnés par impact (soir 2026-12-18, master `dead6bc`)
 
-1. **T32 — Miroir PC→tél sur 17.x** (P0) : le tél n'ouvre pas le canal B wss 8080 ; sans lui, `/start_mirror`
-   ne part pas et `file_transfer` (T33) reste inexploitable. Tâche en cours (`@shim-t29`), livrable
-   `docs/STARTMIRROR-17.md` + correctif derrière switch. **À valider en réel.**
-2. **T35 — Shim CrossFile** (P1) : serveur HTTP miniatures `sendprot`, remplacement des proxys
-   `oshare*`/`searchRemote*`/`fileSearch*`/`fileMovement`/`StartCopyFile`, agent `sendMsg`/callback. En cours.
-3. **T37 — Presse-papiers / notifications / VerificationCode / appels côté dsp** (P1) : audit +
-   implémentation dans `src/dsp-service/**` (`docs/CLIPBOARD-NOTIFS.md`). En cours. Côté shim déjà fait (T29).
-4. **Validation réelle complète** (P1) : `tools/real-smoke.sh` + `docs/VALIDATION-REELLE.md` §4
-   (jalons, B14, B15, T29 notifications/presse-papiers, T33 fichiers, rc-service).
+1. **Validation réelle complète** (P0) : téléphone rebranché → `tools/real-smoke.sh` + `docs/VALIDATION-REELLE.md`
+   §4. Inclut le **miroir PC→tél** nouvellement intégré (T32 : `/start_mirror` → `rsp_odmf_key` → 2 connexions
+   ODMF 7236, cf. ligne 6), B14/B15 (T34), presse-papiers/notifications (T29), rc-service (T31) et B12.
+2. **T35 — Shim CrossFile** (P1, en cours `@wire-t33`) : serveur HTTP de miniatures local `sendprot`,
+   remplacement des proxys `oshare*`/`searchRemote*`/`fileSearch*`/`fileMovement`/`StartCopyFile`, agent
+   `sendMsg`/callback. Bloquant pour l'UI fichiers (F08/F19).
+3. **T37 — Presse-papiers / notifications / VerificationCode / appels côté dsp** (P1, en cours `@kms-t28`) :
+   audit + implémentation dans `src/dsp-service/**` (`docs/CLIPBOARD-NOTIFS.md`). Côté shim déjà fait (T29).
+4. **T39 — Serveur HTTP de fichiers PC** (P1, en cours `@shim-t29`) : PC→tél (2001 : `file_server_ip`/`file_server_port`,
+   GET/HEAD/Range, progression, 2002 coupe) et tél→PC (1004 : endpoint d'upload, dossier configurable,
+   vérification taille+MD5, anti-collision, 1005/1006), intégration `DspEngine`. Nécessaire au transfert effectif,
+   qui dépend par ailleurs du canal B (non ouvert par le 17.x en réel, cf. ligne 10 et `START-MIRROR-17.md` §2).
 5. **T28 KMS** (P2) : codec crypto établi partiellement (`AesGcmCodec` candidat opt-in), classes
    `CastSocketInputHost`/`KmsInputManager`/`CastHandlePcInject` à revérifier sur APK 17.20.11, calibrage
    pointeur, `displayId`.
@@ -180,7 +188,7 @@ Voir `docs/RC-SERVICE.md` (table complète). Familles : lock/veille/audio (`logi
 - `tools/real-smoke.sh` (jalons connexion + UI + `syncStatus` + zéro erreur).
 - Relance UI/mini-fenêtre pendant session (B14).
 - `input_service` tél→PC réel (format curseur) et input PC→tél KMS (2 sockets entrantes, crypto, tap/key/text).
-- Miroir tél→PC (déjà validé) et PC→tél (T32).
+- Miroir tél→PC (déjà validé) et **PC→tél (T32)** : `/start_mirror` → `rsp_odmf_key` → 2 connexions ODMF 7236 (consentement MediaProjection éventuel) ; logcat pour distinguer pile `pc.cast.scene` / plugin `wisecast`.
 - Fichiers : 1001→1002 avec point réel + `fileUri`, 1004/3001, push 2001 (serveur HTTP PC), miniatures.
 - Presse-papiers tél→PC et PC→tél (contenu réel), notifications (`VerificationCode`), appels (`incallui_info`).
 - Audio OPUS réel (`/change_audio_output`).
@@ -191,11 +199,11 @@ Voir `docs/RC-SERVICE.md` (table complète). Familles : lock/veille/audio (`logi
 
 ---
 
-## 7. Tableau des tests (master `60ca5fd`, tous lancés le 2026-12-18 soir)
+## 7. Tableau des tests (master `dead6bc`, tous lancés le 2026-12-18 soir)
 
 | Suite | Commande | Résultat | Ce qu'elle prouve |
 |---|---|---|---|
-| Moteur dsp | `python3 src/dsp-service/engine/selftest.py` | **201/201** | SDP/SCP/UKEY2/EPI/TL, cast + conflit + authorize, canal B (`synergy`) + filetransfer routé, KMS (handshake, heartbeat, inject, codecs), switchStatus/onConnected, publish, input_service |
+| Moteur dsp | `python3 src/dsp-service/engine/selftest.py` | **209/209** | SDP/SCP/UKEY2/EPI/TL, cast + conflit + authorize, canal B (`synergy`) + filetransfer routé, KMS (handshake, heartbeat, inject, codecs), switchStatus/onConnected, publish, input_service, **T32** (faux tél 17.x sans WS → `/start_mirror` → `rsp_odmf_key` CastParams, garde auth par tentative, `DSP_PC_START_MIRROR=0`) |
 | Socle dsp | `python3 src/dsp-service/selftest.py` | **130/130** | 44 routes HTTP socket Unix, databus local, events 13, rejeu B14 (abonné tardif + oubli), `input_service`, `onLogBroadcast` kms/filetransfer, device, enfants |
 | Filetransfer | `python3 src/dsp-service/selftest_filetransfer.py` | **53/53** | `FileTransferCmdBody` 1001→1002/1003/1004/1005/1006/2001/2002/2003/3001-3003 |
 | RC | `python3 src/rc-service/selftest.py` | **68/68** | 35 routes rc + 2 rcui, événements, hôte dry-run, sous-processus |
@@ -255,8 +263,11 @@ tools/phone-usb/connect_pc.sh
 | `482c7c5` | T34 | B14 rejeu d'état, B15 `input_service` → IPC, diagnostic erreurs UI |
 | `6234501` + `84cb0a5` | T28 | KMS (0xAB12, cast/pointeur, armement `input_service`+`kms_ability_sync`, API tap/key/text), `docs/KMS-PROTO.md` |
 | `60ca5fd` | T36 | patchs P09/P09b/P10/P11, `docs/VALIDATION-REELLE.md`, `tools/real-smoke.sh` |
+| `8aca11f` | T32 | miroir PC→tél 17.x : trigger `/start_mirror` → `cast_sequence` `Oplus_Cast` (`rsp_odmf_key`) même sans client WS canal B (switch `DSP_PC_START_MIRROR`), garde auth par tentative, `docs/START-MIRROR-17.md` ; engine selftest 209/209 |
+| `2e5a635` | doc | `docs/KMS-PROTO.md` compteur engine aligné (201 checks à l'époque) |
+| `dead6bc` | T38 | `docs/MATRICE-1TO1.md` (cette matrice) + consolidation `docs/PAUSE-2026-12-18.md` |
 | — | T31 | `src/rc-service` (35+2 routes) ; T27/T25/T26/T24 dans les commits antérieurs |
-| en cours | **T32 / T35 / T37** | miroir PC→tél 17.x, shim CrossFile, presse-papiers/notifications/VerificationCode côté dsp |
+| en cours | **T35 / T37 / T39** | shim CrossFile (@wire-t33), presse-papiers/notifications/VerificationCode côté dsp (@kms-t28), serveur HTTP de fichiers PC (@shim-t29) |
 
 ---
 
@@ -265,6 +276,6 @@ tools/phone-usb/connect_pc.sh
 - Relance et état de pause : `docs/PAUSE-2026-12-18.md` (section « État consolidé au soir »).
 - Checklist de validation réelle + `tools/real-smoke.sh` : `docs/VALIDATION-REELLE.md`.
 - Patchs harness et shas : `docs/HARNESS-REPORT-16.md`.
-- Protocoles : `docs/KMS-PROTO.md`, `docs/FILE-TRANSFER.md`, `docs/RC-SERVICE.md`,
+- Protocoles : `docs/KMS-PROTO.md`, `docs/FILE-TRANSFER.md`, `docs/RC-SERVICE.md`, `docs/START-MIRROR-17.md`,
   `docs/CAST-E2E.md`, `docs/ODMF-SINK-SPEC.md`, `docs/CONTRATS-DSP.md`.
 - Reverse & livrables initiaux : `docs/livrables-2026-12-18/{matrice_1to1,win16_features,phone17_features,ui_map,cast_map,icdf_proto,oobkey_map,oobkey_client17,cast_e2e}.md`.
