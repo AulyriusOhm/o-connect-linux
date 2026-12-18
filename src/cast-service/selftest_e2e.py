@@ -12,7 +12,7 @@ avec des sockets isolés dans un dossier temporaire, puis joue le téléphone :
 * deux sockets ODMF (bus vidéo 8 chiffres, bus audio 13 chiffres) sur loopback :
   auth ECDH P-256, `AuthSuccess`, `PairRequest`/`PairSuccess` ;
 * offre du PC : `a=group:BUNDLE video0`, `m=video` seul (le tél 17.x refuse
-  `m=audio`), `a=recvonly`, H265, `b=AS:10000` / `x-google-min/max-bitrate` ;
+  `m=audio`), `a=recvonly`, H265, `b=AS:2000` / `x-google-min/max-bitrate` 500..2000 (fenêtre 1280x720) ;
   `SET_PARAMETER` 1272x2772@60 ; `TimeSyncServer` ;
 * le téléphone répond (webrtcbin `sendonly`) et envoie un vrai flux H.265 (capture) ;
 * le PC décode (`libde265dec`) et émet `onCastSuccess` sur la socket d'événements ;
@@ -683,10 +683,10 @@ async def run(args) -> int:
                   "m=video recvonly, aucun m=audio", json.dumps(directions))
             check("m=video 9 " in offer and "a=bundle-only" not in offer,
                   "transport vidéo actif (port 9), pas bundle-only")
-            check("a=rtpmap:96 H265/90000" in offer and "b=AS:10000" in offer
-                  and "a=x-google-min-bitrate:10000" in offer
-                  and "a=x-google-max-bitrate:10000" in offer,
-                  "H265 + plage de débit 2K (b=AS:10000, x-google-min/max-bitrate)")
+            check("a=rtpmap:96 H265/90000" in offer and "b=AS:2000" in offer
+                  and "a=x-google-min-bitrate:500" in offer
+                  and "a=x-google-max-bitrate:2000" in offer,
+                  "H265 + plage de débit fenêtre 720p- (b=AS:2000, min/max 500..2000)")
             check("a=rtcp-mux-only" not in offer
                   and any(l.startswith("a=rtcp-mux") and l.strip() == "a=rtcp-mux"
                           for l in lines),

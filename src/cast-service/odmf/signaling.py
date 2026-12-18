@@ -366,13 +366,25 @@ class CastSession:
         la 1re paire ODMF a ainsi un SDP complet au lieu d'une offre nue (B6).
         """
         width, height, fallback = self.server.cfg.target_resolution()
+        origine = "résolution de repli" if fallback else "cible /start_mirror"
+        bounds = self.server.cfg.main_window_bounds or {}
+        try:
+            bw, bh = int(bounds.get("width") or 0), int(bounds.get("height") or 0)
+        except (TypeError, ValueError):
+            bw = bh = 0
+        if bw > 0 and bh > 0:
+            # L'UI officielle calcule SetVideoResolutionAndBitrate sur la taille de
+            # sa fenêtre (1252x710 -> palier 720p- -> 500..2000 kbps), pas sur la
+            # résolution native du tél (1272x2772 -> palier 2K -> 10 000 kbps, qui
+            # sature le Wi-Fi et produit 20-30 s de tampon).
+            width, height, fallback = bw, bh, False
+            origine = "fenêtre main_window_bounds"
         if width <= 0 or height <= 0:
             self.log(f"SetVideoResolutionAndBitrate: résolution inconnue "
                      f"({width}x{height}), plage de débit non imposée — "
                      f"/start_mirror doit précéder la connexion du téléphone")
             return
         rng = quality.bitrate_range(width, height)
-        origine = "résolution de repli" if fallback else "cible /start_mirror"
         self.log(f"SetVideoResolutionAndBitrate: {rng.tier} resolution "
                  f"({width}x{height}, {rng.pixels} pixels, {origine}), "
                  f"min={rng.min_kbps} kbps, max={rng.max_kbps} kbps")

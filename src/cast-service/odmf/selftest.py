@@ -250,8 +250,8 @@ async def check_signaling() -> None:
     check(names[:2] == ["set_bitrate_range", "create_offer"],
           "set_bitrate_range AVANT create_offer", f"{names[:3]}")
     bitrate = media.calls[0]
-    check(bitrate[1:] == (10000, 10000),
-          "plage 2K imposee par /start_mirror (1272x2772)", f"{bitrate[1:]}")
+    check(bitrate[1:] == (500, 2000),
+          "plage 720p- imposée par la fenêtre (main_window_bounds 800x600)", f"{bitrate[1:]}")
 
     sdp_sent_before_pair = any(
         body.get("cmd") == "send" for _, body in video.transcript)
