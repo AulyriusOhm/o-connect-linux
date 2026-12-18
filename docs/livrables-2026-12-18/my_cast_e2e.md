@@ -1,0 +1,162 @@
+# CAST-E2E — chaîne cast-service bout-en-bout (T9)
+
+Validation de la chaîne réelle `cast-service` côté PC sans téléphone physique :
+
+```
+/start_mirror (castipc) -> SET_PARAMETER 1272x2772@60 -> auth ECDH -> PairSuccess
+  -> offre WebRTC (max-bundle) -> réponse du téléphone -> décodage H265
+  -> glimagesink + autoaudiosink -> onCastSuccess / onCastEnd (cast_callback)
+```
+
+## 1. Correctif course d'identité (cast-service ↔ dsp-service)
+
+Constat : `cast-service` n'est spawné par le harnais (`phoneCast.exe`) qu'au moment
+du cast ; `dsp-service` publie `rsp_odmf_key` (qui porte `odmf_auth_info` lu dans
+`/tmp/oplus-cast-identity.json`) dès `phone_start_mirror`. Si le fichier n'est pas
+encore écrit, `cast_sequence` abandonnait (`CastConfigError`) et le cast ne démarrait
+jamais.
+
+Correctifs (complémentaires, sans changer le protocole) :
+
+| Où | Quoi |
+|---|---|
+| `src/cast-service/main.py` | `publish_identity()` écrit **atomiquement** (`tmp` + `os.replace`, 0600) et n'est appelée qu'**après** `server.start()` (port 7236 lié) et **avant** `cast_service_enable` : la présence du fichier garantit que la signalisation accepte déjà le téléphone. Si une nouvelle paire de clés est créée (`.pem` absent), l'ancienne publication est supprimée avant le bind. |
+| `src/dsp-service/engine/cast.py` | `wait_identity()` : `cast_sequence` attend le fichier jusqu'à `CAST_IDENTITY_WAIT` (défaut **2 s**, `0` = aucune attente), polling 50 ms, puis échoue comme avant (`CAST ABANDONNE ... introuvable`, rien n'est publié). |
+
+Conséquence pour le lancement réel (@pc-run) : si le téléphone déclenche le cast
+(`phone_start_mirror`) avant que l'UI PC n'ait lancé `cast-service` (elle ne le
+spawné qu'au clic « cast » via `phoneCast.exe`), augmenter `CAST_IDENTITY_WAIT`
+(ex. `10`) dans l'environnement de `dsp-service` : la séquence attend alors le
+démarrage de `cast-service` au lieu d'abandonner. Rien à pré-lancer côté pile PC
+(un `cast-service` pré-lancé entrerait en conflit avec le `spawn` officiel : le
+second échouerait et l'UI verrait `PROCESS_EXIT`).
+
+## 2. Bind / sockets / affichage
+
+* Défauts vérifiés par test : `CAST_SIGNALING_HOST=0.0.0.0`, `CAST_SIGNALING_PORT=7236`,
+  identité publiée `/tmp/oplus-cast-identity.json`, IPC `/tmp/oplus-cast-ipc`,
+  événements `/tmp/oplus-cast-event` (aucun bind `127.0.0.1` en production).
+* `server_ip` de `CastParams` = `CAST_SERVER_IP` sinon l'IP locale de `dsp-service`
+  (`DSP_LOCAL_IP`) : sur la LAN d'émulation, forcer `DSP_LOCAL_IP=192.168.42.1`
+  (la détection par route par défaut peut choisir une autre interface).
+* Affichage : `media.pipeline._display_available()` sonde maintenant le **serveur**
+  (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` ou `/tmp/.X11-unix/X<n>` déduit de `DISPLAY`)
+  au lieu de la seule variable d'environnement : un `DISPLAY` mort retombe sur
+  `fakesink` (le miroir reste valide, pas de `onCastFailed`). `CAST_MEDIA_SINK`
+  (`auto|gl|wayland|fake`) règle le choix dans `cast-service`.
+* Audio : `rtpopusdepay ! opusdec ! audioconvert ! audioresample ! autoaudiosink`.
+* Validé en réel sur l'hôte (`DISPLAY=:0`, PipeWire/Pulse) :
+  `glimagesink` (chaîne `glupload ! glcolorconvert ! glimagesink`) et
+  `autoaudiosink` décodent respectivement H265 1272x2772 et OPUS, sans crash.
+
+## 3. Preuves reproductibles
+
+```
+source scripts/oc_gst_env.sh
+python3 src/cast-service/odmf/selftest.py     # 66/66
+python3 src/cast-service/ipc/selftest.py      # 42/42
+python3 src/cast-service/media/selftest.py    # VERDICT: OK (glimagesink + autoaudiosink)
+python3 src/cast-service/selftest_e2e.py      # 31/31, faux téléphone complet
+cd src/dsp-service && python3 -m engine.selftest && python3 selftest.py
+```
+
+`src/cast-service/selftest_e2e.py` lance le vrai `cast-service` (`python3 -m main 1 0`)
+avec des sockets dans un dossier temporaire et joue le téléphone : `cast_service_enable`
+(t avec identité déjà publiée), `/start_mirror` (forme officielle `?scope=1&params=<b64>}}`),
+deux sockets ODMF loopback (bus vidéo 8 chiffres, bus audio 13 chiffres), auth ECDH,
+`PairRequest`/`PairSuccess`, contrôle de l'offre (`a=group:BUNDLE`, `m=video` seul,
+`recvonly`, `H265`, `b=AS:10000` + `x-google-min/max-bitrate`, pas de `rtcp-mux-only`),
+`SET_PARAMETER 1272x2772@60`, `TimeSyncServer`, candidats ICE (dont un host IPv4
+LAN, et `192.168.42.1` s'il est porté par l'hôte), réponse WebRTC du faux téléphone
+(webrtcbin `sendonly`, VRAI flux H.265 de capture), décodage PC
+(`première trame décodée (1272x2772)`), branche vidéo montée sur `glimagesink`
+(sink `auto` ; `--sink fake` pour un runner sans écran), événement `onCastSuccess`
+sur la socket d'événements, `REMOTE_DISCONNECT` -> `onCastEnd`, `/stop_all_cast`
+-> 0 session, arrêt SIGTERM code 0.
+
+Port de signalisation : 7236 sur `127.0.0.1` s'il est libre, sinon port éphémère
+(la pile réelle n'est jamais perturbée ; forçable par `E2E_FAKE_PHONE_PORT`, ex.
+`E2E_FAKE_PHONE_PORT=17236` si la pile de @pc-run tourne et peut lancer un cast
+pendant le test).
+
+## 4. Déclenchement automatique du cast côté PC (vérifié dans l'officiel 16.0.33)
+
+Aucun clic dans l'UI PC n'est nécessaire : `phone_start_mirror` publié par le téléphone
+suffit. Chaîne prouvée dans `official/asar/background.js` :
+
+1. `DatabusManager.topicMacReceived` (≈ offset 632716) : `on_topic_received` sur
+   `Oplus_MacConnect` avec `key = phone_start_mirror` → `emit(PHONE_START_MIRROR, value)`
+   (le shim `neon-bridge` déballe déjà `databus_callback` en `on_topic_received`
+   `{topic_name, topic_message}`).
+2. Handler `PHONE_START_MIRROR` (≈ 186061) : garde `CastAbility >= 1000` puis `ge(e)`
+   (log `phoneStartMirror start params = …`) → `I.a(t)` où `I = n(83)` et le module 83
+   exporte `a → z` (son handler `castStart`) → `z(t)` (log `castStart obj:…`).
+3. `z` → `G(e, Y)` : `O.start("cast")` spawne `phoneCast.exe` (cast-service), s'abonne à
+   `cast_callback`, attend `cast_service_enable` (20 × 500 ms), puis `Y(e)` :
+   `GET /start_mirror?scope=1&params=<base64>}}` sur `/tmp/oplus-cast-ipc`.
+4. En parallèle `dsp-service` (même message reçu en TL) publie `rsp_odmf_key`
+   (`cast_sequence`) ; le téléphone ouvre 7236 après son consentement MediaProjection.
+
+Points à vérifier dans les logs pendant le run réel : `on_topic_received callback`
+(key `phone_start_mirror`), `phoneStartMirror have common cast ability`,
+`castStart obj:`, `processPath info = …/phoneCast.exe`, `cast_service_enable`,
+`start http request: startMirror`, puis côté cast-service `/start_mirror`, `New
+connection` ×2, `AUTH SUCCESS`, `PAIRED`, `SET_PARAMETER 1272x2772@60`, `SDP offer`,
+`première trame décodée (1272x2772) -> onCastSuccess`.
+
+## 5. Câblage UI officielle ↔ dsp-service : `connect_callback` manquant (constat 15:20)
+
+Pour que l'UI 16.0.33 affiche « connecté » et accepte le cast, elle attend un
+événement **`connect_callback`** sur `/tmp/oplus-dsp-event` (pas seulement
+`databus_callback`/`onAgentFound`). Preuve dans `official/asar/background.js` :
+
+* `BRIDGE_EVENT.CONNECT_CALLBACK = "connect_callback"` (≈ offset 50515) ;
+* main : `subscribe(CONNECT_CALLBACK, async n => { t=JSON.parse(n); Ne(t,e); ... })`
+  (≈ 176013), log `connect callback success message111` ;
+* `Ne(e)` (≈ 186650, log `callbackRes is: …`) attend `{event, data}` avec
+  `event ∈ {onConnectRequested, onConnected, onDisconnected, onError}` ; champs lus :
+  `data.device_id`, `data.device_name`, `data.device_type`, `data.device_address`,
+  `data.is_same_account`, `data.connect_type`. `onConnected` remplit
+  `ae.connectCallbackInfo = e.data` et `G.set("CurrentConnectedDevice", device_id)`.
+
+Conséquence si absent (état actuel) : `ae.connectCallbackInfo` reste `undefined` ;
+`ge(e)` (handler `PHONE_START_MIRROR`) fait `ae.connectCallbackInfo.device_type` →
+TypeError, et l'UI n'affiche jamais la carte « connecté ».
+
+Côté shim `harness/shims/neon-bridge/events.js` : `connect_callback` est déjà dans
+`DSP_IDS` et un événement `{"event":"connect_callback","msg":"{…}"}` est transmis
+sans transformation au `subscribe('connect_callback')` officiel (le `msg` peut être
+l'objet `{event,data}` sérialisé). Il ne manque que l'émission côté `dsp-service` :
+`engine/__init__.py` n'émet aujourd'hui que `databus`, `agent_found`, `agent_lost`,
+`peer_info` (et `main.py:handle_engine_event` ne connaît que ces quatre noms).
+
+Implémentation (branche swarm-cast-e2e `a4f7f42`) :
+* `engine/epi.py` `_notify_session_ready` appelé quand la session TL/databus est prête
+  (`qcqs` + `peer_id` + topic sync) → `engine/__init__.py` `_on_session_ready` émet
+  `on_event("connect", {"event": "onConnected", "data": {"device_id": <mOnetId TL>,
+  "device_name": <mDeviceName TL>, "device_type": 1, "device_address": peer_ip,
+  "is_same_account": DSP_SAME_ACCOUNT, "connect_type": 8, "lan_ip": peer_ip}})` ;
+* `ipc/events.py` : `connect_callback` ajouté au vocabulaire (`EVENTS`, 11) +
+  `connect_callback(event, data)` validé (`CONNECT_EVENTS`) ; `main.py:handle_engine_event`
+  route `connect` → `events.connect_callback` (ligne `{"event":"connect_callback",
+  "msg":"{\"event\":\"onConnected\",\"data\":{…}}"}`) ;
+* fermeture de session → `onDisconnected` (mêmes champs) ;
+* testé : dsp 85/85 (`connect_callback` de bout en bout via la socket d'événements),
+  engine 76/76 (`onConnected` à la session TL + `onDisconnected` à la fermeture),
+  shim neon-bridge 75/75 (chaîne JSON livrée au main).
+
+Second prérequis UI du chemin cast : `SWITCH_STATUS` (`Oplus_MacConnect` key
+`switchStatus`) alimente `ae.CastAbility` ; le handler `PHONE_START_MIRROR` exige
+`ae.CastAbility >= 1000` (sinon `phoneStartMirror have no cast ability`). Dans le run
+réel 15:09–15:11 le téléphone n'a envoyé aucun message databus (`0` ligne
+`CAST RECV`, pas de `switchStatus`) ; hors téléphone 17.x, pour un test on peut
+émettre ce `databus_callback` (`Oplus_MacConnect`, `switchStatus`) depuis dsp-service.
+
+## 6. Reste à faire en réel (hors périmètre T9)
+
+1. @pc-run : une fois la découverte LAN PTC + la connexion SCP/EPI/TL établies, il
+   suffit que le téléphone publie `phone_start_mirror` (tuile/panneau) : le PC spawne
+   cast-service et appelle `/start_mirror` tout seul (§4). `DSP_LOCAL_IP=192.168.42.1`
+   et `DSP_DEVICE_TYPE=6` déjà posés par `scripts/run-lan.sh`.
+2. Vérifier côté téléphone : consentement MediaProjection accordé, `virtualDisplay`
+   non nul, puis réception du flux (cf. `docs/ETAT-CAST.md`).
