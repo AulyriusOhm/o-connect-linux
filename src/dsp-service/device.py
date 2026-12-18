@@ -79,8 +79,9 @@ def peer_event_body(device: dict) -> dict:
     if battery is None and ("batteryLevel" in body or "batteryCharging" in body):
         battery = {"batteryLevel": body.get("batteryLevel", 0),
                    "batteryCharging": body.get("batteryCharging", False)}
-    if battery is not None:
-        body["batteryInfo"] = json.dumps(battery, separators=(",", ":"))
+    if battery is None:
+        battery = {"batteryLevel": 0, "batteryCharging": False}
+    body["batteryInfo"] = json.dumps(battery, separators=(",", ":"))
     return body
 
 
