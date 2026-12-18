@@ -162,13 +162,13 @@ def _make(factory: str, **properties) -> Gst.Element:
 
 
 class PhoneMedia:
-    """Le téléphone : répond à l'offre du PC (`sendonly`) et envoie le H.265.
+    """Le téléphone : répond à l'offre du PC (`sendonly`), envoie le H.265 et l'OPUS.
 
-    L'offre du PC est `recvonly` : on ajoute un transceiver `sendonly` AVANT
-    `set-remote-description` (sinon webrtcbin crée un transceiver `recvonly` et
-    l'answer reste sans média). La chaîne `filesrc ! qtdemux ! h265parse !
-    rtph265pay ! queue` n'entre dans le pipeline qu'une fois le pad `sink_%u`
-    créé par l'answer, sinon `qtdemux` échoue `not-linked` avant la liaison.
+    L'offre du PC est `recvonly` (m=audio puis m=video) : on ajoute deux
+    transceivers `sendonly` (OPUS puis H265) AVANT `set-remote-description`, sinon
+    webrtcbin crée des transceivers `recvonly` et l'answer reste sans média. Les
+    chaînes `audiotestsrc ! opusenc ! rtpopuspay` et `filesrc ! qtdemux ! h265parse !
+    rtph265pay ! queue` sont montées sur les pads entrants dès qu'ils existent.
     """
 
     def __init__(self, source: str, runner: Runner, *, on_answer, on_candidate) -> None:
@@ -176,19 +176,27 @@ class PhoneMedia:
         self.on_answer = on_answer
         self.on_candidate = on_candidate
         self.keep: list = []
-        self.linked = False
+        self._attached: set[str] = set()
         self.pipeline = Gst.Pipeline.new("fake-phone")
         self.webrtc = _make("webrtcbin", name="phone-pc")
         self.webrtc.set_property("stun-server", gst_pipeline.STUN_SERVER)
         self.webrtc.set_property("bundle-policy", "max-bundle")
         self.pipeline.add(self.webrtc)
 
-        caps = Gst.Caps.from_string(
+        audio_caps = Gst.Caps.from_string(
+            "application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=111")
+        video_caps = Gst.Caps.from_string(
             "application/x-rtp,media=video,encoding-name=H265,clock-rate=90000,payload=96;"
             "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=97")
+        self.keep.extend((audio_caps, video_caps))
         self.webrtc.emit("add-transceiver",
-                         GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, caps)
+                         GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, audio_caps)
+        self.webrtc.emit("add-transceiver",
+                         GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY, video_caps)
 
+        self.audio = Gst.parse_bin_from_description(
+            "audiotestsrc is-live=true wave=silence ! audio/x-raw,rate=48000,channels=2 "
+            "! opusenc ! rtpopuspay ! queue", True)
         self.filesrc = _make("filesrc", location=source)
         self.demux = _make("qtdemux")
         self.parser = _make("h265parse")
@@ -239,11 +247,36 @@ class PhoneMedia:
             return
         pad.link(self.parser.get_static_pad("sink"))
 
-    def _on_pad_added(self, _webrtc, pad: Gst.Pad) -> None:
-        if pad.get_direction() == Gst.PadDirection.SINK and not self.linked:
-            self.runner.post(lambda: self._attach(pad))
+    def _on_ice_candidate(self, _webrtc, index: int, candidate: str) -> None:
+        self.on_candidate(int(index), candidate)
 
-    def _attach(self, pad: Gst.Pad) -> None:
+    def _on_pad_added(self, _webrtc, pad: Gst.Pad) -> None:
+        if pad.get_direction() != Gst.PadDirection.SINK:
+            return
+        media = None
+        caps = pad.get_current_caps() or pad.query_caps(None)
+        if caps is not None and caps.get_size() > 0:
+            structure = caps.get_structure(0)
+            if structure.has_name("application/x-rtp") and structure.has_field("media"):
+                media = structure.get_string("media")
+        if media not in ("audio", "video"):
+            return
+        if media in self._attached:
+            return
+        self._attached.add(media)
+        if media == "audio":
+            self.runner.post(lambda: self._attach_audio(pad))
+        else:
+            self.runner.post(lambda: self._attach_video(pad))
+
+    def _attach_audio(self, pad: Gst.Pad) -> None:
+        self.pipeline.add(self.audio)
+        result = self.audio.get_static_pad("src").link(pad)
+        if result != Gst.PadLinkReturn.OK:
+            raise RuntimeError(f"audio -> {pad.get_name()}: {result}")
+        self.audio.sync_state_with_parent()
+
+    def _attach_video(self, pad: Gst.Pad) -> None:
         for element in (self.queue, self.payloader, self.parser, self.demux,
                         self.filesrc):
             self.pipeline.add(element)
@@ -253,13 +286,9 @@ class PhoneMedia:
         result = self.queue.get_static_pad("src").link(pad)
         if result != Gst.PadLinkReturn.OK:
             raise RuntimeError(f"queue -> {pad.get_name()}: {result}")
-        self.linked = True
         for element in (self.queue, self.payloader, self.parser, self.demux,
                         self.filesrc):
             element.sync_state_with_parent()
-
-    def _on_ice_candidate(self, _webrtc, index: int, candidate: str) -> None:
-        self.on_candidate(int(index), candidate)
 
     def close(self) -> None:
         self.runner.post(lambda: self.pipeline.set_state(Gst.State.NULL))
@@ -310,8 +339,11 @@ class FakePhone:
 
     # --- envois (depuis un thread GStreamer -> boucle asyncio) -------------
     def send_phone_candidate(self, index: int, candidate: str) -> None:
+        mids = [line[6:] for line in self.answer_sdp.splitlines()
+                if line.startswith("a=mid:")]
+        mid = mids[index] if index < len(mids) else ("audio0" if index == 0 else "video0")
         message = {"cmd": "send", "msg": json.dumps(
-            {"type": "candidate", "id": "video0", "label": index,
+            {"type": "candidate", "id": mid, "label": index,
              "candidate": candidate}, separators=(",", ":"))}
         self.loop.call_soon_threadsafe(
             lambda: asyncio.ensure_future(self._send(self.video, message)))
@@ -431,6 +463,10 @@ class EventLog:
         self.ready = asyncio.Event()
         self.success = asyncio.Event()
         self.end = asyncio.Event()
+        self.front_windows = asyncio.Event()
+        self.audio_output = asyncio.Event()
+        self.front_windows_body: dict = {}
+        self.audio_output_body: dict = {}
 
     async def run(self, path: str) -> None:
         reader, writer = await connect_unix(path)
@@ -451,6 +487,12 @@ class EventLog:
                 self.success.set()
             elif name == "onCastEnd":
                 self.end.set()
+            elif name == "onShowFrontWindows":
+                self.front_windows_body = body
+                self.front_windows.set()
+            elif name == "onAudioOutputChanged":
+                self.audio_output_body = body
+                self.audio_output.set()
 
     def names(self) -> list[str]:
         return [name for name, _ in self.events]
@@ -550,6 +592,13 @@ async def run(args) -> int:
         target = start_mirror_target({
             "deviceId": "FAKEPHONE01", "phone_width": 1272, "phone_height": 2772,
             "image_quality": "auto", "audio_output_source": 0, "theme": "LIGHT",
+            "component_name": "", "application_name": "", "cast_mode": 0,
+            "welt_auto_hide": True, "show_front_windows": False,
+            "shortcut_key": {"screen_control": "Alt+W"}, "notify_key": "nkey",
+            "mirage_from": 1,
+            "main_window_bounds": {"x": 0, "y": 0, "width": 1280, "height": 720,
+                                   "is_focus": True},
+            "current_language": "fr-FR", "is_same_account": True, "version": "17.100.10",
         })
         status, reply = await ipc_get(env["CAST_IPC_SOCKET"], target)
         data = reply.get("data") or {}
@@ -557,6 +606,19 @@ async def run(args) -> int:
               and data.get("width") == 1272 and data.get("height") == 2772
               and data.get("fps") == 60,
               "/start_mirror -> 200, cible 1272x2772@60", json.dumps(data))
+        check(data.get("audio_output_source") == 0 and data.get("cast_mode") == 0
+              and data.get("welt_auto_hide") is True
+              and data.get("show_front_windows") is False,
+              "B13 : clés de /start_mirror lues et renvoyées (audio PC, mode, auto-hide)",
+              json.dumps({k: data.get(k) for k in (
+                  "audio_output_source", "cast_mode", "welt_auto_hide",
+                  "show_front_windows")}))
+        log_text = log_path.read_text(errors="replace")
+        check("audio_output_source=0" in log_text and "cast_mode=0" in log_text
+              and "welt_auto_hide=True" in log_text,
+              "B13 : /start_mirror journalise les clés auparavant ignorées",
+              next((l.strip() for l in log_text.splitlines()
+                    if "/start_mirror device=" in l), "")[-160:])
 
         # ------------------------------------------------------- faux téléphone
         section("(d) sockets ODMF loopback, auth ECDH, PairSuccess")
@@ -595,11 +657,16 @@ async def run(args) -> int:
         if offer:
             lines = offer.splitlines()
             check("a=group:BUNDLE" in offer, "offre avec a=group:BUNDLE (max-bundle)")
-            check(sdp_tools.media_kinds(offer) == ["video"],
-                  "offre vidéo seule (ONLY_VIDEO), pas de m=audio",
+            check(sdp_tools.media_kinds(offer) == ["audio", "video"],
+                  "F13 : audio_output_source=0 (PC) -> offre m=audio puis m=video",
                   str(sdp_tools.media_kinds(offer)))
-            check(sdp_tools.directions(offer).get("video") == "recvonly",
-                  "m=video recvonly")
+            directions = sdp_tools.directions(offer)
+            check(directions.get("video") == "recvonly"
+                  and directions.get("audio") == "recvonly",
+                  "m=audio et m=video recvonly", json.dumps(directions))
+            check(any(l.startswith("a=rtpmap:111 OPUS/48000") for l in lines),
+                  "transceiver audio OPUS/48000 payload 111",
+                  str([l for l in lines if "opus" in l.lower()][:2]))
             check("a=rtpmap:96 H265/90000" in offer and "b=AS:10000" in offer
                   and "a=x-google-min-bitrate:10000" in offer
                   and "a=x-google-max-bitrate:10000" in offer,
@@ -611,6 +678,8 @@ async def run(args) -> int:
             check(any(l.startswith("a=ice-ufrag:") for l in lines)
                   and any(l.startswith("a=fingerprint:sha-256") for l in lines),
                   "ICE + DTLS : ice-ufrag et fingerprint présents")
+            check(not offer.endswith("\r\n\r\n") and offer.endswith("\r\n"),
+                  "B6 : SDP local sans ligne vide finale (un seul séparateur)")
 
         try:
             await asyncio.wait_for(phone.set_parameter_seen.wait(), 10)
@@ -630,11 +699,12 @@ async def run(args) -> int:
         except asyncio.TimeoutError:
             pass
         answer = phone.answer_sdp
+        answer_lines = [l for l in answer.splitlines()
+                        if l.startswith(("m=", "a=send", "a=recv", "a=mid", "a=rtpmap"))]
         check("a=sendonly" in answer and "m=video" in answer
-              and "a=mid:video0" in answer,
-              "answer du téléphone : m=video a=sendonly (mid video0)",
-              str([l for l in answer.splitlines()
-                   if l.startswith(("m=", "a=send", "a=recv", "a=mid"))]))
+              and "a=mid:video1" in answer and "m=audio" in answer,
+              "answer du téléphone : m=audio + m=video a=sendonly (mid audio0/video1)",
+              str(answer_lines))
 
         try:
             await asyncio.wait_for(events.success.wait(), args.timeout)
@@ -647,7 +717,7 @@ async def run(args) -> int:
         check("première trame décodée (1272x2772)" in log_text,
               "première trame H265 décodée 1272x2772",
               next((l.strip() for l in log_text.splitlines()
-                    if "première trame" in l), "")[-100:])
+                    if "première trame décodée" in l), "")[-100:])
         render = next((l.strip() for l in log_text.splitlines()
                        if "branche vidéo" in l), "")
         print(f"  rendu PC : {render[-140:]}", flush=True)
@@ -655,6 +725,23 @@ async def run(args) -> int:
               and ("glimagesink" in render or "waylandsink" in render
                    or "fakesink" in render),
               "branche vidéo montée (glimagesink/waylandsink, fakesink si sans écran)")
+        audio_render = next((l.strip() for l in log_text.splitlines()
+                             if "branche audio" in l), "")
+        print(f"  audio PC : {audio_render[-140:]}", flush=True)
+        check("première trame audio décodée (OPUS -> PCM)" in log_text,
+              "F13 : première trame audio OPUS décodée/routée vers la sortie PC",
+              audio_render[-120:])
+        check("branche audio" in audio_render and "rtpopusdepay" in audio_render,
+              "branche audio montée (rtpopusdepay -> opusdec -> sortie PC)",
+              audio_render[-120:])
+        check("MEDIA STATS (consult" in log_text and "frames=" in log_text,
+              "B7 : MediaStats (frames/fps/bitrate) journalisés au consult",
+              next((l.strip() for l in log_text.splitlines()
+                    if "MEDIA STATS" in l), "")[-120:])
+        check("bascule #" in log_text and "ice-connection-state:" in log_text,
+              "B7 : bascules ice-connection-state comptées",
+              next((l.strip() for l in log_text.splitlines()
+                    if "ice-connection-state:" in l), "")[-120:])
         check(phone.candidates_pc > 0 and phone.candidates_phone > 0,
               "candidats ICE échangés dans les deux sens",
               f"pc={phone.candidates_pc} phone={phone.candidates_phone}")
@@ -663,6 +750,11 @@ async def run(args) -> int:
                      and " 127." not in c and " fe80:" not in c]
         check(bool(lan_hosts), "candidats ICE du PC : au moins un host IPv4 non loopback",
               str(lan_hosts[:2]))
+        check(all(sdp_tools.is_useful_ice_candidate(c) for c in phone.pc_candidates),
+              "B7 : seuls les candidats IPv4 UDP host/srflx sont annoncés (ni IPv6 ni TCP)",
+              str(phone.pc_candidates))
+        check("CANDIDATE local filtré" in log_text,
+              "B7 : candidats IPv6/TCP/loopback filtrés et journalisés")
         if _has_ipv4("192.168.42.1"):
             check(any(" 192.168.42.1 " in c for c in phone.pc_candidates),
                   "candidat ICE sur l'IP LAN 192.168.42.1 annoncé au téléphone")
@@ -672,7 +764,44 @@ async def run(args) -> int:
               "TimeSyncServer annoncé après PairSuccess",
               json.dumps(phone.timesync))
 
-        section("(f) fin de session : REMOTE_DISCONNECT -> onCastEnd")
+        section("(f) B11/B13 : routes chaudes de l'UI 16.0.33 + audio PC/téléphone")
+        status, reply = await ipc_get(
+            env["CAST_IPC_SOCKET"],
+            "/change_welt_auto_hide?scope=1&params="
+            + base64.b64encode(json.dumps({"weltAutoHide": False}).encode()).decode())
+        check(status == 200 and (reply.get("data") or {}).get("weltAutoHide") is False,
+              "/change_welt_auto_hide {weltAutoHide:false} -> 200", json.dumps(reply))
+        status, reply = await ipc_get(
+            env["CAST_IPC_SOCKET"],
+            "/change_show_front_windows?scope=1&params="
+            + base64.b64encode(json.dumps({"showFrontWindows": True}).encode()).decode())
+        check(status == 200 and (reply.get("data") or {}).get("showFrontWindows") is True,
+              "/change_show_front_windows {showFrontWindows:true} -> 200", json.dumps(reply))
+        try:
+            await asyncio.wait_for(events.front_windows.wait(), 5)
+            showed = True
+        except asyncio.TimeoutError:
+            showed = False
+        check(showed and events.front_windows_body == {"showFrontWindows": True},
+              "onShowFrontWindows émis avec {showFrontWindows:true} vers l'UI",
+              str(events.front_windows_body) + " " + str(events.names()[-3:]))
+        status, reply = await ipc_get(
+            env["CAST_IPC_SOCKET"],
+            "/change_audio_output?scope=1&params="
+            + base64.b64encode(json.dumps({"audio_output_source": 1}).encode()).decode())
+        try:
+            await asyncio.wait_for(events.audio_output.wait(), 5)
+            audio_evt = True
+        except asyncio.TimeoutError:
+            audio_evt = False
+        check(status == 200 and (reply.get("data") or {}).get("audio_output_source") == 1
+              and audio_evt and events.audio_output_body == {"audio_output_source": 1},
+              "F13 : /change_audio_output 1 -> 200 + onAudioOutputChanged",
+              json.dumps(reply) + " " + str(events.audio_output_body))
+        check("première trame audio décodée" in log_path.read_text(errors="replace"),
+              "F13 : trame audio effectivement décodée pendant la session")
+
+        section("(g) fin de session : REMOTE_DISCONNECT -> onCastEnd")
         await phone.send_remote_disconnect()
         try:
             await asyncio.wait_for(events.end.wait(), 8)

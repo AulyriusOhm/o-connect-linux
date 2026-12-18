@@ -37,6 +37,7 @@ from .timesync import TimeSyncServer
 KEEPALIVE_SECS = 20.0          # §2 keepalive : `{"cmd":"ping"}` / fenêtre pong 20 000 ms
 RETRY_SECS = 2.0               # `OnClose@180449ad0` : « retrying in 2 seconds »
 READ_CHUNK = 65536
+STATS_LOG_SECS = 5.0           # période du journal MEDIA STATS hors consult
 
 PLAIN_CMDS = frozenset({"OdmfAuthRequest", "OdmfAuthResponse", "AuthSuccess", "AuthFail",
                         "PairRequest", "PairSuccess", "ping", "pong", "server_overload"})
@@ -65,6 +66,9 @@ class ControlConfig:
     sink_version: str = ""
     width: int = 0                         # cible de `SET_PARAMETER` (§4.2), issue de /start_mirror
     height: int = 0
+    fallback_width: int = 1272             # repli quand /start_mirror n'est pas arrivé
+    fallback_height: int = 2772
+    force_video_only: Optional[bool] = None
     fps: int = 60                          # §4.7 : plafond GetMaxCastFrameRate, repli 60
     rotates_with_content: bool = True      # §4.2 : clés prouvées, valeurs non prouvées
     fold_rotates_with_content: bool = False
@@ -72,11 +76,45 @@ class ControlConfig:
     audio_output_source: int = 0           # §4.3 : 0 = PC, 1 = téléphone
     theme: str = "LIGHT"                   # §4.3 (`LIGHT` par défaut)
     shortcut_keys: dict = field(default_factory=dict)
+    # Clés de /start_mirror (NATIFS-CONTRATS §4.3) auparavant ignorées.
+    component_name: str = ""               # app cast (sinon écran entier)
+    application_name: str = ""
+    cast_mode: int = 0                     # 0 commun, 1 esport, 3 Extended Display
+    welt_auto_hide: bool = True
+    show_front_windows: bool = False
+    notify_key: str = ""
+    mirage_from: int = 1                   # 1 panneau, 0 notification
+    main_window_bounds: dict = field(default_factory=dict)
+    current_language: str = ""
+    is_same_account: bool = False
+    version: str = ""
     hardware_acceleration: bool = False    # §4.7 : sonde matérielle hors périmètre
     hardware_info: dict = field(default_factory=dict)   # corps §4.6a
     timesync_port: int = 7238              # §5.9 : port de l'implémentation prouvée
     timesync_enabled: bool = True           # `OMDF_TIMESYNC=0` chez l'implémentation prouvée
     server_ip: str = ""                     # IP annoncée au téléphone ; vide = déduite du pair
+
+    def target_resolution(self) -> tuple[int, int, bool]:
+        """(largeur, hauteur, repli?) : cible de /start_mirror sinon résolution de repli."""
+        if self.width > 0 and self.height > 0:
+            return self.width, self.height, False
+        if self.fallback_width > 0 and self.fallback_height > 0:
+            return self.fallback_width, self.fallback_height, True
+        return self.width, self.height, False
+
+    def wants_video_only(self) -> bool:
+        """Offre sans `m=audio` : Extended Display, sortie audio téléphone, ou forcé."""
+        if self.force_video_only is not None:
+            return bool(self.force_video_only)
+        return self.cast_mode == 3 or self.audio_output_source != 0
+
+
+def _pick(params: dict, *names: str):
+    """Première clé présente parmi `names` (formes snake_case et camelCase officielles)."""
+    for name in names:
+        if name in params:
+            return params[name]
+    return None
 
 
 def _local_ip_towards(peer_ip: str) -> str:
@@ -241,7 +279,9 @@ class CastSession:
             on_local_candidate=self._on_local_candidate,
             on_stats=self._on_stats,
             on_error=self._on_error,
+            video_only=server.cfg.wants_video_only(),
         )
+        self._last_stats_log = 0.0
 
     def start(self) -> None:
         """§3.3 : le bus initiateur offre, l'autre répond (`is_initiator` différent)."""
@@ -282,6 +322,32 @@ class CastSession:
         if self.disconnected or self.control.closed:
             return
         self.send_set_parameter(f"consult t+{delay:g}s")
+        self.log(f"MEDIA STATS (consult t+{delay:g}s) {self._stats_line()}")
+
+    def _stats_line(self) -> str:
+        try:
+            stats = self.media.stats()
+        except Exception:                                     # noqa: BLE001
+            stats = self.last_stats
+        if stats is None:
+            return "aucune statistique"
+        line = (f"frames={stats.frames} fps={stats.fps:.1f} "
+                f"bitrate={stats.bitrate_kbps:.0f}kbps {stats.width}x{stats.height} "
+                f"codec={stats.codec or '-'} dropped={stats.dropped} rtt={stats.rtt_ms:.0f}ms")
+        ice_stats = getattr(self.media, "ice_stats", None)
+        if callable(ice_stats):
+            try:
+                ice = ice_stats()
+                line += f" ice_bascules={ice.get('changes', 0)} ice_etats={ice.get('states', {})}"
+            except Exception:                                 # noqa: BLE001
+                pass
+        audio_frames = getattr(self.media, "audio_frames", None)
+        if callable(audio_frames):
+            try:
+                line += f" audio_frames={audio_frames()}"
+            except Exception:                                 # noqa: BLE001
+                pass
+        return line
 
     def apply_bitrate_range(self) -> None:
         """`PeerConnectionClient::SetVideoResolutionAndBitrate` (spec §4.4).
@@ -290,16 +356,19 @@ class CastSession:
         `x-google-min/max-bitrate`), donc être posée avant `create_offer()` ou
         `create_answer()`. Sans elle, l'encodeur du téléphone choisit seul son débit
         — c'est exactement ce qui degradait le miroir (docs/DIAGNOSTIC-VIDEO.md).
+        Sans `/start_mirror`, la résolution de repli (1272x2772) sert de cible :
+        la 1re paire ODMF a ainsi un SDP complet au lieu d'une offre nue (B6).
         """
-        width, height = self.server.cfg.width, self.server.cfg.height
+        width, height, fallback = self.server.cfg.target_resolution()
         if width <= 0 or height <= 0:
             self.log(f"SetVideoResolutionAndBitrate: résolution inconnue "
                      f"({width}x{height}), plage de débit non imposée — "
                      f"/start_mirror doit précéder la connexion du téléphone")
             return
         rng = quality.bitrate_range(width, height)
+        origine = "résolution de repli" if fallback else "cible /start_mirror"
         self.log(f"SetVideoResolutionAndBitrate: {rng.tier} resolution "
-                 f"({width}x{height}, {rng.pixels} pixels), "
+                 f"({width}x{height}, {rng.pixels} pixels, {origine}), "
                  f"min={rng.min_kbps} kbps, max={rng.max_kbps} kbps")
         self.media.set_bitrate_range(rng.min_kbps, rng.max_kbps)
 
@@ -336,6 +405,10 @@ class CastSession:
             self.log(f"SESSION {self.peer_ip} première trame décodée "
                      f"({stats.width}x{stats.height}) -> onCastSuccess")
             self.server.emit("onCastSuccess", {})
+        now = time.monotonic()
+        if now - self._last_stats_log >= STATS_LOG_SECS:
+            self._last_stats_log = now
+            self.log(f"MEDIA STATS {self._stats_line()}")
 
     def _handle_error(self, message: str) -> None:
         self.log(f"SESSION {self.peer_ip} erreur média: {message}")
@@ -397,19 +470,21 @@ class CastSession:
 
     def send_set_parameter(self, why: str = "") -> None:
         target = self.server.cfg
-        if target.width <= 0 or target.height <= 0:
-            # Sans /start_mirror, ne pas envoyer SET_PARAMETER 0x0 au téléphone
-            # (CAST_DEFAULT_WIDTH/HEIGHT ou /start_mirror donnent la cible).
+        width, height, fallback = target.target_resolution()
+        if width <= 0 or height <= 0:
+            # Sans /start_mirror ni repli, ne pas envoyer SET_PARAMETER 0x0.
             if not getattr(self, "_set_parameter_skipped", False):
                 self._set_parameter_skipped = True
                 self.log(f"SET_PARAMETER non envoyé : résolution inconnue "
-                         f"({target.width}x{target.height}) ({why}) — "
+                         f"({width}x{height}) ({why}) — "
                          f"/start_mirror ou CAST_DEFAULT_WIDTH/HEIGHT")
             return
-        self.send(commands.set_parameter(target.width, target.height, target.fps,
+        self.send(commands.set_parameter(width, height, target.fps,
                                          target.rotates_with_content,
                                          target.fold_rotates_with_content))
-        self.log(f"SET_PARAMETER {target.width}x{target.height}@{target.fps} ({why})")
+        origine = "résolution de repli" if fallback else ""
+        suffix = f", {origine}" if origine else ""
+        self.log(f"SET_PARAMETER {width}x{height}@{target.fps} ({why}{suffix})")
 
     def end(self, reason: str, close_media: bool = True) -> None:
         """Fin de session, dédupliquée (§4.5 : `client+0x9c` évite le double
@@ -791,8 +866,9 @@ class SignalingServer:
 
     # --- commandes IPC (ipc/routes.py) -------------------------------------
     def start_mirror(self, params: dict) -> dict:
-        """`/start_mirror` (§4.3) : mémorise la cible, puis `SET_PARAMETER` (§4.2)."""
-        self.last_start_mirror = dict(params or {})
+        """`/start_mirror` (§4.3) : mémorise la cible et les 24 clés, `SET_PARAMETER` (§4.2)."""
+        params = dict(params or {})
+        self.last_start_mirror = params
         self.device_id = params.get("deviceId") or self.device_id
         width = int(params.get("phone_width") or 0)
         height = int(params.get("phone_height") or 0)
@@ -804,14 +880,55 @@ class SignalingServer:
             self.cfg.audio_output_source = int(params["audio_output_source"])
         if params.get("theme"):
             self.cfg.theme = str(params["theme"])
+        self.cfg.component_name = str(_pick(params, "component_name", "componentName") or "")
+        self.cfg.application_name = str(_pick(params, "application_name", "applicationName") or "")
+        if _pick(params, "cast_mode", "castMode") is not None:
+            self.cfg.cast_mode = int(_pick(params, "cast_mode", "castMode") or 0)
+        if _pick(params, "welt_auto_hide", "weltAutoHide") is not None:
+            self.cfg.welt_auto_hide = bool(_pick(params, "welt_auto_hide", "weltAutoHide"))
+        if _pick(params, "show_front_windows", "showFrontWindows") is not None:
+            self.cfg.show_front_windows = bool(
+                _pick(params, "show_front_windows", "showFrontWindows"))
+        shortcut_key = _pick(params, "shortcut_key", "shortcutKey")
+        if isinstance(shortcut_key, dict):
+            self.cfg.shortcut_keys.update({str(k): str(v) for k, v in shortcut_key.items()})
+        notify_key = _pick(params, "notify_key", "notifyKey")
+        if notify_key is not None:
+            self.cfg.notify_key = str(notify_key)
+        if _pick(params, "mirage_from", "mirageFrom") is not None:
+            self.cfg.mirage_from = int(_pick(params, "mirage_from", "mirageFrom") or 0)
+        bounds = _pick(params, "main_window_bounds", "mainWindowBounds")
+        if isinstance(bounds, dict):
+            self.cfg.main_window_bounds = dict(bounds)
+        language = _pick(params, "current_language", "currentLanguage")
+        if language is not None:
+            self.cfg.current_language = str(language)
+        same_account = _pick(params, "is_same_account", "isSameAccount")
+        if same_account is not None:
+            self.cfg.is_same_account = bool(same_account)
+        if params.get("version") is not None:
+            self.cfg.version = str(params["version"])
         for session in self.sessions:
             session.device_id = self.device_id
             session.send_set_parameter("start_mirror")
         self.log(f"/start_mirror device={self.device_id} "
                  f"target={self.cfg.width}x{self.cfg.height}@{self.cfg.fps} "
-                 f"image_quality={self.cfg.image_quality} sessions={len(self.sessions)}")
+                 f"image_quality={self.cfg.image_quality} "
+                 f"audio_output_source={self.cfg.audio_output_source} "
+                 f"cast_mode={self.cfg.cast_mode} component={self.cfg.component_name!r} "
+                 f"application={self.cfg.application_name!r} "
+                 f"welt_auto_hide={self.cfg.welt_auto_hide} "
+                 f"show_front_windows={self.cfg.show_front_windows} "
+                 f"language={self.cfg.current_language!r} "
+                 f"video_only={self.cfg.wants_video_only()} sessions={len(self.sessions)}")
         return {"device_id": self.device_id, "image_quality": self.cfg.image_quality,
-                "width": self.cfg.width, "height": self.cfg.height, "fps": self.cfg.fps}
+                "width": self.cfg.width, "height": self.cfg.height, "fps": self.cfg.fps,
+                "audio_output_source": self.cfg.audio_output_source,
+                "component_name": self.cfg.component_name,
+                "application_name": self.cfg.application_name,
+                "cast_mode": self.cfg.cast_mode,
+                "welt_auto_hide": self.cfg.welt_auto_hide,
+                "show_front_windows": self.cfg.show_front_windows}
 
     def stop_mirror(self, component_name: str = "", device_id=None) -> dict:
         closed = 0
@@ -839,12 +956,30 @@ class SignalingServer:
         return {"image_quality": self.cfg.image_quality}
 
     def change_audio_output(self, source: int) -> dict:
-        """§4.3 : `audio_output_source` 0 = PC, 1 = téléphone."""
+        """§4.3 : `audio_output_source` 0 = PC, 1 = téléphone.
+
+        La valeur s'applique aux sessions suivantes (le transceiver audio est
+        négocié à l'ouverture) ; les sessions vivantes reçoivent l'événement UI.
+        """
         self.cfg.audio_output_source = int(source)
         self.emit("onAudioOutputChanged",
                   {"audio_output_source": self.cfg.audio_output_source})
-        self.log(f"/change_audio_output audio_output_source={self.cfg.audio_output_source}")
+        self.log(f"/change_audio_output audio_output_source={self.cfg.audio_output_source} "
+                 f"(sessions actives={len(self.sessions)})")
         return {"audio_output_source": self.cfg.audio_output_source}
+
+    def change_welt_auto_hide(self, welt_auto_hide: bool) -> dict:
+        """`/change_welt_auto_hide {weltAutoHide}` (background.js@603583)."""
+        self.cfg.welt_auto_hide = bool(welt_auto_hide)
+        self.log(f"/change_welt_auto_hide weltAutoHide={self.cfg.welt_auto_hide}")
+        return {"weltAutoHide": self.cfg.welt_auto_hide}
+
+    def change_show_front_windows(self, show_front_windows: bool) -> dict:
+        """`/change_show_front_windows {showFrontWindows}` (background.js@604559)."""
+        self.cfg.show_front_windows = bool(show_front_windows)
+        self.emit("onShowFrontWindows", {"showFrontWindows": self.cfg.show_front_windows})
+        self.log(f"/change_show_front_windows showFrontWindows={self.cfg.show_front_windows}")
+        return {"showFrontWindows": self.cfg.show_front_windows}
 
     def change_theme(self, theme: str) -> dict:
         self.cfg.theme = str(theme)

@@ -139,7 +139,12 @@ webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun
   `DISPLAY`), sinon `fakesink` (`--sink fake` pour forcer un test sans écran).
   `CAST_MEDIA_SINK` (`auto|gl|wayland|fake`) porte ce choix dans cast-service.
 * La branche audio n'est montée que si le téléphone envoie de l'audio (pad
-  `OPUS`).
+  `OPUS`) : le PC offre `m=audio` quand `audio_output_source == 0` (sortie PC) et
+  jamais en Extended Display / sortie téléphone (`video_only=True`).
+* Candidats ICE annoncés : IPv4 `UDP` `host` (hors loopback) et `srflx` seulement
+  (`sdp.is_useful_ice_candidate`) ; les IPv6/TCP sont comptés et filtrés.
+* Le SDP retouché (`strip_rtcp_mux_only`, `inject_bitrate`) garde un seul
+  séparateur final : sans plage de débit, la description reste valide.
 
 ## `GstMediaSession` — écarts connus avec l'officiel
 
@@ -150,7 +155,7 @@ webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun
 | Plage de débit | `RtpParameters.encodings` du sender | `b=AS:` + `x-google-min/max-bitrate` dans le SDP |
 | Capacité matérielle | `support_h265_hardware_decoder` D3D11 | décodeur VA-API si présent, sinon logiciel ; `PC_HARDWARE_INFO.hardware_acceleration` doit être publié par le plan de contrôle |
 | SRTP désactivable (`ODMF-Srtp/Disabled/`) | field trial | non implémenté (DTLS-SRTP toujours actif) |
-| Extended Display (`cast_mode == 3`, vidéo seule) | pas de transceiver audio | `GstMediaSession(..., video_only=True)` |
+| Extended Display (`cast_mode == 3`, vidéo seule) | pas de transceiver audio | `GstMediaSession(..., video_only=True)` (aussi `audio_output_source == 1` ou `CAST_VIDEO_ONLY=1`) |
 
 ## Autotest
 

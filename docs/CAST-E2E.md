@@ -62,17 +62,22 @@ cd src/dsp-service && python3 -m engine.selftest && python3 selftest.py
 
 `src/cast-service/selftest_e2e.py` lance le vrai `cast-service` (`python3 -m main 1 0`)
 avec des sockets dans un dossier temporaire et joue le téléphone : `cast_service_enable`
-(t avec identité déjà publiée), `/start_mirror` (forme officielle `?scope=1&params=<b64>}}`),
-deux sockets ODMF loopback (bus vidéo 8 chiffres, bus audio 13 chiffres), auth ECDH,
-`PairRequest`/`PairSuccess`, contrôle de l'offre (`a=group:BUNDLE`, `m=video` seul,
-`recvonly`, `H265`, `b=AS:10000` + `x-google-min/max-bitrate`, pas de `rtcp-mux-only`),
-`SET_PARAMETER 1272x2772@60`, `TimeSyncServer`, candidats ICE (dont un host IPv4
-LAN, et `192.168.42.1` s'il est porté par l'hôte), réponse WebRTC du faux téléphone
-(webrtcbin `sendonly`, VRAI flux H.265 de capture), décodage PC
-(`première trame décodée (1272x2772)`), branche vidéo montée sur `glimagesink`
-(sink `auto` ; `--sink fake` pour un runner sans écran), événement `onCastSuccess`
-sur la socket d'événements, `REMOTE_DISCONNECT` -> `onCastEnd`, `/stop_all_cast`
--> 0 session, arrêt SIGTERM code 0.
+(t avec identité déjà publiée), `/start_mirror` (forme officielle `?scope=1&params=<b64>}}`,
+24 clés dont les 11 auparavant ignorées), deux sockets ODMF loopback (bus vidéo 8 chiffres,
+bus audio 13 chiffres), auth ECDH, `PairRequest`/`PairSuccess`, contrôle de l'offre
+(`a=group:BUNDLE`, `m=audio` OPUS + `m=video`, `recvonly`, `H265`, `b=AS:10000` +
+`x-google-min/max-bitrate`, pas de `rtcp-mux-only`), `SET_PARAMETER 1272x2772@60`,
+`TimeSyncServer`, candidats ICE (host IPv4 LAN + srflx seulement : IPv6/TCP filtrés et
+journalisés, `192.168.42.1` s'il est porté par l'hôte), réponse WebRTC du faux téléphone
+(webrtcbin `sendonly` audio OPUS + vidéo, VRAI flux H.265 + OPUS de capture), décodage PC
+(`première trame décodée (1272x2772)` et `première trame audio décodée (OPUS -> PCM)`),
+branches vidéo (`glimagesink`, sink `auto` ; `--sink fake` pour un runner sans écran) et
+audio (`rtpopusdepay ! opusdec ! audioconvert ! audioresample ! autoaudiosink`),
+lignes `MEDIA STATS` (frames/fps/bitrate) au consult, compteurs de bascules ICE,
+événement `onCastSuccess` sur la socket d'événements, routes chaudes
+`/change_welt_auto_hide`, `/change_show_front_windows` -> `onShowFrontWindows`,
+`/change_audio_output` -> `onAudioOutputChanged`, `REMOTE_DISCONNECT` -> `onCastEnd`,
+`/stop_all_cast` -> 0 session, arrêt SIGTERM code 0.
 
 Port de signalisation : 7236 sur `127.0.0.1` s'il est libre, sinon port éphémère
 (la pile réelle n'est jamais perturbée ; forçable par `E2E_FAKE_PHONE_PORT`, ex.

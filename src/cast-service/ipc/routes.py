@@ -6,7 +6,9 @@ Relevé exhaustif du pipe `\\.\pipe\castipc` (§2.2) : 9 endpoints, tous implém
   /stop_mirror                   §4.4 — `{component_name, device_id?}`
   /stop_all_cast                 §4.4 — corps vide
   /change_image_quality          §4.4 — `{image_quality}`, valeurs `auto|720|1080|1440`
+  /change_welt_auto_hide         UI 16.0.33 (`background.js@603583`) — `{weltAutoHide}`
   /change_audio_output           §2.2 — `{audio_output_source}` 0 = PC, 1 = téléphone
+  /change_show_front_windows     UI 16.0.33 (`background.js@604559`) — `{showFrontWindows}`
   /change_set_short_cut_key      §2.2 — `{<action>: "<Alt+…>", …}`
   /change_theme                  §2.2 — `{theme: "LIGHT"|"DARK"}`
   /change_hardware_acceleration  §4.3 — `{isFirstLaunch, switch}` -> `{supported, switch,
@@ -30,7 +32,9 @@ ROUTES = {
     "stop_mirror": "GET",
     "stop_all_cast": "GET",
     "change_image_quality": "GET",
+    "change_welt_auto_hide": "GET",
     "change_audio_output": "GET",
+    "change_show_front_windows": "GET",
     "change_set_short_cut_key": "GET",
     "change_theme": "GET",
     "change_hardware_acceleration": "GET",
@@ -41,6 +45,13 @@ IMAGE_QUALITIES = ("auto", "720", "1080", "1440")      # §4.4 (valeurs de l'UI)
 THEMES = ("LIGHT", "DARK")                             # §2.2
 AUDIO_SOURCES = (0, 1)                                 # §4.3
 ALLOWED_METHODS = ("GET", "POST")
+
+
+def _first_param(params: dict, *names: str):
+    for name in names:
+        if name in params:
+            return params[name]
+    return None
 
 
 class CastRoutes:
@@ -89,11 +100,23 @@ class CastRoutes:
             raise HttpError(400, f"image_quality hors {IMAGE_QUALITIES}: {quality!r}")
         return self.service.change_image_quality(quality)
 
+    def route_change_welt_auto_hide(self, params: dict) -> dict:
+        value = _first_param(params, "weltAutoHide", "welt_auto_hide")
+        if not isinstance(value, bool) and value not in (0, 1):
+            raise HttpError(400, f"weltAutoHide booléen attendu: {value!r}")
+        return self.service.change_welt_auto_hide(bool(value))
+
     def route_change_audio_output(self, params: dict) -> dict:
         source = params.get("audio_output_source")
         if not isinstance(source, int) or source not in AUDIO_SOURCES:
             raise HttpError(400, f"audio_output_source hors {AUDIO_SOURCES}: {source!r}")
         return self.service.change_audio_output(source)
+
+    def route_change_show_front_windows(self, params: dict) -> dict:
+        value = _first_param(params, "showFrontWindows", "show_front_windows")
+        if not isinstance(value, bool) and value not in (0, 1):
+            raise HttpError(400, f"showFrontWindows booléen attendu: {value!r}")
+        return self.service.change_show_front_windows(bool(value))
 
     def route_change_set_short_cut_key(self, params: dict) -> dict:
         if not isinstance(params, dict) or not params:

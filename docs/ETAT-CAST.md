@@ -136,3 +136,32 @@ test a été interrompue par un changement d'IP du téléphone (`192.168.42.59` 
 3. Vérifier dans le logcat du téléphone la présence de `createVirtualDisplay` **et** de
    `virtualDisplay != null`. Si oui, les trames doivent arriver et `onCastSuccess` se
    déclencher côté PC.
+
+---
+
+## Mise à jour 2026-12-18 — T27 (B6/B7/B11/B13 + audio OPUS réel)
+
+Correctifs dans `src/cast-service/**` uniquement (aucun adb, pile live non touchée).
+
+| # | Constat réel 2026-12-18 | Correction | Preuve hors téléphone |
+|---|---|---|---|
+| B6 | 1re paire ODMF avortée : `commande GStreamer: SDP local: ligne vide dans le corps (attribut hors section)` (cast-service.log:576) quand `/start_mirror` n'avait pas fixé la résolution (0x0) | (1) `media/sdp.py` : `strip_rtcp_mux_only` / `inject_bitrate` ne doublent plus le séparateur final (`_lines_and_trailing` / `_join_lines`) — c'est ce `\r\n\r\n` qui créait la ligne vide refusée par `validate_local_description` ; (2) résolution de repli `CAST_FALLBACK_WIDTH/HEIGHT` (défaut 1272x2772) pour `SET_PARAMETER` et `SetVideoResolutionAndBitrate` quand `/start_mirror` n'est pas arrivé (`ControlConfig.target_resolution`) ; `0x0` désactive le repli | `odmf/selftest` (repli 1272x2772 + plage 2K avant `create_offer`, variante sans repli), `media/selftest` phase 0 (offre sans plage de débit valide), `selftest_e2e` (SDP sans ligne vide finale) |
+| B7 | 412 bascules `ice-connection-state` en 24 min, 21 candidats locaux dont 12 IPv6/TCP, aucune stat de trames | (1) `media/sdp.py:is_useful_ice_candidate` : seuls `UDP` + IPv4 (non loopback) `host`/`srflx` sont annoncés ; les autres sont comptés et journalisés (`CANDIDATE local filtré`) ; (2) `media/session.py` : compteurs des bascules ICE/DTLS (`ice-connection-state: N (bascule #k, états {…})`) ; (3) `odmf/signaling.py` : ligne `MEDIA STATS frames= fps= bitrate= …` à chaque consult (`t+0.05…10 s`) + toutes les 5 s, avec `ice_bascules`/`audio_frames` | `media/selftest` (6 candidats envoyés / 44 filtrés, bascules comptées), `selftest_e2e` (aucun IPv6/TCP annoncé, ligne `MEDIA STATS`) |
+| B11 | `/change_welt_auto_hide` et `/change_show_front_windows` absents → 404 pour l'UI 16.0.33 (`background.js@603583`, `@604559`) | `ipc/routes.py` : 2 routes (`{weltAutoHide}`, `{showFrontWindows}`, 400 sinon) ; `odmf/signaling.py` : `change_welt_auto_hide`, `change_show_front_windows` (émet `onShowFrontWindows {showFrontWindows}`) ; champs `ControlConfig` | `ipc/selftest` (11 routes, 200/400, événement), `selftest_e2e` (appel réel + événement) |
+| B13 | `/start_mirror` n'ignorait que 5 champs ; les 11 autres (`component_name`/`application_name`, `cast_mode`, `welt_auto_hide`, `show_front_windows`, `shortcut_key`, `notify_key`, `mirage_from`, `main_window_bounds`, `current_language`, `is_same_account`, `version`) étaient perdus | `start_mirror` les lit (snake_case ou camelCase) dans `ControlConfig`, fusionne `shortcut_key`, les journalise et renvoie `component_name`/`application_name`/`cast_mode`/`welt_auto_hide`/`show_front_windows`/`audio_output_source` | `ipc/selftest` (2 `/start_mirror` complets), `odmf/selftest`, `selftest_e2e` |
+| F13 | Audio jamais exercé : `/change_audio_output` jamais appelé, branche OPUS jamais montée (0 `première trame audio décodée`) | `ControlConfig.wants_video_only()` : l'offre porte `m=audio` (OPUS `recvonly`, payload 111) puis `m=video` quand `audio_output_source == 0` (PC) ; vidéo seule si `1` (téléphone), `cast_mode == 3` (Extended Display) ou `CAST_VIDEO_ONLY=1` ; `media/pipeline.py` : logs de branches en noms de plugins ; `/change_audio_output` journalise les sessions actives et émet `onAudioOutputChanged` | `media/selftest` (253 trames OPUS décodées), `selftest_e2e` (faux téléphone envoie OPUS : `première trame audio décodée (OPUS -> PCM)`, branche `rtpopusdepay ! opusdec ! audioconvert ! audioresample ! autoaudiosink`, `/change_audio_output 1` → événement) |
+
+Points à valider en réel sur le téléphone branché (non testés ici, pas d'adb) :
+
+1. **Audio PC sur 17.x** : lancer un cast avec `audio_output_source=0` (défaut UI, store `phoneVoice=0`)
+   et vérifier `branche audio` + `première trame audio décodée (OPUS -> PCM)` puis `/change_audio_output 1`.
+   Risque connu : le 20/11 le téléphone avait rejeté `m=audio` dans une autre configuration ; si le
+   17.x refuse l'offre avec `m=audio`, forcer le repli `CAST_VIDEO_ONLY=1` dans l'environnement de
+   cast-service (l'offre redevient vidéo seule, comme le run 2026-12-18 qui marchait).
+2. **B6** : vérifier que la 1re paire ODMF (avant `/start_mirror`) établit bien `SET_PARAMETER 1272x2772@60`
+   (`résolution de repli`) + SDP accepté par le téléphone, et que `phone_start_mirror`/`/start_mirror`
+   enchaîne ensuite sans nouvelle paire.
+3. **B7** : vérifier la stabilité ICE et la lecture des lignes `MEDIA STATS` toutes les 5 s (frames/fps/bitrate)
+   pour confirmer que le flux continue après la 1re trame.
+4. **B11/B13** : toggles UI « show front windows » / « auto-hide » et cast d'une app (`component_name` non vide) :
+   lignes `/change_show_front_windows`, `onShowFrontWindows`, `/start_mirror … component=…`.

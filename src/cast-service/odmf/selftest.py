@@ -209,11 +209,23 @@ async def check_signaling() -> None:
     port = await server.start()
     check(port > 0, "serveur de signalisation à l'écoute", f"port {port}")
 
-    applied = server.start_mirror({"deviceId": "dev-1", "phone_width": 1272,
-                                   "phone_height": 2772, "image_quality": "auto",
-                                   "audio_output_source": 0, "theme": "LIGHT"})
+    applied = server.start_mirror({
+        "deviceId": "dev-1", "phone_width": 1272, "phone_height": 2772,
+        "image_quality": "auto", "audio_output_source": 0, "theme": "LIGHT",
+        "component_name": "", "application_name": "", "cast_mode": 0,
+        "welt_auto_hide": True, "show_front_windows": False,
+        "shortcut_key": {"screen_control": "Alt+W"}, "notify_key": "nk",
+        "mirage_from": 1, "main_window_bounds": {"x": 1, "y": 2, "width": 800,
+                                                 "height": 600, "is_focus": True},
+        "current_language": "fr-FR", "is_same_account": True, "version": "17.100.10"})
     check(applied["width"] == 1272 and applied["height"] == 2772,
           "/start_mirror mémorise la cible (1272x2772)", json.dumps(applied))
+    check(cfg_fields_ok(server.cfg),
+          "B13 : 11 clés ignorées de /start_mirror lues (app cast, mode, window bounds…)",
+          f"comp={server.cfg.component_name!r} mode={server.cfg.cast_mode} "
+          f"lang={server.cfg.current_language} bounds={server.cfg.main_window_bounds.get('width')}")
+    check(server.cfg.shortcut_keys.get("screen_control") == "Alt+W",
+          "shortcut_key de /start_mirror fusionnée dans cfg.shortcut_keys")
 
     video = PhoneSocket(pc_identity, port, "12345678")           # bus vidéo, 8 chiffres
     audio = PhoneSocket(pc_identity, port, "0000000123456")      # bus audio, 13 chiffres
@@ -230,6 +242,8 @@ async def check_signaling() -> None:
     media = factory.last()
     check("create_offer" in [call[0] for call in media.calls],
           "la MediaSession a reçu create_offer (bus initiateur)")
+    check(media.video_only is False,
+          "F13 : audio_output_source=0 (PC) -> offre avec transceiver audio (video_only=False)")
     # `SetVideoResolutionAndBitrate` doit précéder la négociation : la plage de débit
     # n'existe que dans la description locale (spec §4.4, docs/DIAGNOSTIC-VIDEO.md).
     names = [call[0] for call in media.calls]
@@ -328,14 +342,15 @@ async def check_signaling() -> None:
     await server.stop()
     await asyncio.sleep(0.05)
 
-    # Sans /start_mirror (cast-service permanent, téléphone qui se connecte après
-    # rsp_odmf_key) : aucun SET_PARAMETER 0x0, aucun crash.
-    section("(c) sans /start_mirror — pas de SET_PARAMETER 0x0")
+    # Sans /start_mirror : la résolution de repli 1272x2772 (B6) sert de cible, donc
+    # SET_PARAMETER valide + plage 2K dans le SDP ; aucun 0x0.
+    section("(c) sans /start_mirror — repli 1272x2772 (B6) + MEDIA STATS au consult")
     factory2 = FakeMediaFactory()
+    logs2: list[str] = []
     server2 = SignalingServer(factory=factory2,
                               cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
                               identity=Identity.generate(), events=RecordingEvents(),
-                              log=lambda message: None)
+                              log=logs2.append)
     port2 = await server2.start()
     video2 = PhoneSocket(Identity.generate(), port2, "12345678")
     audio2 = PhoneSocket(Identity.generate(), port2, "0000000123456")
@@ -345,20 +360,81 @@ async def check_signaling() -> None:
     await audio2.authenticate(server2.identity, Identity.generate())
     await video2.pair()
     await audio2.pair()
-    await video2.drain(0.3)
+    await video2.drain(0.35)
     broadcasts = [commands.parse(body["data"]["msg"])
                   for _, body in video2.transcript
                   if body.get("cmd") == "customBroadcast"]
-    target_zero = [b for b in broadcasts
-                   if commands.name(b) == "SET_PARAMETER" and b.get("width") == 0]
-    check(not target_zero, "aucune cible /start_mirror : aucun SET_PARAMETER 0x0",
-          str(target_zero[:1]))
-    check("create_offer" in [call[0] for call in factory2.last().calls],
+    targets = [b for b in broadcasts if commands.name(b) == "SET_PARAMETER"]
+    check(bool(targets) and all(b.get("width") == 1272 and b.get("height") == 2772
+                                for b in targets),
+          "sans /start_mirror : SET_PARAMETER 1272x2772 (repli), jamais 0x0",
+          str(targets[:1]))
+    media2 = factory2.last()
+    media2_calls = [call[0] for call in media2.calls]
+    check(media2_calls[:2] == ["set_bitrate_range", "create_offer"]
+          and media2.calls[0][1:] == (10000, 10000),
+          "sans /start_mirror : plage 2K du repli imposée AVANT create_offer",
+          f"{media2.calls[:1]}")
+    check(any("MEDIA STATS (consult t+0.05s)" in line for line in logs2),
+          "B7 : MediaStats (frames/fps/bitrate) journalisés au consult",
+          next((l for l in logs2 if "MEDIA STATS" in l), ""))
+    check("create_offer" in media2_calls,
           "sans /start_mirror : la session média offre quand même (pas de crash)")
     video2.close()
     audio2.close()
     await server2.stop()
     await asyncio.sleep(0.05)
+
+    # Repli désactivé (fallback 0) + sortie audio téléphone : aucun 0x0, vidéo seule.
+    section("(c) repli désactivé + audio téléphone -> vidéo seule, aucun SET_PARAMETER 0x0")
+    factory3 = FakeMediaFactory()
+    server3 = SignalingServer(
+        factory=factory3,
+        cfg=ControlConfig(port=0, host="127.0.0.1", fps=60,
+                          fallback_width=0, fallback_height=0, audio_output_source=1),
+        identity=Identity.generate(), events=RecordingEvents(),
+        log=lambda message: None)
+    port3 = await server3.start()
+    video3 = PhoneSocket(Identity.generate(), port3, "12345678")
+    audio3 = PhoneSocket(Identity.generate(), port3, "0000000123456")
+    await video3.open()
+    await audio3.open()
+    await video3.authenticate(server3.identity, Identity.generate())
+    await audio3.authenticate(server3.identity, Identity.generate())
+    await video3.pair()
+    await audio3.pair()
+    await video3.drain(0.3)
+    broadcasts3 = [commands.parse(body["data"]["msg"])
+                   for _, body in video3.transcript
+                   if body.get("cmd") == "customBroadcast"]
+    zero_targets = [b for b in broadcasts3
+                    if commands.name(b) == "SET_PARAMETER" and b.get("width") == 0]
+    check(not zero_targets, "repli désactivé : aucun SET_PARAMETER 0x0",
+          str(zero_targets[:1]))
+    media3 = factory3.last()
+    check(media3.video_only is True,
+          "F13 : audio_output_source=1 (téléphone) -> vidéo seule (video_only=True)")
+    check(not any(call[0] == "set_bitrate_range" for call in media3.calls),
+          "repli désactivé : aucune plage de débit imposée",
+          str([c[0] for c in media3.calls]))
+    video3.close()
+    audio3.close()
+    await server3.stop()
+    await asyncio.sleep(0.05)
+
+    # Extended Display (cast_mode=3) : vidéo seule même avec audio PC.
+    cfg_ext = ControlConfig(port=0, host="127.0.0.1", cast_mode=3, audio_output_source=0)
+    check(cfg_ext.wants_video_only() is True,
+          "cast_mode=3 (Extended Display) -> video_only=True")
+
+
+def cfg_fields_ok(cfg) -> bool:
+    return (cfg.component_name == "" and cfg.application_name == ""
+            and cfg.cast_mode == 0 and cfg.welt_auto_hide is True
+            and cfg.show_front_windows is False and cfg.notify_key == "nk"
+            and cfg.mirage_from == 1 and cfg.current_language == "fr-FR"
+            and cfg.is_same_account is True and cfg.version == "17.100.10"
+            and cfg.main_window_bounds.get("width") == 800)
 
 
 def check_commands() -> None:

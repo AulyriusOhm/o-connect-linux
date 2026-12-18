@@ -83,7 +83,7 @@ def inject_bitrate(sdp: str, min_kbps: int, max_kbps: int) -> str:
     if min_kbps > max_kbps:
         raise ValueError(f"plage de débit incohérente: min={min_kbps} > max={max_kbps}")
 
-    lines, separator = _split_lines(sdp)
+    lines, separator, trailing = _lines_and_trailing(sdp)
     start, end = _video_section(lines)
 
     section = [
@@ -106,8 +106,7 @@ def inject_bitrate(sdp: str, min_kbps: int, max_kbps: int) -> str:
     log.info(
         "SDP: m=video contrainte à %d..%d kbps (b=AS:%d)", min_kbps, max_kbps, max_kbps
     )
-    retouche = separator.join(lines[:start] + section + lines[end:])
-    return retouche + separator if sdp.endswith(separator) else retouche
+    return _join_lines(lines[:start] + section + lines[end:], separator, trailing)
 
 
 def strip_rtcp_mux_only(sdp: str) -> str:
@@ -116,11 +115,43 @@ def strip_rtcp_mux_only(sdp: str) -> str:
     webrtcbin l'ajoute par défaut ; le téléphone (libortc) le refuse :
     `Invalid state for RTCP mux answer` -> `Failed to setup RTCP mux` ->
     `MEDIA_FAILED` (capture du 20/11). `a=rtcp-mux` seul suffit et est officiel.
+
+    Le séparateur final est préservé à l'identique (un seul) : doublé, il produisait
+    une ligne vide en fin de corps que `validate_local_description` refuse — c'était
+    l'échec de la 1re paire ODMF quand aucune plage de débit n'était imposée.
     """
-    lines, separator = _split_lines(sdp)
+    lines, separator, trailing = _lines_and_trailing(sdp)
     epure = [line for line in lines if line.strip() != "a=rtcp-mux-only"]
-    retouche = separator.join(epure)
-    return retouche + separator if sdp.endswith(separator) else retouche
+    return _join_lines(epure, separator, trailing)
+
+
+def is_useful_ice_candidate(candidate: str) -> bool:
+    """Candidat ICE local à annoncer au téléphone (B7 : IPv4 LAN + srflx seulement).
+
+    Les candidats IPv6 (host/srflx), TCP (actif/passif) et loopback ne servent pas
+    au lien LAN PC <-> téléphone : 12 des 21 candidats du run réel 2026-12-18
+    étaient de ce bruit. On garde les `typ host` IPv4 non loopback et les
+    `typ srflx` IPv4, transport UDP uniquement.
+    """
+    if not isinstance(candidate, str) or not candidate.strip():
+        return False
+    fields = candidate.split()
+    if fields and fields[0].lower().startswith("a="):
+        fields[0] = fields[0][2:]
+    if len(fields) < 8 or fields[0].split(":", 1)[0].lower() != "candidate":
+        return False
+    transport = fields[2].lower()
+    address = fields[4]
+    if transport != "udp":
+        return False
+    if "." not in address or address.startswith("127.") or address == "0.0.0.0":
+        return False
+    if "typ" not in fields:
+        return False
+    typ_index = fields.index("typ")
+    if typ_index + 1 >= len(fields):
+        return False
+    return fields[typ_index + 1].lower() in ("host", "srflx")
 
 
 def media_kinds(sdp: str) -> list[str]:
@@ -166,6 +197,19 @@ def validate_local_description(sdp: str) -> None:
 def _split_lines(sdp: str) -> tuple[list[str], str]:
     separator = "\r\n" if "\r\n" in sdp else "\n"
     return sdp.split(separator), separator
+
+
+def _lines_and_trailing(sdp: str) -> tuple[list[str], str, bool]:
+    lines, separator = _split_lines(sdp)
+    trailing = sdp.endswith(separator)
+    if trailing and lines and lines[-1] == "":
+        lines = lines[:-1]
+    return lines, separator, trailing
+
+
+def _join_lines(lines: list[str], separator: str, trailing: bool) -> str:
+    text = separator.join(lines)
+    return text + separator if trailing else text
 
 
 def _video_section(lines: Iterable[str]) -> tuple[int, int]:

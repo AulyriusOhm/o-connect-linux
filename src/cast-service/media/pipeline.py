@@ -149,15 +149,17 @@ def build_video_branch(codec: str, sink: str = "auto") -> Branch:
     elements = [_element(spec["depay"])]
     if spec["parse"]:
         elements.append(_element(spec["parse"]))
-    decoder = _element(pick_decoder(spec["decoders"]))
+    decoder_factory = pick_decoder(spec["decoders"])
+    decoder = _element(decoder_factory)
     decoder.set_name("dec")
     elements.append(decoder)
-    elements.extend(_element(factory, props) for factory, props in _sink_elements(sink))
+    sink_chain_elements = _sink_elements(sink)
+    elements.extend(_element(factory, props) for factory, props in sink_chain_elements)
     sink_element = elements[-1]
     sink_element.set_name("videosink")
-    log.info(
-        "branche vidéo %s: %s", codec, " ! ".join(element.get_name() for element in elements)
-    )
+    factories = ([spec["depay"]] + ([spec["parse"]] if spec["parse"] else [])
+                 + [decoder_factory] + [factory for factory, _ in sink_chain_elements])
+    log.info("branche vidéo %s: %s", codec, " ! ".join(factories))
     return Branch(element=_pack(f"video-{codec.lower()}", elements), decoder=decoder,
                   codec=codec, sink=sink_element)
 
@@ -169,10 +171,13 @@ def build_audio_branch(sink: str = "auto") -> Branch:
     elements.append(decoder)
     if sink == "fake":
         elements.append(_element("fakesink", {"sync": False}))
+        factories = [AUDIO_CHAIN["depay"], AUDIO_CHAIN["decoder"], "fakesink"]
     else:
         elements.extend(_element(name) for name in AUDIO_CHAIN["converters"])
         elements.append(_element(AUDIO_CHAIN["sink"]))
-    log.info("branche audio: %s", " ! ".join(element.get_name() for element in elements))
+        factories = [AUDIO_CHAIN["depay"], AUDIO_CHAIN["decoder"],
+                     *AUDIO_CHAIN["converters"], AUDIO_CHAIN["sink"]]
+    log.info("branche audio: %s", " ! ".join(factories))
     return Branch(element=_pack("audio-opus", elements), decoder=decoder, codec="OPUS")
 
 

@@ -59,6 +59,16 @@ DEFAULT_FPS = int(os.environ.get("CAST_DEFAULT_FPS", "60"))
 # cible : `SET_PARAMETER` n'est pas émis).
 DEFAULT_WIDTH = int(os.environ.get("CAST_DEFAULT_WIDTH", "0"))
 DEFAULT_HEIGHT = int(os.environ.get("CAST_DEFAULT_HEIGHT", "0"))
+# Résolution de repli quand `/start_mirror` n'a pas encore été appelé : le SDP et
+# `SET_PARAMETER` reçoivent une cible valide (1272x2772, résolution réelle du
+# téléphone 17.x du run 2026-12-18) au lieu de 0x0. `0x0` désactive le repli.
+FALLBACK_WIDTH = int(os.environ.get("CAST_FALLBACK_WIDTH", "1272"))
+FALLBACK_HEIGHT = int(os.environ.get("CAST_FALLBACK_HEIGHT", "2772"))
+# Transceiver audio : par défaut (`auto`) l'audio est offert quand la sortie est le PC
+# (`audio_output_source == 0`) et jamais en Extended Display (`cast_mode == 3`).
+# `1` force l'offre vidéo seule (repli si le téléphone refuse `m=audio`), `0` l'offre
+# audio sauf Extended Display.
+VIDEO_ONLY = os.environ.get("CAST_VIDEO_ONLY", "auto").strip().lower()
 # §4.2 : les clés sont prouvées, les valeurs par défaut ne le sont pas.
 ROTATES_WITH_CONTENT = os.environ.get("CAST_ROTATES_WITH_CONTENT", "1") != "0"
 FOLD_ROTATES_WITH_CONTENT = os.environ.get("CAST_FOLD_ROTATES_WITH_CONTENT", "0") != "0"
@@ -97,12 +107,23 @@ def build_config() -> ControlConfig:
         fps=DEFAULT_FPS,
         width=DEFAULT_WIDTH,
         height=DEFAULT_HEIGHT,
+        fallback_width=FALLBACK_WIDTH,
+        fallback_height=FALLBACK_HEIGHT,
+        force_video_only=_forced_video_only(),
         rotates_with_content=ROTATES_WITH_CONTENT,
         fold_rotates_with_content=FOLD_ROTATES_WITH_CONTENT,
         hardware_acceleration=HARDWARE_ACCELERATION,
         hardware_info=hardware_info(),
         timesync_port=TIMESYNC_PORT,
     )
+
+
+def _forced_video_only() -> Optional[bool]:
+    if VIDEO_ONLY in ("1", "true", "yes", "on"):
+        return True
+    if VIDEO_ONLY in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 def _resolve_session_class() -> type:
@@ -128,24 +149,23 @@ def make_media_session(
     on_local_candidate: Callable[[IceCandidate], None],
     on_stats: Optional[Callable[[MediaStats], None]] = None,
     on_error: Optional[Callable[[str], None]] = None,
+    video_only: bool = True,
 ) -> MediaSession:
     """Fabrique injectée dans `odmf/signaling.py` (contrat : media/base.py).
 
     `odmf/signaling.py` l'appelle une fois par session appairée, avec exactement ces
     quatre callbacks nommés ; les tests injectent `media.fake.FakeMediaSession`.
 
-    `video_only=True` : le téléphone est `ONLY_VIDEO` sur le chemin PC_CAST (même
-    audio REMOTE) et rejette le `m=audio` ; comme la vidéo est `bundle-only`, ce
-    rejet casse le transport (`Failed to setup RTCP mux`, 20/11). L'offre vidéo-seule
-    est celle qui marchait le 12/11 (`captures/odmf_sdp_answer_10nov_1358_sendonly.txt`,
-    `BUNDLE 0` sans audio).
+    `video_only=True` : pas de transceiver audio dans l'offre (Extended Display,
+    sortie audio téléphone, ou repli `CAST_VIDEO_ONLY=1`). Sinon l'offre porte
+    `m=audio` (OPUS `recvonly`) puis `m=video`, comme le SDP officiel.
     """
     factory = _resolve_session_class()
     return factory(on_local_description=on_local_description,
                    on_local_candidate=on_local_candidate,
                    on_stats=on_stats,
                    on_error=on_error,
-                   video_only=True,
+                   video_only=bool(video_only),
                    sink=MEDIA_SINK)
 
 

@@ -121,7 +121,7 @@ class EventSubscriber:
 
 # ------------------------------------------------------------------ (a) HTTP
 async def check_http() -> None:
-    section("(a) HTTP sur socket Unix — 9 endpoints du sous-ensemble cast")
+    section("(a) HTTP sur socket Unix — 11 endpoints du sous-ensemble cast")
     factory = FakeMediaFactory()
     events = EventBus(EVENT_PATH, log=lambda message: None)
     await events.start()
@@ -134,9 +134,11 @@ async def check_http() -> None:
 
     check(sorted(ROUTES) == [
         "change_audio_output", "change_hardware_acceleration", "change_image_quality",
-        "change_set_short_cut_key", "change_theme", "start_gamecast_setting",
+        "change_set_short_cut_key", "change_show_front_windows", "change_theme",
+        "change_welt_auto_hide", "start_gamecast_setting",
         "start_mirror", "stop_all_cast", "stop_mirror"],
-        "9 endpoints relevés dans NATIFS-CONTRATS §2.2", f"{len(ROUTES)} routes")
+        "11 endpoints : les 9 de NATIFS-CONTRATS §2.2 + change_welt_auto_hide et "
+        "change_show_front_windows de l'UI 16.0.33", f"{len(ROUTES)} routes")
     check(os.path.exists(IPC_PATH), "socket Unix IPC créée", IPC_PATH)
 
     start_mirror = {"remote_device_type": 1, "local_device_type": 1,
@@ -162,6 +164,57 @@ async def check_http() -> None:
           "les 24 clés de /start_mirror sont décodées", str(reply["data"]["device_id"]))
     check(server.last_start_mirror["remote_device_ip"] == "192.168.42.20",
           "les paramètres arrivent intacts au plan de contrôle")
+    cfg = server.cfg
+    check(reply["data"].get("component_name") == "" and cfg.application_name == ""
+          and cfg.cast_mode == 0 and cfg.welt_auto_hide is True
+          and cfg.show_front_windows is False and cfg.current_language == "fr-FR"
+          and cfg.mirage_from == 1 and cfg.is_same_account is True
+          and cfg.version == "17.100.10"
+          and cfg.main_window_bounds.get("width") == 1920,
+          "B13 : les 11 clés ignorées de /start_mirror sont lues et propagées",
+          f"lang={cfg.current_language} mode={cfg.cast_mode} same={cfg.is_same_account}")
+
+    status, reply = await client.request(
+        f"/start_mirror?scope=1&params=" + params_of({
+            "phone_width": 1080, "phone_height": 1920, "component_name": "com.oplus.camera",
+            "application_name": "Camera", "cast_mode": 1, "welt_auto_hide": False,
+            "show_front_windows": True, "shortcut_key": {"screen_control": "Alt+W"},
+            "notify_key": "nkey", "mirage_from": 0, "is_same_account": False,
+            "version": "17.2"}))
+    check(status == 200 and reply["data"].get("component_name") == "com.oplus.camera"
+          and reply["data"].get("application_name") == "Camera"
+          and reply["data"].get("cast_mode") == 1
+          and reply["data"].get("welt_auto_hide") is False
+          and reply["data"].get("show_front_windows") is True
+          and server.cfg.notify_key == "nkey" and server.cfg.mirage_from == 0
+          and server.cfg.is_same_account is False and server.cfg.version == "17.2"
+          and server.cfg.shortcut_keys.get("screen_control") == "Alt+W",
+          "/start_mirror app cast : component_name/application_name/cast_mode appliqués",
+          json.dumps({k: reply["data"].get(k) for k in (
+              "component_name", "application_name", "cast_mode")}))
+
+    status, reply = await client.request(
+        "/change_welt_auto_hide?scope=1&params=" + params_of({"weltAutoHide": False}))
+    check(status == 200 and reply["data"] == {"weltAutoHide": False}
+          and server.cfg.welt_auto_hide is False,
+          "/change_welt_auto_hide {weltAutoHide:false} -> 200 + config", json.dumps(reply["data"]))
+    status, reply = await client.request(
+        "/change_welt_auto_hide?scope=1&params=" + params_of({"weltAutoHide": True}))
+    check(status == 200 and reply["data"] == {"weltAutoHide": True},
+          "/change_welt_auto_hide {weltAutoHide:true} -> 200")
+    status, reply = await client.request(
+        "/change_welt_auto_hide?scope=1&params=" + params_of({"weltAutoHide": "oui"}))
+    check(status == 400, "/change_welt_auto_hide valeur non booléenne -> 400", reply["msg"])
+
+    status, reply = await client.request(
+        "/change_show_front_windows?scope=1&params=" + params_of({"showFrontWindows": True}))
+    check(status == 200 and reply["data"] == {"showFrontWindows": True}
+          and server.cfg.show_front_windows is True,
+          "/change_show_front_windows {showFrontWindows:true} -> 200 + config",
+          json.dumps(reply["data"]))
+    status, reply = await client.request(
+        "/change_show_front_windows?scope=1&params=" + params_of({"showFrontWindows": 2}))
+    check(status == 400, "/change_show_front_windows valeur non booléenne -> 400", reply["msg"])
 
     status, reply = await client.request(
         f"/start_mirror?scope=1&params={params_of(start_mirror)}")
@@ -201,9 +254,12 @@ async def check_http() -> None:
     status, reply = await client.request(
         "/change_set_short_cut_key?scope=1&params="
         + params_of({"screenshot": "Alt+Shift+S", "fullscreen": "Alt+F"}))
-    check(status == 200 and len(reply["data"]["shortcut_key"]) == 2,
-          "/change_set_short_cut_key 2 touches -> 200",
-          json.dumps(reply["data"]["shortcut_key"]))
+    keys = reply["data"]["shortcut_key"]
+    check(status == 200 and keys.get("screenshot") == "Alt+Shift+S"
+          and keys.get("fullscreen") == "Alt+F"
+          and keys.get("screen_control") == "Alt+W",
+          "/change_set_short_cut_key 2 touches -> 200 (fusion avec /start_mirror)",
+          json.dumps(keys))
 
     status, reply = await client.request(
         "/change_hardware_acceleration?scope=1&params="
@@ -284,6 +340,16 @@ async def check_http() -> None:
     events.show_front_windows({"show": True})
     name, _ = await subscriber.next_event()
     check(name == "onShowFrontWindows", "onShowFrontWindows passe par le bus", name)
+
+    client = IpcClient(IPC_PATH)
+    await client.connect()
+    status, _ = await client.request(
+        "/change_show_front_windows?scope=1&params=" + params_of({"showFrontWindows": True}))
+    name, message = await subscriber.next_event()
+    check(status == 200 and name == "onShowFrontWindows"
+          and json.loads(message) == {"showFrontWindows": True},
+          "/change_show_front_windows émet onShowFrontWindows {showFrontWindows}", message)
+    client.close()
 
     try:
         events.emit("onInvention", {})

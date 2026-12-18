@@ -160,6 +160,12 @@ class GstMediaSession(MediaSession):
         self._codec = ""
         self._dropped = 0
         self._rtt_ms = 0.0
+        self._candidates_sent = 0
+        self._candidates_filtered = 0
+        self._ice_changes = 0
+        self._ice_states: dict[int, int] = {}
+        self._ice_current: int | None = None
+        self._connection_changes = 0
 
         self._pipeline: Gst.Pipeline | None = None
         self._webrtc: Gst.Element | None = None
@@ -208,6 +214,22 @@ class GstMediaSession(MediaSession):
     def stats(self) -> MediaStats:
         with self._state_lock:
             return dataclasses.replace(self._stats)
+
+    def audio_frames(self) -> int:
+        with self._state_lock:
+            return self._audio_frames
+
+    def ice_stats(self) -> dict:
+        """Compteurs des bascules ICE/DTLS (B7 : tracer au lieu de logguer brut)."""
+        with self._state_lock:
+            return {"changes": self._ice_changes,
+                    "states": dict(self._ice_states),
+                    "connection_changes": self._connection_changes}
+
+    def candidate_stats(self) -> dict:
+        with self._state_lock:
+            return {"sent": self._candidates_sent,
+                    "filtered": self._candidates_filtered}
 
     def close(self) -> None:
         if self._closing:
@@ -374,7 +396,15 @@ class GstMediaSession(MediaSession):
         self._runner.post(lambda: self._emit_local_candidate(mlineindex, candidate))
 
     def _emit_local_candidate(self, mlineindex: int, candidate: str) -> None:
+        if not sdp_tools.is_useful_ice_candidate(candidate):
+            with self._state_lock:
+                self._candidates_filtered += 1
+            log.info("CANDIDATE local filtré (IPv4 LAN + srflx seulement): %s",
+                     candidate or "<vide>")
+            return
         mid = self._mid_for(mlineindex)
+        with self._state_lock:
+            self._candidates_sent += 1
         self._dispatch(self.on_local_candidate, IceCandidate(mid=mid, index=mlineindex, candidate=candidate))
 
     def _mid_for(self, mlineindex: int) -> str:
@@ -442,12 +472,26 @@ class GstMediaSession(MediaSession):
 
     def _on_connection_state(self, webrtc: Gst.Element, *args) -> None:
         etat = webrtc.get_property("connection-state")
-        log.info("connection-state: %s", etat)
+        with self._state_lock:
+            self._connection_changes += 1
+        log.info("connection-state: %s (changement #%d)", etat, self._connection_changes)
         if etat == GstWebRTC.WebRTCPeerConnectionState.FAILED:
             self._fail("connexion WebRTC en échec")
 
     def _on_ice_connection_state(self, webrtc: Gst.Element, *args) -> None:
-        log.info("ice-connection-state: %s", webrtc.get_property("ice-connection-state"))
+        etat = webrtc.get_property("ice-connection-state")
+        try:
+            cle = int(etat)
+        except (TypeError, ValueError):
+            cle = str(etat)
+        with self._state_lock:
+            if cle != self._ice_current:
+                self._ice_changes += 1
+                self._ice_current = cle
+                self._ice_states[cle] = self._ice_states.get(cle, 0) + 1
+            changes = self._ice_changes
+            states = dict(self._ice_states)
+        log.info("ice-connection-state: %s (bascule #%d, états %s)", etat, changes, states)
 
     def _drain_bus(self) -> None:
         """Le bus est vidé par la minuterie : il vit sur le contexte GLib de la session."""
