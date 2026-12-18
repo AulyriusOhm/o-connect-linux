@@ -55,9 +55,10 @@ Points tranchés pour le portage Linux (à connaître du socle `dsp-ipc`) :
      (`rsp_odmf_key` + extras) sur les sessions TL même sans client WS (chemin
      téléphone 17.x legacy, switch `DSP_PC_START_MIRROR`, défaut 1).
      Correctifs ETAT-CAST : `screen_record_authorize`
-     reçu ⇒ réponse `{allow_value: 1}` (garde `record_authorized_reply` par
+     reçu ⇒ réponse `{allow_value: 0}` (garde `record_authorized_reply` par
      tentative de séquence), `CAST_EXTRA` par défaut
-     `resolution=12722772,screen_record_authorize=1`.
+     `resolution=12722772,screen_record_authorize=0` (0 = ON_ALLOW,
+     1 = ON_DISALLOW, 2 = ON_DIALOG d'après `CastScreenRecordAuthorize` 17.20.11).
   9. **Événements** : `on_event(event, body)` est appelé de façon synchrone dans
      la boucle — le socle relaie sur `/tmp/oplus-dsp-event` :
        ("databus", {"topic": str, "msg": str, "device_id": str}) — `msg` est le

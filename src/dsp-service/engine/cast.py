@@ -6,10 +6,13 @@ Porté de `oconnect/protocol/epi_tl.py` legacy (`cast_params`, `cast_sync_payloa
 `docs/ETAT-CAST.md` (2026-11-13) :
 
   * sur `screen_record_authorize` reçu du téléphone, répondre
-    `cast_ability_sync` / `screen_record_authorize` `{allow_value: 1}`, avec la
+    `cast_ability_sync` / `screen_record_authorize` `{allow_value: 0}`, avec la
     garde anti-boucle `record_authorized_reply` (une réponse par session) ;
-  * `CAST_EXTRA` par défaut `resolution=12722772,screen_record_authorize=1` (le
-    legacy émettait `0` = « enregistrement non autorisé » devant chaque cast) ;
+  * `CAST_EXTRA` par défaut `resolution=12722772,screen_record_authorize=0`.
+    Preuve 17.20.11 (`CastScreenRecordAuthorize` enum + `CastMessageManager.sendAuthorizeResult`
+    qui envoie `ordinal()`) : 0 = ON_ALLOW, 1 = ON_DISALLOW, 2 = ON_DIALOG.
+    Envoyer 1 (= refus) faisait stopper la source sur le téléphone
+    (`REMOTE_DISCONNECT: Source Release`) ;
   * `odmf_auth_info` lit l'identité publiée par cast-service
     (`identity_path`, défaut `/tmp/oplus-cast-identity.json`), surchargeable
     par `ODMF_AUTH` (legacy). Vide ou invalide ⇒ `CastConfigError` explicite,
@@ -44,7 +47,7 @@ AUDIO_OUTPUT_NAMES = {v: k for k, v in AUDIO_OUTPUT.items()}
 TOPIC_CAST = "Oplus_Cast"
 TOPIC_MAC = "Oplus_MacConnect"
 
-DEFAULT_CAST_EXTRA = "resolution=12722772,screen_record_authorize=1"
+DEFAULT_CAST_EXTRA = "resolution=12722772,screen_record_authorize=0"
 
 
 class CastConfigError(RuntimeError):
@@ -207,7 +210,7 @@ def cast_sync_payload() -> dict:
 def dbs_extra_msgs() -> list[tuple[str, dict]]:
     """Messages supplémentaires à publier avant/après `rsp_odmf_key`.
 
-    Format `CAST_EXTRA="resolution=12722772,screen_record_authorize=1"`.
+    Format `CAST_EXTRA="resolution=12722772,screen_record_authorize=0"`.
     """
     spec = os.environ.get("CAST_EXTRA", DEFAULT_CAST_EXTRA)
     out = []
@@ -423,7 +426,7 @@ def handle_phone_message(session, topic: str, key, value, *,
 
     Rend `"cast"` quand le message déclenche la séquence cast
     (`phone_start_mirror`), sinon `None`. Les réponses exigées par le téléphone
-    (`screen_record_authorize` → `{allow_value: 1}`) partent ici. `input_service`
+    (`screen_record_authorize` → `{allow_value: 0}`) partent ici. `input_service`
     est parsé et remonté via le hook `on_input` (aucune souris pilotée ici).
     """
     state: CastState = session.cast
@@ -501,13 +504,13 @@ def handle_phone_message(session, topic: str, key, value, *,
         log(f"CAST RECV screen_record_authorize allow_value={state.phone['allow_value']}")
         if not state.record_authorized_reply:
             try:
-                send_ability(session, "screen_record_authorize", {"allow_value": 1},
+                send_ability(session, "screen_record_authorize", {"allow_value": 0},
                              tag="AUTHZ", log=log)
             except OSError as exc:
                 log(f"screen_record_authorize réponse échouée : {exc!r}")
                 return None
             state.record_authorized_reply = True
-            log("CAST SEND screen_record_authorize allow_value=1 (réponse)")
+            log("CAST SEND screen_record_authorize allow_value=0 (réponse)")
         else:
             log("screen_record_authorize déjà répondu (garde anti-boucle)")
         return None

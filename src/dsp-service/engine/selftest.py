@@ -11,9 +11,9 @@ Couvre, sans téléphone réel :
   3. EPI : OFFER, AUTH_REQUEST/RESPONSE/CONFIRM (HMAC-SHA512 sur ksc), type 0
      `10 01` écho, Capex (sonde + query/response/confirm) ;
   4. TL : HELLO DBR, topic sync du databus, publication bidirectionnelle ;
-  5. séquence cast complète (sync -> extras allow_value=1 -> rsp_odmf_key ->
+  5. séquence cast complète (sync -> extras allow_value=0 -> rsp_odmf_key ->
      pc_control -> extras post), odmf_auth_info depuis l'identité publiée,
-     réponse unique `{allow_value: 1}` à `screen_record_authorize`, recast sur
+     réponse unique `{allow_value: 0}` à `screen_record_authorize`, recast sur
      `phone_start_mirror` ;
   6. `publish()` (comptage, filtre device_id, charge utile str/dict), événements
      `databus`/`agent_found`/`peer_info`/`agent_lost`, `local_device`/`remote_devices`.
@@ -1924,8 +1924,8 @@ async def run() -> int:
     section("config sans réseau (CAST_EXTRA, odmf_auth_info, audio)")
     extras = cast_mod.dbs_extra_msgs()
     check(extras == [("resolution", {"resolution_value": 12722772}),
-                     ("screen_record_authorize", {"allow_value": 1})],
-          "CAST_EXTRA par défaut : screen_record_authorize=1", str(extras))
+                     ("screen_record_authorize", {"allow_value": 0})],
+          "CAST_EXTRA par défaut : screen_record_authorize=0", str(extras))
     try:
         cast_mod.cast_params("127.0.0.1", os.path.join(tmpdir, "absent.json"))
         check(False, "identité ODMF absente refusée")
@@ -2219,8 +2219,8 @@ async def run() -> int:
     check(all(b == {"resolution_value": 12722772} for b in res_bodies),
           "resolution : {resolution_value: 12722772}", str(res_bodies))
     authz_bodies = [i["body"] for i in by_cmd.get("screen_record_authorize", [])]
-    check(all(b == {"allow_value": 1} for b in authz_bodies),
-          "CAST_EXTRA screen_record_authorize : {allow_value: 1}", str(authz_bodies))
+    check(all(b == {"allow_value": 0} for b in authz_bodies),
+          "CAST_EXTRA screen_record_authorize : {allow_value: 0}", str(authz_bodies))
     rsp = by_cmd["rsp_odmf_key"][0]
     check(rsp["msg"].get("msg_body") != "" and isinstance(rsp["msg"]["msg_body"], str),
           "rsp_odmf_key : msg_body est une chaîne JSON")
@@ -2248,22 +2248,20 @@ async def run() -> int:
           and sync_item["body"].get("audioPath") == 0,
           "pc_devicetype_supportodmf : CastSync (device_type Win, audioPath REMOTE)")
 
-    section("screen_record_authorize reçu -> réponse unique allow_value=1")
-    allow1_before = sum(1 for i in cast_items(phone)
-                        if i["cmd"] == "screen_record_authorize"
-                        and isinstance(i["body"], dict)
-                        and i["body"].get("allow_value") == 1)
-    phone.send_phone_ability("screen_record_authorize", {"allow_value": 0})
+    section("screen_record_authorize reçu -> réponse unique allow_value=0")
+    authz_before = [i for i in cast_items(phone)
+                    if i["cmd"] == "screen_record_authorize"]
+    phone.send_phone_ability("screen_record_authorize", {"allow_value": 2})
     await asyncio.sleep(0.05)
     phone.send_phone_ability("screen_record_authorize", {"allow_value": 0})
     await asyncio.sleep(0.3)
-    allow1_after = sum(1 for i in cast_items(phone)
-                       if i["cmd"] == "screen_record_authorize"
-                       and isinstance(i["body"], dict)
-                       and i["body"].get("allow_value") == 1)
-    check(allow1_after - allow1_before == 1,
-          "une seule réponse {allow_value: 1} (garde anti-boucle)",
-          f"avant={allow1_before} après={allow1_after}")
+    authz_new = [i for i in cast_items(phone)
+                 if i["cmd"] == "screen_record_authorize"][len(authz_before):]
+    check(len(authz_new) == 1
+          and all(isinstance(i["body"], dict)
+                  and i["body"].get("allow_value") == 0 for i in authz_new),
+          "une seule réponse {allow_value: 0} (garde anti-boucle)",
+          f"nouvelles={len(authz_new)}")
 
     # -------------------------------------------------------------- publish
     section("publish() bidirectionnel et événements")
@@ -2464,25 +2462,22 @@ async def run() -> int:
         await wait_for(lambda: sess_main.cast.cast_task is None
                        or sess_main.cast.cast_task.done(), 4)
     # garde d'autorisation par tentative de cast_sequence
-    allow_before = sum(1 for i in cast_items(phone)
-                       if i["cmd"] == "screen_record_authorize"
-                       and isinstance(i["body"], dict)
-                       and i["body"].get("allow_value") == 1)
-    phone.send_phone_ability("screen_record_authorize", {"allow_value": 0})
+    authz_before = [i for i in cast_items(phone)
+                    if i["cmd"] == "screen_record_authorize"]
+    phone.send_phone_ability("screen_record_authorize", {"allow_value": 2})
     await asyncio.sleep(0.05)
     phone.send_phone_ability("screen_record_authorize", {"allow_value": 0})
-    ok_auth_pc = await wait_for(lambda: sum(
-        1 for i in cast_items(phone) if i["cmd"] == "screen_record_authorize"
-        and isinstance(i["body"], dict)
-        and i["body"].get("allow_value") == 1) >= allow_before + 1, 2)
+    ok_auth_pc = await wait_for(lambda: len(
+        [i for i in cast_items(phone)
+         if i["cmd"] == "screen_record_authorize"]) > len(authz_before), 2)
     await asyncio.sleep(0.25)
-    allow_after = sum(1 for i in cast_items(phone)
-                      if i["cmd"] == "screen_record_authorize"
-                      and isinstance(i["body"], dict)
-                      and i["body"].get("allow_value") == 1)
-    check(ok_auth_pc and allow_after - allow_before == 1,
-          "nouvelle tentative PC : une réponse {allow_value: 1} (garde par séquence)",
-          f"avant={allow_before} après={allow_after}")
+    authz_new = [i for i in cast_items(phone)
+                 if i["cmd"] == "screen_record_authorize"][len(authz_before):]
+    check(ok_auth_pc and len(authz_new) == 1
+          and isinstance(authz_new[0].get("body"), dict)
+          and authz_new[0]["body"].get("allow_value") == 0,
+          "nouvelle tentative PC : une réponse {allow_value: 0} (garde par séquence)",
+          f"nouvelles={len(authz_new)}")
     # switch DSP_PC_START_MIRROR=0 : plus de déclenchement databus sans client WS
     os.environ["DSP_PC_START_MIRROR"] = "0"
     rsp_off = sum(1 for i in cast_items(phone) if i["cmd"] == "rsp_odmf_key")
