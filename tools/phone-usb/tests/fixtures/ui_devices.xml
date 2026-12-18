@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.heytap.mydevices" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1272,2772]">
+    <node index="0" text="Mes appareils" resource-id="com.heytap.mydevices:id/title" class="android.widget.TextView" package="com.heytap.mydevices" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[80,100][500,160]" />
+    <node index="1" text="DeepPurple" resource-id="com.heytap.mydevices:id/header_name" class="android.widget.TextView" package="com.heytap.mydevices" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[100,200][300,260]" />
+    <node index="2" text="" resource-id="com.heytap.mydevices:id/device_card" class="android.view.ViewGroup" package="com.heytap.mydevices" content-desc="DeepPurple, PC, Non connecté" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[820,700][1140,890]">
+      <node index="0" text="DeepPurple" resource-id="com.heytap.mydevices:id/device_name" class="android.widget.TextView" package="com.heytap.mydevices" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[860,735][1100,855]" />
+      <node index="1" text="Non connecté" resource-id="com.heytap.mydevices:id/device_state" class="android.widget.TextView" package="com.heytap.mydevices" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[860,870][1040,920]" />
+    </node>
+    <node index="3" text="Ajouter un appareil" resource-id="com.heytap.mydevices:id/add_device" class="android.widget.TextView" package="com.heytap.mydevices" content-desc="" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[80,1000][460,1080]" />
+  </node>
+</hierarchy>

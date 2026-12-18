@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.oplus.linker" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1272,2772]">
+    <node index="0" text="DeepPurple" resource-id="com.oplus.linker:id/device_name" class="android.widget.TextView" package="com.oplus.linker" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[80,200][400,280]" />
+    <node index="1" text="Non connecté" resource-id="com.oplus.linker:id/connect_state" class="android.widget.TextView" package="com.oplus.linker" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[80,320][300,380]" />
+    <node index="2" text="Connecter le PC" resource-id="com.oplus.linker:id/hint" class="android.widget.TextView" package="com.oplus.linker" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[100,500][500,560]" />
+    <node index="3" text="Connecter" resource-id="com.oplus.linker:id/connect_btn" class="android.widget.Button" package="com.oplus.linker" content-desc="" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[992,1892][1100,2092]" />
+    <node index="4" text="Connecter" resource-id="com.oplus.linker:id/helper_label" class="android.widget.TextView" package="com.oplus.linker" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[100,600][300,660]" />
+    <node index="5" text="连接" resource-id="com.oplus.linker:id/cn_label" class="android.widget.TextView" package="com.oplus.linker" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[80,700][280,780]" />
+  </node>
+</hierarchy>
