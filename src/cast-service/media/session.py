@@ -85,7 +85,7 @@ class _GstRunner(threading.Thread):
             self._session._fail(f"initialisation du pipeline: {exc}")
             with self._lock:
                 self._ready = True
-            self._loop.quit()
+            self._session._shutdown()
             return
         with self._lock:
             self._ready = True

@@ -466,21 +466,24 @@ class CastSession:
             bw, bh = int(bounds.get("width") or 0), int(bounds.get("height") or 0)
         except (TypeError, ValueError):
             bw = bh = 0
-        if bw > 0 and bh > 0:
-            # L'UI officielle calcule SetVideoResolutionAndBitrate sur la taille de
-            # sa fenêtre (1252x710 -> palier 720p- -> 500..2000 kbps), pas sur la
-            # résolution native du tél (1272x2772 -> palier 2K -> 10 000 kbps, qui
-            # sature le Wi-Fi et produit 20-30 s de tampon).
-            width, height = bw, bh
-            origine = "fenêtre main_window_bounds"
-        elif width > 0 and height > 0:
+        if width <= 0 or height <= 0:
+            if bw > 0 and bh > 0:
+                width, height = bw, bh
+                origine = "fenêtre main_window_bounds"
+            else:
+                origine = ""
+        elif bw > 0 and bh > 0:
+            # La cible réelle est déjà plafonnée (image_quality + palier de la
+            # fenêtre) : la plage suit le palier de cette largeur (16/9), pas la
+            # fenêtre brute (un bureau 1920x1080 avec cible 720x1568 imposait
+            # 10 000 kbps au flux 720p).
+            origine = f"palier de la cible {width}x{height} (fenêtre main_window_bounds)"
+            width, height = quality.tier_window_for_width(width)
+        else:
             # Sans bounds connus : plafonner comme une fenêtre 1280x720 plutôt que
             # la cible native du téléphone (sinon 10 000 kbps).
             width, height = quality.FALLBACK_WINDOW
             origine = "repli 1280x720 (fenêtre inconnue)"
-        else:
-            width = height = 0
-            origine = ""
         if width <= 0 or height <= 0:
             self.log(f"SetVideoResolutionAndBitrate: résolution inconnue "
                      f"({width}x{height}), plage de débit non imposée — "
@@ -526,6 +529,7 @@ class CastSession:
         self.last_stats = stats
         if not self.success and stats.frames > 0:
             self.success = True
+            self.server.cancel_restart()
             self.log(f"SESSION {self.peer_ip} première trame décodée "
                      f"({stats.width}x{stats.height}) -> onCastSuccess")
             self.server.emit("onCastSuccess", {})
@@ -535,6 +539,8 @@ class CastSession:
             self.log(f"MEDIA STATS {self._stats_line()}")
 
     def _handle_error(self, message: str) -> None:
+        if self.disconnected:
+            return
         self.log(f"SESSION {self.peer_ip} erreur média: {message}")
         self.server.emit("onCastFailed", {"error": message})
         self.end(f"erreur média: {message}")
@@ -642,7 +648,7 @@ class CastSession:
         suffix = f", {origine}" if origine else ""
         self.log(f"SET_PARAMETER {width}x{height}@{target.fps} ({why}{suffix})")
 
-    def end(self, reason: str, close_media: bool = True) -> None:
+    def end(self, reason: str, close_media: bool = True, notify: bool = True) -> None:
         """Fin de session, dédupliquée (§4.5 : `client+0x9c` évite le double
         `REMOTE_DISCONNECT`)."""
         if self.disconnected:
@@ -660,7 +666,8 @@ class CastSession:
         for link in (self.video, self.audio):
             link.can_send = False
             link.close()
-        self.server.emit("onCastEnd", {})
+        if notify:
+            self.server.emit("onCastEnd", {})
         self.server.drop_session(self)
 
 
@@ -692,6 +699,7 @@ class SignalingServer:
         self._timesync: Optional[TimeSyncServer] = None
         self._restart_attempts = 0
         self._restart_handle = None
+        self._restart_reason = ""
 
     # --- cycle de vie ------------------------------------------------------
     async def start(self) -> int:
@@ -1029,17 +1037,21 @@ class SignalingServer:
     def _end_lost_session(self, session: CastSession, reason: str) -> None:
         if session.disconnected:
             return
-        session.end(reason)
-        self.schedule_restart(reason)
+        autre = any(other is not session and not other.disconnected
+                    for other in self.sessions)
+        session.end(reason, notify=not autre)
+        if not autre:
+            self.schedule_restart(reason)
 
     def note_session_started(self) -> None:
-        self.cancel_restart()
+        self.cancel_restart(reset=False)
 
-    def cancel_restart(self) -> None:
+    def cancel_restart(self, reset: bool = True) -> None:
         if self._restart_handle is not None:
             self._restart_handle.cancel()
             self._restart_handle = None
-        self._restart_attempts = 0
+        if reset:
+            self._restart_attempts = 0
 
     def schedule_restart(self, reason: str) -> None:
         if self._loop is None or self.on_restart is None or not self.restart_delays:
@@ -1052,6 +1064,7 @@ class SignalingServer:
             return
         delay = self.restart_delays[self._restart_attempts]
         self._restart_attempts += 1
+        self._restart_reason = reason
         attempt = self._restart_attempts
         self.log(f"reprise auto du miroir dans {delay:g}s "
                  f"(tentative {attempt}/{len(self.restart_delays)}, {reason})")
@@ -1068,8 +1081,9 @@ class SignalingServer:
         except Exception as exc:                              # noqa: BLE001
             envoye = False
             self.log(f"reprise auto : échec de on_restart ({exc!r})")
-        self.log(f"reprise auto : start_mirror redemandé (tentative {attempt}) "
-                 f"-> {'ok' if envoye else 'échec'}")
+        self.log(f"reprise auto : start_mirror redemandé (tentative {attempt}/"
+                 f"{len(self.restart_delays)}) -> {'ok' if envoye else 'échec'}")
+        self.schedule_restart(self._restart_reason or "reprise auto")
 
     def drop_session(self, session: CastSession) -> None:
         if session in self.sessions:
@@ -1082,7 +1096,7 @@ class SignalingServer:
     # --- commandes IPC (ipc/routes.py) -------------------------------------
     def start_mirror(self, params: dict) -> dict:
         """`/start_mirror` (§4.3) : mémorise la cible et les 24 clés, `SET_PARAMETER` (§4.2)."""
-        self.note_session_started()
+        self.cancel_restart()
         params = dict(params or {})
         self.last_start_mirror = params
         self.device_id = params.get("deviceId") or self.device_id
@@ -1148,13 +1162,14 @@ class SignalingServer:
                 "show_front_windows": self.cfg.show_front_windows}
 
     def stop_mirror(self, component_name: str = "", device_id=None) -> dict:
-        self.cancel_restart()
         closed = 0
         for session in list(self.sessions):
             if device_id and session.device_id and session.device_id != device_id:
                 continue
             session.end(f"stop_mirror {component_name}".strip())
             closed += 1
+        if not device_id or not self.device_id or str(device_id) == str(self.device_id):
+            self.cancel_restart()
         self.log(f"/stop_mirror component={component_name!r} device={device_id} "
                  f"-> {closed} session(s)")
         return {"closed": closed}

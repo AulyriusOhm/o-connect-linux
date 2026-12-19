@@ -86,7 +86,12 @@ def command() -> list[str]:
 
 
 def trigger(log: Optional[Callable[[str], None]] = None) -> Optional[subprocess.Popen]:
-    """Lance le trigger adb sans attendre sa fin ; ne lève jamais."""
+    """Lance le trigger adb sans attendre sa fin ; ne lève jamais.
+
+    Le `Popen` renvoyé voit ses pipes stdout/stderr drainés par le thread de
+    surveillance (`communicate`) : ne pas appeler `wait()`/`communicate()`/
+    `stdout.read()` dessus depuis l'appelant.
+    """
     log = log or LOG.info
     if not enabled():
         log("trigger cast émulateur désactivé (OC_EMULATOR_CAST_TRIGGER=0)")

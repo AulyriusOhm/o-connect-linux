@@ -20,6 +20,7 @@ import base64
 import json
 import os
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -622,6 +623,144 @@ async def check_restart_and_bitrate() -> None:
     audio6.close()
     await server6.stop()
     await asyncio.sleep(0.05)
+
+    section("(d) plage de débit — fenêtre 1920x1080 et cap qualité")
+    factory9 = FakeMediaFactory()
+    logs9: list[str] = []
+    server9 = SignalingServer(factory=factory9,
+                              cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                              identity=Identity.generate(), events=RecordingEvents(),
+                              log=logs9.append)
+    port9 = await server9.start()
+    server9.start_mirror({"deviceId": "dev-9", "phone_width": 1272,
+                          "phone_height": 2772, "image_quality": "auto",
+                          "main_window_bounds": {"width": 1920, "height": 1080}})
+    video9, audio9 = await _open_pair(server9, port9)
+    await video9.drain(0.1)
+    media9 = factory9.sessions[0]
+    check(media9.calls and media9.calls[0][0] == "set_bitrate_range"
+          and media9.calls[0][1:] == (500, 2000),
+          "fenêtre 1920x1080 + auto -> cible 720 -> plage 500..2000 (pas 10 000)",
+          str(media9.calls[:1]))
+    check(any("palier de la cible 720x1568" in line for line in logs9),
+          "log plage : palier de la cible (pas fenêtre brute)",
+          next((line for line in logs9 if "palier de la cible" in line), ""))
+    video9.close()
+    audio9.close()
+    await server9.stop()
+    await asyncio.sleep(0.05)
+
+    factory10 = FakeMediaFactory()
+    server10 = SignalingServer(factory=factory10,
+                               cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                               identity=Identity.generate(), events=RecordingEvents(),
+                               log=lambda message: None)
+    port10 = await server10.start()
+    server10.start_mirror({"deviceId": "dev-10", "phone_width": 1272,
+                           "phone_height": 2772, "image_quality": "1080",
+                           "main_window_bounds": {"width": 1920, "height": 1080}})
+    video10, audio10 = await _open_pair(server10, port10)
+    await video10.drain(0.1)
+    media10 = factory10.sessions[0]
+    check(server10.cfg.target_resolution() == (1080, 2354, False),
+          "fenêtre 1920x1080 + image_quality 1080 -> cible 1080x2354",
+          str(server10.cfg.target_resolution()))
+    check(media10.calls and media10.calls[0][1:] == (10000, 10000),
+          "cible 1080 -> plage du palier 1080p (cohérente avec la cible)",
+          str(media10.calls[:1]))
+    video10.close()
+    audio10.close()
+    await server10.stop()
+    await asyncio.sleep(0.05)
+
+    section("(d) reprise auto — escalade des délais et abandon après 3 tentatives")
+    restarts7: list[dict] = []
+    logs7: list[str] = []
+    factory7 = FakeMediaFactory()
+    server7 = SignalingServer(factory=factory7,
+                              cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                              identity=Identity.generate(), events=RecordingEvents(),
+                              log=logs7.append,
+                              on_restart=lambda params: restarts7.append(params) or True,
+                              restart_delays=(0.05, 0.1, 0.15))
+    port7 = await server7.start()
+    server7.start_mirror({"deviceId": "dev-7", "phone_width": 1272,
+                          "phone_height": 2772, "image_quality": "auto"})
+    video7, audio7 = await _open_pair(server7, port7)
+    factory7.sessions[0].fail("ICE en échec")
+    check(await _wait_until(lambda: len(restarts7) >= 1),
+          "reprise auto : tentative 1/3 déclenchée", str(len(restarts7)))
+    check(await _wait_until(lambda: len(restarts7) >= 2),
+          "reprise auto : tentative 2/3 déclenchée au délai suivant",
+          str(len(restarts7)))
+    check(await _wait_until(lambda: len(restarts7) >= 3),
+          "reprise auto : tentative 3/3 déclenchée", str(len(restarts7)))
+    check(await _wait_until(lambda: any("abandonnée" in line for line in logs7)),
+          "reprise auto : abandonnée après 3 tentatives",
+          next((line for line in logs7 if "abandonnée" in line), ""))
+    await asyncio.sleep(0.2)
+    check(len(restarts7) == 3, "exactement 3 tentatives (pas de boucle infinie)",
+          str(len(restarts7)))
+    video7.close()
+    audio7.close()
+    await server7.stop()
+    await asyncio.sleep(0.05)
+
+    section("(d) reprise auto — compteur conservé à la reconnexion, reset sur succès")
+    restarts8: list[dict] = []
+    logs8: list[str] = []
+    factory8 = FakeMediaFactory()
+    server8 = SignalingServer(factory=factory8,
+                              cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                              identity=Identity.generate(), events=RecordingEvents(),
+                              log=logs8.append,
+                              on_restart=lambda params: restarts8.append(params) or True,
+                              restart_delays=(0.15, 0.2))
+    port8 = await server8.start()
+    server8.start_mirror({"deviceId": "dev-8", "phone_width": 1272,
+                          "phone_height": 2772, "image_quality": "auto"})
+    video8, audio8 = await _open_pair(server8, port8)
+    factory8.sessions[0].fail("ICE en échec")
+    await asyncio.sleep(0.05)
+    video8.close()
+    audio8.close()
+    video8b, audio8b = await _open_pair(server8, port8)
+    await asyncio.sleep(0.25)
+    check(not restarts8,
+          "nouvelle session : l'essai en attente est annulé (pas de relance), "
+          "compteur conservé", str(restarts8))
+    media8 = factory8.sessions[2]
+    media8.fail("ICE en échec (2)")
+    check(await _wait_until(lambda: len(restarts8) >= 1),
+          "2e échec : reprise déclenchée", str(len(restarts8)))
+    check(any("tentative 2/2" in line for line in logs8),
+          "2e échec : tentative 2/2 (compteur conservé à travers la reconnexion)",
+          next((line for line in logs8 if "tentative 2/2" in line), ""))
+    video8b.close()
+    audio8b.close()
+    video8c, audio8c = await _open_pair(server8, port8)
+    media8c = factory8.sessions[4]
+    media8c.push_stats(frames=1)
+    await asyncio.sleep(0.05)
+    avant = len(logs8)
+    media8c.fail("ICE en échec (3)")
+    check(await _wait_until(
+        lambda: any("tentative 1/2" in line for line in logs8[avant:])),
+          "succès (1re trame) : compteur remis à zéro (retour tentative 1/2)",
+          " | ".join(line for line in logs8[avant:] if "reprise auto" in line))
+    video8c.close()
+    audio8c.close()
+    await server8.stop()
+    await asyncio.sleep(0.05)
+
+
+async def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.01)
+    return predicate()
 
 
 def cfg_fields_ok(cfg) -> bool:

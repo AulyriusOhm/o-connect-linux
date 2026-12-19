@@ -53,6 +53,7 @@ class TimeSyncServer:
         self._started = False
         self._lock = threading.Lock()
         self._last_log = 0.0
+        self._last_log_tcp = 0.0
         self._udp: Optional[socket.socket] = None
         self._tcp: Optional[socket.socket] = None
 
@@ -129,8 +130,8 @@ class TimeSyncServer:
                 if not data:
                     break
                 now = time.monotonic()
-                if now - self._last_log >= 5.0:
-                    self._last_log = now
+                if now - self._last_log_tcp >= 5.0:
+                    self._last_log_tcp = now
                     self.log(f"TIMESYNC TCP {peer} {data[:200]!r}")
                 try:
                     client.sendall(reply(data))

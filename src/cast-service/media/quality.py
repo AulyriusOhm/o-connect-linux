@@ -137,6 +137,11 @@ def window_width_cap(bounds) -> int:
     return TIER_WIDTH_CAPS[tier_for(bw, bh)]
 
 
+def tier_window_for_width(width: int) -> tuple[int, int]:
+    """Fenêtre 16/9 paysage du palier correspondant à une largeur portrait."""
+    return max(1, round(width * 16 / 9)), max(1, int(width))
+
+
 def max_cast_frame_rate_code(
     phone_max_fps: int,
     hardware_acceleration: bool,
