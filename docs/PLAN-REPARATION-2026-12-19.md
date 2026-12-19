@@ -93,3 +93,18 @@
 - Tél : CPH2791 brancé USB, série `DEMO000000000001` ; app `com.oplus.linker` (Connexion d'appareils / O+ Connect) à rouvrir sur le tél → page PC → Connecter.
 - Test à lancer en premier (lot A) : session active + `GST_DEBUG=webrtcbin:6,libnice:6` sur le cast-service, 3-4 min, puis analyser les bascules `ice-connection-state` / `failed`.
 - Tâches : Lots A..H enregistrés dans le todo de la session (statut pending).
+
+## 6. Avancement 19/12 (reprise 15:30)
+
+### Fait — Lot A, étape 1 : plus de bascules ICE (commit c9ec06f)
+- Cause mesurée : le téléphone 17.x annonce 5 candidats ICE (192.168.1.18 ×2, 172.30.193.167, 172.18.11.218, 127.0.0.1, + IPv6) ; le PC (controlling) testait toutes ces paires → timeouts et bascules `connected ↔ completed` (13-14 en 30 s).
+- Correctif : `sdp.is_useful_remote_candidate()` + filtre dans `GstMediaSession._add_remote_candidate` (IPv4 UDP host/srflx, même /24 que `CAST_SERVER_IP`/`DSP_LOCAL_IP`).
+- Mesure après correctif (session 15:51-15:54) : `ice_bascules = 3` au démarrage (checking→connected→completed) puis **plus aucune bascule** ; selftests 52/52 + 58/58 + média OK.
+- Découverte annexe : le téléphone coupe le Wi-Fi seul (`Wi-Fi is disabled` constaté à 15:49) → plus aucune QUERY SDP, `DeepPurple` « hors ligne » dans l'app ; réactivé par `adb shell svc wifi enable`.
+
+### Reste — la vidéo s'arrête ~60-70 s après la connexion (session 15:54)
+- 15:54:46 `onConnected` ; vidéo OK jusqu'à ~15:55:55 (734 frames), puis **plus aucun paquet vidéo** (les logs libnice ne montrent que des paquets ~40 o = audio) alors que l'ICE reste `completed` (aucun `failed`) et que l'audio continue (50 trames/s).
+- `GStreamer-CRITICAL gst_event_new_gap: assertion GST_CLOCK_TIME_IS_VALID (timestamp) failed` au moment de l'arrêt (à corriger, mais pas la cause).
+- Après fermeture du panneau O+ Connect (retour page PC) et swipes sur le tél : la vidéo ne reprend pas.
+- Piste suivante : côté tél (logcat app 17.x / ScreenRecord) voir si c'est l'app qui arrête la capture vidéo après ~60 s d'écran immobile ou quand on quitte l'onglet Multi-Screen Connect ; sinon vérifier le pipeline vidéo (gap/rtpjitterbuffer) après reprise.
+- Logs utiles : `/tmp/oc-lan/cast-service.log` (à `NICE_DEBUG=all G_MESSAGES_DEBUG=all` pour libnice — très volumineux, ~2 Mo/s, ne pas laisser tourner).
