@@ -15,7 +15,7 @@
 #   OC_LAN_DEVICE_TYPE=6            deviceType annoncé (DT: 6 = SYNERGY_PC, valeur du legacy validé)
 #   OC_LAN_GST=1                    source scripts/oc_gst_env.sh (GstWebRTC/GstSdp locaux) ; 0 pour ne pas le faire
 #   OC_LAN_DURATION=0               durée totale en secondes (0 = jusqu'à SIGINT/--stop)
-#   HARNESS_EXIT_MS=180000          durée d'un run Electron (la boucle de relance reprend après) ; 0 = UI sans limite
+#   HARNESS_EXIT_MS=0                durée d'un run Electron (0 = UI sans limite, défaut ; la boucle relance si >0)
 #   OC_LAN_LOOP=1                   relance l'UI officielle quand elle sort (1) ; sinon un seul run
 #   WFD_SINK_EMBED=1                miroir 14.x dans un conteneur X11 calé sur l'app (0=fenêtre autonome)
 #   WFD_SINK_EMBED_TITLE='O+ Connect' titre exact de la fenêtre app suivie
@@ -57,7 +57,7 @@ HOST_IP="${OC_LAN_HOST_IP:-192.168.42.1}"
 PHONE_IP="${OC_LAN_PHONE_IP:-192.168.42.10}"
 LOG_DIR="${OC_LAN_LOG_DIR:-/tmp/oc-lan}"
 DURATION="${OC_LAN_DURATION:-0}"
-EXIT_MS="${HARNESS_EXIT_MS:-180000}"
+EXIT_MS="${HARNESS_EXIT_MS:-0}"
 LOOP="${OC_LAN_LOOP:-1}"
 ANNOUNCE_INTERVAL="${OC_LAN_ANNOUNCE_INTERVAL:-10}"
 
@@ -144,6 +144,7 @@ stop_all() {
   stop_pidfile "$LOG_DIR/cast-service.pid"
   stop_pidfile "$LOG_DIR/dsp-service.pid"
   stop_pidfile "$LOG_DIR/rc-service.pid"
+  stop_pidfile "$LOG_DIR/auto-accept.pid"
   kill_worktree_services
   rm -f "$LOG_DIR/run-lan.pid"
 }
@@ -411,6 +412,14 @@ if ! wait_file "$RC_IPC_SOCKET" 20 || ! wait_file "$RCUI_IPC_SOCKET" 20 \
   exit 1
 fi
 say "rc-service prêt : IPC $RC_IPC_SOCKET + $RCUI_IPC_SOCKET, événements $RC_EVENT_SOCKET + $RCUI_EVENT_SOCKET (dry_run=${RC_DRY_RUN:-0})"
+
+# --- 4ter. auto-accept : /accept_connection sur chaque onConnectRequested -----------
+if [ "${OC_LAN_AUTO_ACCEPT:-1}" = 1 ] && [ -f "$ROOT/scripts/auto-accept.py" ]; then
+  printf '===== %s auto-accept =====\n' "$(date -Is)" >> "$LOG_DIR/auto-accept.log"
+  ( exec python3 -u "$ROOT/scripts/auto-accept.py" ) >> "$LOG_DIR/auto-accept.log" 2>&1 &
+  echo $! > "$LOG_DIR/auto-accept.pid"
+  say "auto-accept prêt (pid $(cat "$LOG_DIR/auto-accept.pid")) : onConnectRequested -> /accept_connection"
+fi
 
 START_TS=$(date +%s)
 elapsed() { echo $(( $(date +%s) - START_TS )); }

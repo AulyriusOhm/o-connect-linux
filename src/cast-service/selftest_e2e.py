@@ -792,10 +792,10 @@ async def run(args) -> int:
             pass
         check(bool(phone.set_parameters)
               and phone.set_parameters[0] == {
-                  "COMMAND": "SET_PARAMETER", "width": 1272, "height": 2772,
+                  "COMMAND": "SET_PARAMETER", "width": 720, "height": 1568,
                   "fps": DEFAULT_FPS, "rotatesWithContent": True,
                   "foldRotatesWithContent": False},
-              f"SET_PARAMETER 1272x2772@{DEFAULT_FPS} reçu du PC (customBroadcast chiffré)",
+              f"SET_PARAMETER 720x1568@{DEFAULT_FPS} reçu du PC (customBroadcast chiffré)",
               json.dumps(phone.set_parameters[:1]))
 
         section("(e) réponses du téléphone -> décodage H265 + OPUS -> onCastSuccess")

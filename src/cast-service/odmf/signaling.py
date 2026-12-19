@@ -42,6 +42,10 @@ STATS_LOG_SECS = 5.0           # période du journal MEDIA STATS hors consult
 PLAIN_CMDS = frozenset({"OdmfAuthRequest", "OdmfAuthResponse", "AuthSuccess", "AuthFail",
                         "PairRequest", "PairSuccess", "ping", "pong", "server_overload"})
 
+# Plafond de largeur demandée au téléphone par `image_quality` (§4.4). `auto` et
+# `720` restent sur le palier 720p- que la plage 500..2000 kbps tient en réel.
+IMAGE_QUALITY_MAX_WIDTH = {"auto": 720, "720": 720, "1080": 1080, "1440": 1440}
+
 
 def is_audio_bus(bus_id: str) -> bool:
     """Bus audio = `createTransportBus` (id `%013d`) ; le bus vidéo est
@@ -66,10 +70,10 @@ class ControlConfig:
     sink_version: str = ""
     width: int = 0                         # cible de `SET_PARAMETER` (§4.2), issue de /start_mirror
     height: int = 0
-    fallback_width: int = 1272             # repli quand /start_mirror n'est pas arrivé
-    fallback_height: int = 2772
+    fallback_width: int = 720              # repli quand /start_mirror n'est pas arrivé
+    fallback_height: int = 1568
     force_video_only: Optional[bool] = None
-    fps: int = 60                          # §4.7 : plafond GetMaxCastFrameRate, repli 60
+    fps: int = 30                          # §4.7 : plafond GetMaxCastFrameRate, repli 30
     rotates_with_content: bool = True      # §4.2 : clés prouvées, valeurs non prouvées
     fold_rotates_with_content: bool = False
     image_quality: str = "auto"            # §4.4 : "auto" | "720" | "1080" | "1440"
@@ -95,12 +99,24 @@ class ControlConfig:
     server_ip: str = ""                     # IP annoncée au téléphone ; vide = déduite du pair
 
     def target_resolution(self) -> tuple[int, int, bool]:
-        """(largeur, hauteur, repli?) : cible de /start_mirror sinon résolution de repli."""
+        """(largeur, hauteur, repli?) : cible de /start_mirror sinon résolution de repli.
+
+        `image_quality` plafonne la largeur demandée au téléphone : `auto` et
+        `720` -> 720 (palier 720p- que la plage 500..2000 kbps tient en réel :
+        1272x2772@60 faisait encoder ~5,6 Mbps et figeait le miroir), `1080` ->
+        1080, `1440` -> 1440. La hauteur suit le ratio de la cible.
+        """
         if self.width > 0 and self.height > 0:
+            width, height, fallback = self.width, self.height, False
+        elif self.fallback_width > 0 and self.fallback_height > 0:
+            width, height, fallback = self.fallback_width, self.fallback_height, True
+        else:
             return self.width, self.height, False
-        if self.fallback_width > 0 and self.fallback_height > 0:
-            return self.fallback_width, self.fallback_height, True
-        return self.width, self.height, False
+        plafond = IMAGE_QUALITY_MAX_WIDTH.get(str(self.image_quality), 720)
+        if plafond and width > plafond:
+            height = max(2, (round(height * plafond / width)) & ~1)
+            width = plafond
+        return width, height, fallback
 
     def wants_video_only(self) -> bool:
         """Offre sans `m=audio` : défaut (tél 17.x refuse `m=audio`), Extended Display,

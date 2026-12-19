@@ -1575,8 +1575,6 @@ class DspEngine:
             return
         if self._kms_rearm is not None and not self._kms_rearm.done():
             return
-        if self._kms_rearm_tries >= 5:
-            return
         self._kms_rearm_tries += 1
         self._kms_rearm = asyncio.ensure_future(self._kms_rearm_cast(delay))
 
@@ -1593,7 +1591,7 @@ class DspEngine:
             except (OSError, kms.KmsCryptoError) as exc:
                 session.log(f"KMS ré-armement échoué : {exc!r}")
         if sessions and not self._kms.connected("cast"):
-            self._schedule_kms_rearm(5.0)
+            self._schedule_kms_rearm(min(10.0, delay * 2.0) if delay >= 5.0 else 5.0)
 
     def _send_kms_pointer(self, session: epi.EpiSession) -> None:
         pointer_port = self._kms.pointer_port

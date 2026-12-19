@@ -305,7 +305,7 @@ async def check_signaling() -> None:
                      and commands.name(commands.parse(body["data"]["msg"])) == "SET_PARAMETER"]
     check(bool(set_parameter), "SET_PARAMETER envoyé après PairSuccess (§4.2)")
     first = set_parameter[0]
-    check(first == {"COMMAND": "SET_PARAMETER", "width": 1272, "height": 2772,
+    check(first == {"COMMAND": "SET_PARAMETER", "width": 720, "height": 1568,
                     "fps": 60, "rotatesWithContent": True,
                     "foldRotatesWithContent": False},
           "corps SET_PARAMETER exact", json.dumps(first))
@@ -379,9 +379,9 @@ async def check_signaling() -> None:
     await server.stop()
     await asyncio.sleep(0.05)
 
-    # Sans /start_mirror : la résolution de repli 1272x2772 (B6) sert de cible, donc
-    # SET_PARAMETER valide + plage 2K dans le SDP ; aucun 0x0.
-    section("(c) sans /start_mirror — repli 1272x2772 (B6) + MEDIA STATS au consult")
+    # Sans /start_mirror : la résolution de repli 720x1568 (B6) sert de cible, donc
+    # SET_PARAMETER valide + plage 720p- dans le SDP ; aucun 0x0.
+    section("(c) sans /start_mirror — repli 720x1568 (B6) + MEDIA STATS au consult")
     factory2 = FakeMediaFactory()
     logs2: list[str] = []
     server2 = SignalingServer(factory=factory2,
@@ -402,9 +402,9 @@ async def check_signaling() -> None:
                   for _, body in video2.transcript
                   if body.get("cmd") == "customBroadcast"]
     targets = [b for b in broadcasts if commands.name(b) == "SET_PARAMETER"]
-    check(bool(targets) and all(b.get("width") == 1272 and b.get("height") == 2772
+    check(bool(targets) and all(b.get("width") == 720 and b.get("height") == 1568
                                 for b in targets),
-          "sans /start_mirror : SET_PARAMETER 1272x2772 (repli), jamais 0x0",
+          "sans /start_mirror : SET_PARAMETER 720x1568 (repli), jamais 0x0",
           str(targets[:1]))
     media2 = factory2.sessions[0]
     media2_calls = [call[0] for call in media2.calls]
