@@ -245,10 +245,13 @@ sockets `$PWD` isolés) :
   `webRequest` (`NET block cloud host=… via=webRequest`). Jamais les IP LAN/localhost/sockets Unix.
   Au boot, `pc-connect-gl.allawntech.com /v2/region` est bien bloqué sans erreur.
 - **Tray** : menu `Ouvrir O+ Connect` / séparateur / **`Mettre à jour O+ Connect`** / séparateur /
-  `Quitter O+ Connect` ; `runUpdate()` résout `OC_UPDATE_BIN`, `/usr/bin/oconnect-update`, puis
-  `bin/oconnect-update` du dépôt (exécutable requis) et lance `spawn(bin, ['install'],
-  {detached:true, stdio:'ignore'}).unref()` (log `UPDATE spawn <bin> install`, sinon
+  `Quitter O+ Connect` ; `runUpdate()` résout `OC_UPDATE_BIN`, `/usr/bin/oconnect-update`,
+  puis `bin/oconnect-update` (installation `/opt/oconnect`) ou `scripts/oconnect-update`
+  (dépôt dev), exécutable requis, et lance `spawn(bin, ['install'], {detached:true,
+  stdio:'ignore'}).unref()` avec écouteur `error` (log `UPDATE spawn <bin> install`, sinon
   `UPDATE binaire absent (oconnect-update)`). Hook de test `OC_TEST_UPDATE_MS`.
+- **Captures** : `SHOTS` = `OC_SHOTS_DIR` ou `shots/` à côté de `HARNESS_LOG` (écrit dans le
+  dossier de logs XDG en paquet, pas sous `/opt/oconnect/harness/logs` en lecture seule).
 - **Sans stubs** : `STUBS` retiré de `harness-main.js` (shims uniquement, cf. §5) ; lancement
   `dsp-service` réel uniquement, sinon `DSP SERVICE MANQUANT (...)` sans spawn.
 - **Tests** : `bash harness/ui-cleanup-selftest.sh` → `SELF-CHECK UI CLEANUP OK (22 vérifications)`

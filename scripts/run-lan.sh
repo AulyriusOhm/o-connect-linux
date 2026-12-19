@@ -356,7 +356,23 @@ say "env : DSP_LOCAL_IP=$DSP_LOCAL_IP DSP_DEVICE_TYPE=$DSP_DEVICE_TYPE DSP_ANNOU
 if [ "${OC_LAN_GST:-1}" = 1 ] && [ -f "$ROOT/scripts/oc_gst_env.sh" ]; then
   # shellcheck disable=SC1091
   source "$ROOT/scripts/oc_gst_env.sh"
-  say "env GStreamer : GstWebRTC=$([ -f "${GI_TYPELIB_PATH%%:*}/GstWebRTC-1.0.typelib" ] && echo ok || echo ABSENT) plugins=${GST_PLUGIN_PATH:-}"
+  _oc_typ="${GI_TYPELIB_PATH:-}"
+  _oc_gst_ok=ABSENT
+  _oc_multi="${OC_GST_MULTIARCH:-$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || gcc -dumpmachine 2>/dev/null || echo x86_64-linux-gnu)}"
+  _oc_var_ifs="$IFS"
+  if [ -n "$_oc_typ" ]; then
+    IFS=':'
+    for _oc_d in $_oc_typ; do
+      [ -f "$_oc_d/GstWebRTC-1.0.typelib" ] && _oc_gst_ok=ok
+    done
+    IFS="$_oc_var_ifs"
+  else
+    for _oc_d in "/usr/lib/$_oc_multi/girepository-1.0" /usr/lib64/girepository-1.0 /usr/lib/girepository-1.0; do
+      [ -f "$_oc_d/GstWebRTC-1.0.typelib" ] && _oc_gst_ok=ok
+    done
+  fi
+  say "env GStreamer : GstWebRTC=$_oc_gst_ok plugins=${GST_PLUGIN_PATH:-}"
+  unset _oc_typ _oc_gst_ok _oc_multi _oc_var_ifs _oc_d
 fi
 
 # --- 2. nettoyage des reliquats ---------------------------------------------
@@ -463,7 +479,10 @@ if [ "$MODE" = stack ]; then
 fi
 
 # --- 5. UI officielle 16.0.33 sous harnais Electron -------------------------
-cp -p "$ROOT/harness/harness-main.js" "$ROOT/harness/app/resources/app/harness-main.js"
+if [ -f "$ROOT/harness/harness-main.js" ] && ! cmp -s "$ROOT/harness/harness-main.js" "$ROOT/harness/app/resources/app/harness-main.js" 2>/dev/null; then
+  cp -p "$ROOT/harness/harness-main.js" "$ROOT/harness/app/resources/app/harness-main.js" 2>/dev/null \
+    || say "AVERTISSEMENT : harness-main.js non copiable (installation en lecture seule ?)"
+fi
 # phoneCast.exe est généré par harness/reset.sh : il prend le verrou $CAST_OWNER_LOCK (ou
 # réutilise le socket du propriétaire existant) et journalise stdout/stderr dans OC_CAST_LOG.
 [ -x "$ROOT/harness/app/app_process/cast_service/phoneCast.exe" ] || { say "manquant : phoneCast.exe (lancer harness/reset.sh)"; exit 1; }

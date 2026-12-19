@@ -364,7 +364,7 @@ net.connect = function (...args) {
 };
 
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain } = require('electron');
-const SHOTS = path.join(HARNESS_ROOT, 'logs', 'shots');
+const SHOTS = process.env.OC_SHOTS_DIR || (process.env.HARNESS_LOG ? path.join(path.dirname(process.env.HARNESS_LOG), 'shots') : path.join(HARNESS_ROOT, 'logs', 'shots'));
 
 const TRAY_ENABLED = process.env.OC_TRAY !== '0';
 const QUIT_MARKER = process.env.OC_QUIT_MARKER || '';
@@ -543,7 +543,7 @@ function uiCleanupInPage() {
   const NOTE_RE = /^(NOTE|NOTE_LOGIN|NOTE_STICKY|Remarques|Notes|Griffonnez rapidement|Synchroniser les notes)/i;
   const NOTE_TEXT_RE = /^(Remarques|Notes|Griffonnez rapidement.*|Synchroniser les notes)$/i;
   const ACCOUNT_TEXT = /^(Se connecter|Se connecter au Compte HeyTap|Compte actuel|Se déconnecter|Se déconnecter de votre compte\s*\?|Se déconnecter de votre compte\u00a0\?)$/i;
-  const MAJ_TEXT = /^(Mettre à jour|Nouvelle|Installer la nouvelle version)$/i;
+  const MAJ_TEXT = /^(Mettre à jour|Nouvelle version|Installer la nouvelle version)$/i;
   const FEEDBACK_TEXT = /^(Aide|Aide et retours d.expérience|Aide et commentaires|Envoyer des commentaires|Feedback|Commentaires|Help)$/i;
   const PRIVACY_TEXT = /(confidentialit|privacy|user agreement|contrat d.utilisation|accord d.utilisation)/i;
   function markForText(el, cat, containerSel) {
@@ -836,6 +836,7 @@ function runUpdate() {
     process.env.OC_UPDATE_BIN,
     '/usr/bin/oconnect-update',
     path.join(REPO, 'bin', 'oconnect-update'),
+    path.join(REPO, 'scripts', 'oconnect-update'),
   ].filter(Boolean);
   let bin = null;
   for (const c of candidates) {
@@ -853,6 +854,7 @@ function runUpdate() {
   }
   try {
     const child = rawSpawn(bin, ['install'], { detached: true, stdio: 'ignore' });
+    child.on('error', (e) => log('UPDATE erreur spawn ' + bin + ': ' + (e && e.message ? e.message : String(e))));
     child.unref?.();
     log('UPDATE spawn ' + bin + ' install');
     return true;

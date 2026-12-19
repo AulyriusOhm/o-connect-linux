@@ -147,7 +147,13 @@ for dep in 'python3 (>= 3.10)' 'python3-gi' 'python3-cryptography' 'gir1.2-gstre
 done
 
 dpkg-deb -c "$DEB" > "$TMP/deb-list.txt" 2>&1
-deb_has() { grep -qF -- "$1" "$TMP/deb-list.txt"; }
+deb_has() {
+  awk -v want="$1" '{
+    p = $6
+    if ($7 == "->") p = p " " $7 " " $8
+    if (p == want) found = 1
+  } END { exit(found ? 0 : 1) }' "$TMP/deb-list.txt"
+}
 while IFS= read -r path; do
   [ -n "$path" ] || continue
   if deb_has "./$path"; then ok "deb chemin $path"; else ko "deb chemin $path"; fi
@@ -178,10 +184,10 @@ usr/lib/systemd/user/oconnect-update.service
 usr/lib/systemd/user/oconnect-update.timer
 etc/oconnect/update.conf
 EOF
-if grep -qE 'selftest[^/]*\.py|__pycache__|\.pyc' "$TMP/deb-list.txt"; then
-  ko "deb sans selftest*.py/__pycache__/*.pyc"
+if grep -qE 'selftest[^/]*\.(py|js)|__pycache__|\.pyc' "$TMP/deb-list.txt"; then
+  ko "deb sans selftest*.py/selftest*.js/__pycache__/*.pyc"
 else
-  ok "deb sans selftest*.py/__pycache__/*.pyc"
+  ok "deb sans selftest*.py/selftest*.js/__pycache__/*.pyc"
 fi
 
 echo "== 3. paquet RPM : métadonnées et contenu =="
@@ -213,10 +219,10 @@ done <<'EOF'
 /usr/lib/systemd/user/oconnect-update.timer
 /etc/oconnect/update.conf
 EOF
-if grep -qE 'selftest[^/]*\.py|__pycache__|\.pyc' "$TMP/rpm-list.txt"; then
-  ko "rpm sans selftest*.py/__pycache__/*.pyc"
+if grep -qE 'selftest[^/]*\.(py|js)|__pycache__|\.pyc' "$TMP/rpm-list.txt"; then
+  ko "rpm sans selftest*.py/selftest*.js/__pycache__/*.pyc"
 else
-  ok "rpm sans selftest*.py/__pycache__/*.pyc"
+  ok "rpm sans selftest*.py/selftest*.js/__pycache__/*.pyc"
 fi
 
 echo "== 4. extraction du .deb et lanceur depuis le staging =="
@@ -262,6 +268,14 @@ else
   "$STAGE/opt/oconnect/bin/oconnect-update" --help >/dev/null 2>&1
   rc=$?
   [ "$rc" = 0 ] && ok "bin/oconnect-update --help code 0" || ko "bin/oconnect-update --help code 0 (rc=$rc)"
+  printf 'UPDATE_URL=\n' > "$TMP/empty-update.conf"
+  out=$(env HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_HOME/.config" XDG_STATE_HOME="$ISO_HOME/.local/state" \
+        OC_UPDATE_CONFIG="$TMP/empty-update.conf" OC_UPDATE_STATE_DIR="$TMP/update-state" \
+        "$STAGE/opt/oconnect/bin/oconnect" --update 2>&1)
+  rc=$?
+  [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'non configur' \
+    && ok "oconnect --update sans argument -> install (non configuré, rc 0)" \
+    || ko "oconnect --update sans argument (rc=$rc, sortie=$out)"
 fi
 
 if [ -f "$STAGE/usr/share/applications/oconnect.desktop" ]; then
@@ -293,8 +307,8 @@ grep -q '^ExecStart=/usr/bin/oconnect-update check --quiet$' "$STAGE/usr/lib/sys
   && ok "unité service oconnect-update" || ko "unité service oconnect-update"
 grep -q '^OnBootSec=2min$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
   && grep -q '^OnUnitActiveSec=24h$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
-  && grep -q '^Persistent=true$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
   && grep -q '^WantedBy=timers.target$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
+  && ! grep -q '^Persistent=' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
   && ok "unité timer oconnect-update" || ko "unité timer oconnect-update"
 
 grep -q '^UPDATE_URL=https://git.lanro.eu/Roman/o-connect/releases/download/latest/update.json$' "$STAGE/etc/oconnect/update.conf" \

@@ -11,10 +11,12 @@ Python 3 stdlib uniquement. Voir docs/MISE-A-JOUR.md.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import http.client
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -383,6 +385,8 @@ def resolve_url(base, ref):
     if not ref:
         raise UpdateError("URL de paquet vide dans le manifeste")
     ref_scheme = source_scheme(ref)
+    if ref_scheme == "file" and is_http_url(base):
+        raise UpdateError("URL de paquet file:// refusée depuis un manifeste http(s)")
     if ref_scheme in ("http", "https", "file"):
         return ref
     if ref_scheme:
@@ -509,6 +513,9 @@ def validate_manifest(data, distro):
         raise UpdateError(f"manifeste invalide : paquet '{package_key}' sans 'url'")
     if not isinstance(sha256, str) or not sha256.strip():
         raise UpdateError(f"manifeste invalide : paquet '{package_key}' sans 'sha256'")
+    sha256_clean = sha256.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256_clean):
+        raise UpdateError(f"manifeste invalide : paquet '{package_key}' avec 'sha256' incorrect")
     size = pkg.get("size")
     if size is not None and (
         isinstance(size, bool) or not isinstance(size, int) or size < 0
@@ -526,7 +533,7 @@ def validate_manifest(data, distro):
             "distro": distro,
             "format": package_key,
             "url": url.strip(),
-            "sha256": sha256.strip().lower(),
+            "sha256": sha256_clean,
             "size": size,
         },
     }
@@ -804,6 +811,45 @@ def cmd_install(cfg, logger):
     return 0
 
 
+def acquire_lock(cfg, logger):
+    try:
+        os.makedirs(cfg["state_dir"], exist_ok=True)
+        path = os.path.join(cfg["state_dir"], "update.lock")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise UpdateError(
+            f"impossible de créer le verrou dans {cfg['state_dir']} : {exc.strerror or exc}"
+        )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError as exc:
+        os.close(fd)
+        raise UpdateError(f"verrou impossible : {exc.strerror or exc}")
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(fd)
+    except OSError:
+        pass
+    return fd
+
+
+def release_lock(fd):
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def _read_state(cfg):
     path = os.path.join(cfg["state_dir"], "update-state.json")
     try:
@@ -889,6 +935,22 @@ def main(argv=None):
         print(f"Erreur : {exc}", file=sys.stderr)
         return 1
     logger = Logger(os.path.join(cfg["state_dir"], "update.log"), cfg["token"])
+    lock_fd = None
+    if args.command in ("check", "install"):
+        try:
+            lock_fd = acquire_lock(cfg, logger)
+        except UpdateError as exc:
+            message = logger.redact(str(exc))
+            logger.error(f"{args.command} : {message}")
+            print(f"Erreur : {message}", file=sys.stderr)
+            return 1
+        if lock_fd is None:
+            message = "une autre vérification ou installation est en cours"
+            logger.info(f"{args.command} : {message} (verrou tenu)")
+            if args.command == "install":
+                print(f"Erreur : {message}", file=sys.stderr)
+                return 1
+            return 0
     try:
         if args.command == "check":
             return cmd_check(cfg, logger, quiet=bool(args.quiet))
@@ -905,6 +967,8 @@ def main(argv=None):
         logger.error(f"{args.command} : interrompu")
         print("Interrompu.", file=sys.stderr)
         return 1
+    finally:
+        release_lock(lock_fd)
     return 2
 
 

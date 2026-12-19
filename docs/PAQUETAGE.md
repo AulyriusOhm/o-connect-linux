@@ -14,7 +14,11 @@ unités systemd utilisateur et la configuration de mise à jour.
 - `harness/app` construit : `bash harness/reset.sh` (copie de l'application
   officielle 16.0.33 + patches + `phoneCast.exe`).
 - `official/asar` présent (extraction locale de l'application officielle,
-  gitignorée) pour `harness/patches/verify.js`.
+  gitignorée) pour `harness/patches/verify.js` ; `harness/reset.sh` attend aussi
+  l'extraction Windows sous Wine pour les assets (`WINE_APP`, chemin par défaut
+  `/home/user/.wine/drive_c/Program Files/O+Connect`, et `OFFICIAL_SRC`
+  `/home/user/.../official/asar`) : adapter ces chemins ou fournir
+  `official/asar` + `harness/app/resources/assets` si l'environnement diffère.
 - `scripts/oconnect-update` (script Python du gestionnaire de mises à jour,
   exécutable).
 - `dpkg-deb` (paquet DEB), `rpmbuild` (paquet RPM), `python3` (icône + manifeste).
@@ -199,6 +203,7 @@ oconnect status|--status     pids, ports, identité ODMF, dernières lignes des 
 oconnect show|--show         réaffiche la fenêtre vivante
 oconnect logs|--logs         chemins et fin des logs (lecture seule)
 oconnect update|--update [args]  lance /opt/oconnect/bin/oconnect-update
+                             (sans argument = install ; vérifie puis installe)
 oconnect version|--version   affiche « O+ Connect Linux 16.0.33-1 »
 oconnect help|--help|-h      aide
 ```
@@ -230,7 +235,10 @@ OC_LAN_PHONE_IP=192.168.42.10
 En mode installé, `scripts/oc_gst_env.sh` voit `OC_GST_SYSTEM=1` et ne lance
 jamais `tools/oc_gst_bootstrap.sh` ni ne force de préfixe local : les typelibs
 GI et plugins GStreamer viennent des paquets système (même chemin qu'en dev,
-où `OC_GST_SYSTEM` est absent).
+où `OC_GST_SYSTEM` est absent). Dans le paquet, ne pas passer
+`OC_GST_SYSTEM=0` : `tools/oc_gst_bootstrap.sh` n'est pas livré et le préfixe
+local n'existe pas ; le mode développement (`OC_GST_SYSTEM` absent) garde le
+bootstrap local.
 
 ## Tests
 

@@ -92,6 +92,7 @@ chmod 0755 "$STAGE/electron/electron" "$STAGE/electron/chrome-sandbox" "$STAGE/e
 
 install -m 644 harness/harness-main.js "$STAGE/harness/harness-main.js"
 cp -a harness/shims/. "$STAGE/harness/shims/"
+find "$STAGE/harness/shims" -type f -name 'selftest*.js' -delete
 cp -a harness/app/. "$STAGE/harness/app/"
 find "$STAGE/harness/app" -type d -name logs -prune -exec rm -rf {} +
 find "$STAGE/harness/app" -type f -name '*.log' -delete

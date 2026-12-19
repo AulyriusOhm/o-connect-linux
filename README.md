@@ -51,8 +51,8 @@ $ oconnect --update       # met à jour les paquets si une version est disponibl
 $ oconnect --version
 ```
 
-- Tray : menu **Ouvrir** / **Quitter**. Fermer la fenêtre laisse l'application tourner en arrière-plan ;
-  **Quitter** arrête proprement la pile.
+- Tray : menu **Ouvrir O+ Connect** / **Mettre à jour O+ Connect** / **Quitter O+ Connect**.
+  Fermer la fenêtre laisse l'application tourner en arrière-plan ; **Quitter** arrête proprement la pile.
 - Réglages via `~/.config/oconnect/env` : `OC_LAN_PHONE_IP`, `OC_LAN_HOST_IP`, `OC_LAN_LOG_DIR`,
   `OC_TRAY=0`, `OC_NATIVE_FRAME=0`, etc. (voir `scripts/run-lan.sh` pour la liste complète).
 
@@ -87,6 +87,7 @@ $ source scripts/oc_gst_env.sh && python3 src/cast-service/odmf/selftest.py   # 
 $ source scripts/oc_gst_env.sh && python3 src/cast-service/ipc/selftest.py    # castipc
 $ bash tools/phone-usb/selftest.sh            # outils téléphone (adb/uiautomator)
 
+$ python3 scripts/selftest-update.py          # gestionnaire de mises à jour (289 vérifications)
 $ bash packaging/build.sh                     # construit dist/*.deb et dist/*.rpm
 $ bash packaging/selftest.sh                  # vérifie la structure des paquets
 ```
@@ -101,7 +102,7 @@ Validation sur téléphone branché : `tools/real-smoke.sh` (voir `docs/VALIDATI
 |---|---|
 | `src/` | services Python (`dsp-service`, `cast-service`, `rc-service`) |
 | `harness/` | harnais Electron (`harness-main.js`, patchs, `reset.sh`, selftests) et shim `neon-bridge` |
-| `scripts/` | lancement de la pile (`run-lan.sh`, `auto-accept.py`, `oc_gst_env.sh`) |
+| `scripts/` | lancement de la pile (`run-lan.sh`, `auto-accept.py`, `oc_gst_env.sh`), mise à jour (`oconnect-update`, `selftest-update.py`) |
 | `packaging/` | paquetage DEB/RPM (`build.sh`, `selftest.sh`, `publish-gitea.sh`), lanceur `oconnect`, unités systemd `oconnect-update`, `update.conf` |
 | `tools/` | outils téléphone (`phone-usb/`), bootstrap GStreamer, smoke test réel |
 | `docs/` | architecture, contrats, matrice 1:1, paquetage, mises à jour, rapports |

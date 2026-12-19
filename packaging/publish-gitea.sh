@@ -74,7 +74,7 @@ PY
 
 files=()
 shopt -s nullglob
-for pattern in "update.json" "oconnect_*.deb" "oconnect-*.rpm" "SHA256SUMS"; do
+for pattern in "oconnect_*.deb" "oconnect-*.rpm" "SHA256SUMS" "update.json"; do
   matches=( "${DIST_DIR}"/$pattern )
   for f in "${matches[@]}"; do
     files+=( "$f" )
@@ -100,27 +100,42 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 [ -n "$GITEA_TOKEN" ] || die "GITEA_TOKEN requis (ou utiliser --dry-run)"
+case "$GITEA_TOKEN" in
+  *$'\n'*|*'"'*|*\\*) die "GITEA_TOKEN contient des caractères interdits" ;;
+esac
 command -v curl >/dev/null 2>&1 || die "curl introuvable"
 TMP_DIR="$(mktemp -d)"
+CURL_CFG="${TMP_DIR}/curl.cfg"
+( umask 077; printf 'header = "Authorization: token %s"\nheader = "Accept: application/json"\n' "$GITEA_TOKEN" > "$CURL_CFG" )
+chmod 600 "$CURL_CFG"
 
 api() {
   local method="$1"
   local path="$2"
   shift 2
-  curl --silent --show-error --max-time 60 \
+  curl --silent --show-error --max-time "${API_MAX_TIME:-60}" \
+    --config "$CURL_CFG" \
     --request "$method" \
-    --header "Authorization: token ${GITEA_TOKEN}" \
-    --header "Accept: application/json" \
+    "$@" "${API}${path}"
+}
+
+api_upload() {
+  local path="$1"
+  shift
+  curl --silent --show-error --connect-timeout 20 --max-time "${UPLOAD_MAX_TIME:-1800}" \
+    --config "$CURL_CFG" \
+    --request POST \
     "$@" "${API}${path}"
 }
 
 snippet() {
   local file="$1"
   if [ -s "$file" ]; then
-    python3 - "$file" "$GITEA_TOKEN" <<'PY' 2>/dev/null || true
+    OC_TOKEN="$GITEA_TOKEN" python3 - "$file" <<'PY' 2>/dev/null || true
+import os
 import sys
 
-token = sys.argv[2]
+token = os.environ.get("OC_TOKEN", "")
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read(300)
 if token:
     text = text.replace(token, "***")
@@ -251,7 +266,7 @@ for f in "${files[@]}"; do
   enc_name="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$name")"
   upload_file="${TMP_DIR}/upload.json"
   log "envoi de ${f} → ${name}"
-  up_code="$(api POST "/releases/${release_id}/assets?name=${enc_name}" \
+  up_code="$(api_upload "/releases/${release_id}/assets?name=${enc_name}" \
     --header "Expect:" \
     --form "attachment=@${f}" \
     --output "$upload_file" --write-out '%{http_code}' || true)"

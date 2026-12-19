@@ -4,7 +4,6 @@ Description=Vérification périodique des mises à jour O+ Connect
 [Timer]
 OnBootSec=2min
 OnUnitActiveSec=24h
-Persistent=true
 
 [Install]
 WantedBy=timers.target

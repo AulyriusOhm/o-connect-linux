@@ -54,7 +54,8 @@ kill_leftovers
 sleep 1
 rm -f "$DSP_IPC_SOCKET" "$DSP_EVENT_SOCKET" "$CAST_IPC_SOCKET" "$CAST_EVENT_SOCKET"
 mkdir -p harness/logs
-cp -p harness/harness-main.js harness/app/resources/app/harness-main.js
+cmp -s harness/harness-main.js harness/app/resources/app/harness-main.js \
+  || cp -p harness/harness-main.js harness/app/resources/app/harness-main.js
 
 HARNESS_LOG="$PWD/$INT" HARNESS_EXIT_MS="$EXIT_MS" \
   timeout "$HARD" "$ELECTRON" ${HARNESS_ELECTRON_ARGS:---no-sandbox} harness/app/resources/app "$@" > "$OUT" 2>&1

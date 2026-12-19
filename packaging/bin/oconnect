@@ -47,7 +47,8 @@ Commandes (formes avec ou sans --) :
   help             Affiche cette aide
 
 Configuration : /etc/oconnect/env puis ~/.config/oconnect/env (KEY=VALUE exportés).
-Variables utiles : OC_LAN_HOST_IP, OC_LAN_PHONE_IP, OC_LAN_LOG_DIR, UPDATE_URL, UPDATE_TOKEN.
+Variables utiles : OC_LAN_HOST_IP, OC_LAN_PHONE_IP, OC_LAN_LOG_DIR.
+Mises à jour : /etc/oconnect/update.conf, ~/.config/oconnect/update.conf ou OC_UPDATE_*.
 EOF
 }
 
@@ -88,6 +89,7 @@ case "$cmd" in
     ;;
   update)
     shift
+    [ "$#" -gt 0 ] || set -- install
     exec "$ROOT/bin/oconnect-update" "$@"
     ;;
   version)

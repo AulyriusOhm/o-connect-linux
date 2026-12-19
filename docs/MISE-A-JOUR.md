@@ -17,7 +17,7 @@ release Gitea.
 | `~/.local/state/oconnect/update-state.json` | dernier résultat de vérification |
 | `~/.local/state/oconnect/update.log` | journal (le jeton n'y figure jamais) |
 | `~/.cache/oconnect/updates/` | paquets téléchargés et vérifiés |
-| `/usr/lib/systemd/user/oconnect-update.{service,timer}` | timer utilisateur quotidien : `ExecStart=/usr/bin/oconnect-update check --quiet`, `OnBootSec=2min`, `OnUnitActiveSec=24h`, `Persistent=true` ; activé globalement par le paquet (`systemctl --global enable oconnect-update.timer`) |
+| `/usr/lib/systemd/user/oconnect-update.{service,timer}` | timer utilisateur : `ExecStart=/usr/bin/oconnect-update check --quiet`, `OnBootSec=2min`, `OnUnitActiveSec=24h` (2 min après le démarrage de la session utilisateur, puis toutes les 24 h ; pas de rattrapage calendaire si la session est éteinte) ; activé globalement par le paquet (`systemctl --global enable oconnect-update.timer`) |
 
 Sources dans le dépôt : `scripts/oconnect-update` (copié en
 `/opt/oconnect/bin/oconnect-update`), `packaging/update.conf` (copié en
@@ -73,7 +73,9 @@ UPDATE_NOTIFY=1
   erreur pour le timer).
 - `UPDATE_TOKEN` — jeton d'API Gitea si le dépôt est privé (jamais journalisé
   ni affiché ; envoyé en en-tête `Authorization: token <valeur>`). Vide = dépôt
-  public.
+  public. `/etc/oconnect/update.conf` est lisible par tous (0644) : ne pas y
+  mettre de secret, placer le jeton dans `~/.config/oconnect/update.conf`
+  (chmod 600).
 - `UPDATE_NOTIFY` — `1` (défaut) pour les notifications `notify-send`, `0` pour
   les désactiver.
 
@@ -132,7 +134,7 @@ n'affecte ni `check`, ni `install` (qui refait toujours son propre check).
       "size": 12345678
     },
     "rpm": {
-      "url": "oconnect-16.0.34-1-1.x86_64.rpm",
+      "url": "oconnect-16.0.34-1.x86_64.rpm",
       "sha256": "<64 caractères hexadécimaux>",
       "size": 12345678
     }
@@ -195,11 +197,13 @@ https://git.lanro.eu/Roman/o-connect/releases/download/latest/update.json
   nécessaire côté publication ; côté client, `UPDATE_TOKEN=` vide suffit.
 - **Privé** : la publication exige `GITEA_TOKEN` ; côté client, renseigner
   `UPDATE_TOKEN` (jeton Gitea de lecture, idéalement compte dédié en lecture
-  seule) dans `/etc/oconnect/update.conf` ou la config utilisateur. Le jeton est
-  envoyé en en-tête `Authorization: token …` (jamais dans l'URL), n'apparaît ni
-  dans `update.log`, ni dans `update-state.json`, ni sur stdout/stderr, et est
-  masqué dans `status` (`défini (masqué)`). Les messages d'erreur sont expurgés
-  avant affichage/journalisation.
+  seule) dans `~/.config/oconnect/update.conf` (recommandé, chmod 600 — le
+  fichier `/etc/oconnect/update.conf` livré est lisible par tous) ou via
+  `OC_UPDATE_TOKEN`. Le jeton est envoyé en en-tête `Authorization: token …`
+  (jamais dans l'URL), n'apparaît ni dans `update.log`, ni dans
+  `update-state.json`, ni sur stdout/stderr, et est masqué dans `status`
+  (`défini (masqué)`). Les messages d'erreur sont expurgés avant
+  affichage/journalisation.
 
 ## Validation utilisateur (pkexec)
 
@@ -339,9 +343,17 @@ résidu), commandes debian/fedora/suse, `status`, et la publication
   notifications (DBus) ; en cas d'absence ou d'échec, l'échec est journalisé
   mais n'affecte pas le code retour.
 - **Timer systemd** : les unités livrées (`/usr/lib/systemd/user/oconnect-update.{service,timer}`)
-  exécutent `check --quiet` (2 min après le boot puis toutes les 24 h,
-  `Persistent=true`) ; si le timer est désactivé/masqué, les vérifications
-  restent possibles à la main ou via l'item de tray.
+  exécutent `check --quiet` (2 min après le démarrage de la session utilisateur
+  puis toutes les 24 h ; pas de `OnCalendar`/rattrapage calendaire) ; si le timer
+  est désactivé/masqué, les vérifications restent possibles à la main ou via
+  l'item de tray.
+- **Verrou de concurrence** : `check` et `install` prennent un verrou exclusif
+  (`~/.local/state/oconnect/update.lock`) ; si une autre vérification ou
+  installation est en cours, `check` sort 0 sans rien faire et `install` sort 1
+  (pas de double `pkexec`).
+- **Sécurité du manifeste** : `sha256` doit faire exactement 64 caractères
+  hexadécimaux ; une URL de paquet `file://` est refusée si le manifeste est
+  servi en `http(s)`.
 - **Taille du manifeste** limitée à 1 Mio ; le paquet est téléchargé en
   streaming (pas de reprise partielle après coupure, nouvel essai complet).
 
