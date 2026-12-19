@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+# Auto-test du paquetage O+ Connect Linux.
+#
+#   bash packaging/selftest.sh
+#
+# Valide dist/ (DEB + RPM + update.json + SHA256SUMS), l'extraction du .deb,
+# le lanceur depuis le staging extrait et un boot isolé de l'app (aucun service,
+# ports ni sockets réels : tout est redirigé vers un dossier temporaire).
+set -uo pipefail
+
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+DIST="$ROOT/dist"
+VERSION=$(tr -d '[:space:]' < packaging/VERSION)
+
+CHECKS=0
+FAILS=0
+SMOKE_PID=""
+
+ok() { CHECKS=$((CHECKS + 1)); printf '  ok   %s\n' "$*"; }
+ko() { CHECKS=$((CHECKS + 1)); FAILS=$((FAILS + 1)); printf '  FAIL %s\n' "$*" >&2; }
+
+cleanup() {
+  if [ -n "$SMOKE_PID" ]; then
+    kill -TERM "$SMOKE_PID" 2>/dev/null || true
+    sleep 0.5
+    kill -KILL "$SMOKE_PID" 2>/dev/null || true
+  fi
+  [ -n "${TMP:-}" ] && rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
+
+MANIFEST="$DIST/update.json"
+[ -f "$MANIFEST" ] || { echo "selftest: $MANIFEST absent (lancer bash packaging/build.sh)" >&2; exit 1; }
+FULL_VERSION=$(python3 - "$MANIFEST" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding='utf-8'))['version'])
+PY
+) || { echo "selftest: manifest illisible" >&2; exit 1; }
+DEB="$DIST/oconnect_${FULL_VERSION}_amd64.deb"
+RPM="$DIST/oconnect-${FULL_VERSION}.x86_64.rpm"
+[ -f "$DEB" ] || { echo "selftest: $DEB absent" >&2; exit 1; }
+[ -f "$RPM" ] || { echo "selftest: $RPM absent" >&2; exit 1; }
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/oconnect-selftest-XXXXXX") || exit 1
+
+echo "== 1. dist/ : manifeste update.json + SHA256SUMS =="
+py_checks() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      "OK "*) ok "${line#OK }" ;;
+      "KO "*) ko "${line#KO }" ;;
+      '') ;;
+      *) printf '  %s\n' "$line" ;;
+    esac
+  done
+}
+
+python3 - "$DIST" "$MANIFEST" "$VERSION" "$DEB" "$RPM" > "$TMP/manifest-checks.txt" <<'PY'
+import datetime, hashlib, json, os, sys
+
+dist, manifest_path, upstream, deb, rpm = sys.argv[1:6]
+
+def emitted(ok, msg):
+    print(('OK ' if ok else 'KO ') + msg)
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+try:
+    m = json.load(open(manifest_path, encoding='utf-8'))
+except Exception as exc:
+    emitted(False, 'update.json illisible: %s' % exc)
+    sys.exit(0)
+
+emitted(m.get('schema') == 1, 'schema update.json == 1')
+ver = m.get('version', '')
+okver = isinstance(ver, str) and ver.startswith(upstream + '-') and ver[len(upstream) + 1:].isdigit()
+emitted(okver, 'version manifeste %r cohérente avec packaging/VERSION=%s' % (ver, upstream))
+pub = m.get('published', '')
+okpub = False
+try:
+    datetime.datetime.strptime(pub, '%Y-%m-%dT%H:%M:%SZ')
+    okpub = True
+except Exception:
+    pass
+emitted(okpub, 'published ISO UTC: %r' % pub)
+emitted(isinstance(m.get('notes'), str) and len(m.get('notes', '')) > 0, 'notes présentes')
+
+pkgs = m.get('packages') or {}
+emitted(set(pkgs) == {'deb', 'rpm'}, 'packages deb + rpm présents dans le manifeste')
+for kind, path in (('deb', deb), ('rpm', rpm)):
+    entry = pkgs.get(kind) or {}
+    url = entry.get('url', '')
+    base = os.path.basename(url)
+    local = os.path.join(dist, base)
+    emitted(bool(url) and os.path.isfile(local), 'url %s -> %s' % (kind, url))
+    emitted(entry.get('size') == os.path.getsize(path), 'size %s == %d' % (kind, os.path.getsize(path)))
+    emitted(entry.get('sha256') == sha256(path), 'sha256 %s == %s' % (kind, sha256(path)))
+
+sums_path = os.path.join(dist, 'SHA256SUMS')
+if not os.path.isfile(sums_path):
+    emitted(False, 'SHA256SUMS présent')
+else:
+    emitted(True, 'SHA256SUMS présent')
+    sums = {}
+    for line in open(sums_path, encoding='utf-8'):
+        line = line.strip()
+        if not line:
+            continue
+        digest, name = line.split(None, 1)
+        sums[name.strip()] = digest
+    for name in ('oconnect_%s_amd64.deb' % ver, 'oconnect-%s.x86_64.rpm' % ver, 'update.json'):
+        path = os.path.join(dist, name)
+        emitted(name in sums and sums[name] == sha256(path), 'SHA256SUMS %s' % name)
+PY
+py_checks < "$TMP/manifest-checks.txt"
+if (cd "$DIST" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+  ok "sha256sum -c SHA256SUMS"
+else
+  ko "sha256sum -c SHA256SUMS"
+fi
+
+echo "== 2. paquet DEB : métadonnées et contenu =="
+dpkg-deb -I "$DEB" > "$TMP/deb-info.txt" 2>&1
+grep -qx ' Package: oconnect' "$TMP/deb-info.txt" && ok "deb Package: oconnect" || ko "deb Package: oconnect"
+grep -qx " Version: $FULL_VERSION" "$TMP/deb-info.txt" && ok "deb Version: $FULL_VERSION" || ko "deb Version: $FULL_VERSION"
+grep -qx ' Architecture: amd64' "$TMP/deb-info.txt" && ok "deb Architecture: amd64" || ko "deb Architecture: amd64"
+grep -q 'Maintainer: O+ Connect Linux <oconnect@lanro.eu>' "$TMP/deb-info.txt" \
+  && ok "deb Maintainer" || ko "deb Maintainer"
+grep -q 'O+ Connect Linux — miroir d.écran et contrôle PC/téléphone' "$TMP/deb-info.txt" \
+  && ok "deb Description" || ko "deb Description"
+DEPENDS_LINE=$(grep ' Depends:' "$TMP/deb-info.txt" || true)
+for dep in 'python3 (>= 3.10)' 'python3-gi' 'python3-cryptography' 'gir1.2-gstreamer-1.0' \
+           'gir1.2-gst-plugins-bad-1.0' 'gstreamer1.0-nice' 'gstreamer1.0-gl' 'xclip' \
+           'libnotify-bin' 'systemd' 'libgtk-3-0t64 | libgtk-3-0' 'libasound2t64 | libasound2' \
+           'polkitd | policykit-1'; do
+  case "$DEPENDS_LINE" in
+    *"$dep"*) ok "deb Depends contient $dep" ;;
+    *) ko "deb Depends contient $dep" ;;
+  esac
+done
+
+dpkg-deb -c "$DEB" > "$TMP/deb-list.txt" 2>&1
+deb_has() { grep -qF -- "$1" "$TMP/deb-list.txt"; }
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  if deb_has "./$path"; then ok "deb chemin $path"; else ko "deb chemin $path"; fi
+done <<'EOF'
+opt/oconnect/bin/oconnect
+opt/oconnect/bin/oconnect-update
+opt/oconnect/electron/electron
+opt/oconnect/harness/harness-main.js
+opt/oconnect/harness/shims/neon-bridge/index.js
+opt/oconnect/harness/app/resources/app/harness-main.js
+opt/oconnect/harness/app/resources/assets/icon/icon.ico
+opt/oconnect/harness/app/app_process/cast_service/phoneCast.exe
+opt/oconnect/share/VERSION
+opt/oconnect/scripts/run-lan.sh
+opt/oconnect/scripts/oc_gst_env.sh
+opt/oconnect/scripts/auto-accept.py
+opt/oconnect/src/cast-service/main.py
+opt/oconnect/src/cast-service/heycast/wfd_sink.py
+opt/oconnect/src/cast-service/emulator_trigger.py
+opt/oconnect/src/cast-service/synergy_trigger.py
+opt/oconnect/src/dsp-service/main.py
+opt/oconnect/src/rc-service/main.py
+usr/bin/oconnect -> /opt/oconnect/bin/oconnect
+usr/bin/oconnect-update -> /opt/oconnect/bin/oconnect-update
+usr/share/applications/oconnect.desktop
+usr/share/icons/hicolor/256x256/apps/oconnect.png
+usr/lib/systemd/user/oconnect-update.service
+usr/lib/systemd/user/oconnect-update.timer
+etc/oconnect/update.conf
+EOF
+if grep -qE 'selftest[^/]*\.py|__pycache__|\.pyc' "$TMP/deb-list.txt"; then
+  ko "deb sans selftest*.py/__pycache__/*.pyc"
+else
+  ok "deb sans selftest*.py/__pycache__/*.pyc"
+fi
+
+echo "== 3. paquet RPM : métadonnées et contenu =="
+rpm -qip "$RPM" > "$TMP/rpm-info.txt" 2>/dev/null
+rpm -qlp "$RPM" > "$TMP/rpm-list.txt" 2>/dev/null
+grep -q '^Name        : oconnect' "$TMP/rpm-info.txt" && ok "rpm Name: oconnect" || ko "rpm Name: oconnect"
+grep -q "^Version     : $VERSION\$" "$TMP/rpm-info.txt" && ok "rpm Version: $VERSION" || ko "rpm Version: $VERSION"
+grep -q '^License     : Proprietary' "$TMP/rpm-info.txt" && ok "rpm License: Proprietary" || ko "rpm License: Proprietary"
+grep -q '^Architecture: x86_64' "$TMP/rpm-info.txt" && ok "rpm Architecture: x86_64" || ko "rpm Architecture: x86_64"
+grep -q '^URL         : https://git.lanro.eu/Roman/o-connect' "$TMP/rpm-info.txt" \
+  && ok "rpm URL" || ko "rpm URL"
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  if grep -qxF -- "$path" "$TMP/rpm-list.txt"; then ok "rpm chemin $path"; else ko "rpm chemin $path"; fi
+done <<'EOF'
+/opt/oconnect/bin/oconnect
+/opt/oconnect/bin/oconnect-update
+/opt/oconnect/electron/electron
+/opt/oconnect/harness/app/resources/app/harness-main.js
+/opt/oconnect/share/VERSION
+/opt/oconnect/scripts/run-lan.sh
+/opt/oconnect/src/cast-service/heycast/wfd_sink.py
+/opt/oconnect/src/dsp-service/main.py
+/usr/bin/oconnect
+/usr/bin/oconnect-update
+/usr/share/applications/oconnect.desktop
+/usr/share/icons/hicolor/256x256/apps/oconnect.png
+/usr/lib/systemd/user/oconnect-update.service
+/usr/lib/systemd/user/oconnect-update.timer
+/etc/oconnect/update.conf
+EOF
+if grep -qE 'selftest[^/]*\.py|__pycache__|\.pyc' "$TMP/rpm-list.txt"; then
+  ko "rpm sans selftest*.py/__pycache__/*.pyc"
+else
+  ok "rpm sans selftest*.py/__pycache__/*.pyc"
+fi
+
+echo "== 4. extraction du .deb et lanceur depuis le staging =="
+STAGE="$TMP/stage"
+mkdir -p "$STAGE"
+if dpkg-deb -x "$DEB" "$STAGE"; then ok "dpkg-deb -x"; else ko "dpkg-deb -x"; fi
+
+[ "$(cat "$STAGE/opt/oconnect/share/VERSION" 2>/dev/null)" = "$FULL_VERSION" ] \
+  && ok "share/VERSION == $FULL_VERSION" || ko "share/VERSION == $FULL_VERSION"
+[ -x "$STAGE/opt/oconnect/bin/oconnect" ] && ok "bin/oconnect exécutable" || ko "bin/oconnect exécutable"
+[ -x "$STAGE/opt/oconnect/bin/oconnect-update" ] && ok "bin/oconnect-update exécutable" || ko "bin/oconnect-update exécutable"
+[ -x "$STAGE/opt/oconnect/electron/electron" ] && ok "electron/electron exécutable" || ko "electron/electron exécutable"
+
+ISO_HOME="$TMP/home"
+mkdir -p "$ISO_HOME"
+launcher() {
+  env HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_HOME/.config" XDG_STATE_HOME="$ISO_HOME/.local/state" \
+      PATH="$PATH" "$STAGE/opt/oconnect/bin/oconnect" "$@"
+}
+out=$(launcher version 2>&1)
+rc=$?
+[ "$rc" = 0 ] && [ "$out" = "O+ Connect Linux $FULL_VERSION" ] \
+  && ok "oconnect version == O+ Connect Linux $FULL_VERSION" \
+  || ko "oconnect version (rc=$rc, sortie=$out)"
+out=$(launcher --version 2>&1)
+rc=$?
+[ "$rc" = 0 ] && [ "$out" = "O+ Connect Linux $FULL_VERSION" ] \
+  && ok "oconnect --version" || ko "oconnect --version (rc=$rc)"
+launcher help > "$TMP/help.txt" 2>&1
+rc=$?
+[ "$rc" = 0 ] && grep -q '^Usage : oconnect' "$TMP/help.txt" \
+  && ok "oconnect help code 0" || ko "oconnect help (rc=$rc)"
+launcher --help >/dev/null 2>&1
+rc=$?
+[ "$rc" = 0 ] && ok "oconnect --help code 0" || ko "oconnect --help (rc=$rc)"
+launcher commande-inexistante >/dev/null 2>&1
+rc=$?
+[ "$rc" = 2 ] && ok "oconnect commande inconnue -> code 2" || ko "oconnect commande inconnue -> code 2 (rc=$rc)"
+
+if head -n 3 "$STAGE/opt/oconnect/bin/oconnect-update" | grep -q 'PLACEHOLDER'; then
+  printf '  info bin/oconnect-update factice (tâche T5 non fusionnée) : --help non testé\n'
+else
+  "$STAGE/opt/oconnect/bin/oconnect-update" --help >/dev/null 2>&1
+  rc=$?
+  [ "$rc" = 0 ] && ok "bin/oconnect-update --help code 0" || ko "bin/oconnect-update --help code 0 (rc=$rc)"
+fi
+
+if [ -f "$STAGE/usr/share/applications/oconnect.desktop" ]; then
+  if command -v desktop-file-validate >/dev/null 2>&1; then
+    if desktop-file-validate "$STAGE/usr/share/applications/oconnect.desktop" >/dev/null 2>&1; then
+      ok "desktop-file-validate"
+    else
+      ko "desktop-file-validate"
+    fi
+  fi
+  grep -qx 'Name=O+ Connect' "$STAGE/usr/share/applications/oconnect.desktop" \
+    && grep -qx 'Exec=oconnect' "$STAGE/usr/share/applications/oconnect.desktop" \
+    && grep -qx 'Icon=oconnect' "$STAGE/usr/share/applications/oconnect.desktop" \
+    && grep -qx 'Terminal=false' "$STAGE/usr/share/applications/oconnect.desktop" \
+    && grep -qx 'Categories=Network;Utility;' "$STAGE/usr/share/applications/oconnect.desktop" \
+    && grep -qx 'StartupNotify=true' "$STAGE/usr/share/applications/oconnect.desktop" \
+    && ok "desktop entry (Name/Exec/Icon/Terminal/Categories/StartupNotify)" \
+    || ko "desktop entry"
+fi
+
+if [ "$(head -c 8 "$STAGE/usr/share/icons/hicolor/256x256/apps/oconnect.png" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "89504e470d0a1a0a" ]; then
+  ok "icône PNG valide (signature)"
+else
+  ko "icône PNG valide (signature)"
+fi
+
+grep -q '^ExecStart=/usr/bin/oconnect-update check --quiet$' "$STAGE/usr/lib/systemd/user/oconnect-update.service" \
+  && grep -q '^Type=oneshot$' "$STAGE/usr/lib/systemd/user/oconnect-update.service" \
+  && ok "unité service oconnect-update" || ko "unité service oconnect-update"
+grep -q '^OnBootSec=2min$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
+  && grep -q '^OnUnitActiveSec=24h$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
+  && grep -q '^Persistent=true$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
+  && grep -q '^WantedBy=timers.target$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
+  && ok "unité timer oconnect-update" || ko "unité timer oconnect-update"
+
+grep -q '^UPDATE_URL=https://git.lanro.eu/Roman/o-connect/releases/download/latest/update.json$' "$STAGE/etc/oconnect/update.conf" \
+  && ok "update.conf UPDATE_URL" || ko "update.conf UPDATE_URL"
+
+echo "== 5. boot isolé de l'app extraite (Electron + harnais, sans services) =="
+RUN="$TMP/run"
+mkdir -p "$RUN/userdata" "$RUN/home"
+DISPLAY_VAL="${DISPLAY:-:0}"
+env HOME="$RUN/home" XDG_CONFIG_HOME="$RUN/home/.config" XDG_STATE_HOME="$RUN/home/.local/state" \
+  DISPLAY="$DISPLAY_VAL" \
+  HARNESS_NO_DSP=1 HARNESS_EXIT_MS=5000 \
+  HARNESS_USER_DATA="$RUN/userdata" HARNESS_LOG="$RUN/harness-internal.log" \
+  DSP_IPC_SOCKET="$RUN/dsp-ipc" DSP_EVENT_SOCKET="$RUN/dsp-event" \
+  CAST_IPC_SOCKET="$RUN/cast-ipc" CAST_EVENT_SOCKET="$RUN/cast-event" \
+  CAST_OWNER_LOCK="$RUN/cast.lock" CAST_IDENTITY_PUBLISH="$RUN/identity.json" \
+  RC_IPC_SOCKET="$RUN/rc-ipc" RCUI_IPC_SOCKET="$RUN/rcui-ipc" \
+  RC_EVENT_SOCKET="$RUN/rc-event" RCUI_EVENT_SOCKET="$RUN/rcui-event" \
+  OC_QUIT_MARKER="$RUN/ui-quit" \
+  timeout --kill-after=5 60 "$STAGE/opt/oconnect/electron/electron" --no-sandbox "$STAGE/opt/oconnect/harness/app/resources/app" \
+  > "$RUN/electron.out" 2>&1 &
+SMOKE_PID=$!
+wait "$SMOKE_PID"
+SMOKE_RC=$?
+SMOKE_PID=""
+[ "$SMOKE_RC" = 0 ] && ok "boot isolé sortie code 0" || ko "boot isolé sortie code 0 (rc=$SMOKE_RC)"
+LOG="$RUN/harness-internal.log"
+for motif in 'TRAY créé' 'WINDOW did-finish-load' 'WINDOW frame natif forcé'; do
+  if grep -qF -- "$motif" "$LOG" 2>/dev/null; then
+    ok "log isolé contient « $motif »"
+  else
+    ko "log isolé contient « $motif » (absent de $LOG)"
+  fi
+done
+
+if [ "$FAILS" -eq 0 ]; then
+  echo "SELF-CHECK PACKAGING OK ($CHECKS vérifications)"
+  exit 0
+fi
+echo "SELF-CHECK PACKAGING ÉCHEC ($FAILS échec(s) / $CHECKS vérifications)" >&2
+exit 1

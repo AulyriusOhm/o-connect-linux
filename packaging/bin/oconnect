@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Lanceur installé d'O+ Connect Linux (/usr/bin/oconnect -> /opt/oconnect/bin/oconnect).
+set -u
+
+SELF=$(readlink -f "$0")
+ROOT=${OC_PREFIX:-$(cd "$(dirname "$SELF")/.." && pwd)}
+
+for _oc_env in /etc/oconnect/env "${XDG_CONFIG_HOME:-$HOME/.config}/oconnect/env"; do
+  if [ -r "$_oc_env" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$_oc_env" || echo "oconnect: fichier d'environnement invalide: $_oc_env" >&2
+    set +a
+  fi
+done
+unset _oc_env
+
+export OC_ELECTRON="${OC_ELECTRON:-$ROOT/electron/electron}"
+export OC_GST_SYSTEM="${OC_GST_SYSTEM:-1}"
+export OC_LAN_LOG_DIR="${OC_LAN_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/oconnect/logs}"
+mkdir -p "$OC_LAN_LOG_DIR"
+
+if [ -z "${OC_LAN_HOST_IP:-}" ]; then
+  OC_LAN_HOST_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+  [ -n "$OC_LAN_HOST_IP" ] || OC_LAN_HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+  [ -n "$OC_LAN_HOST_IP" ] || OC_LAN_HOST_IP=127.0.0.1
+  export OC_LAN_HOST_IP
+fi
+
+RUN_LAN="$ROOT/scripts/run-lan.sh"
+LOG_DIR="$OC_LAN_LOG_DIR"
+PIDFILE="$LOG_DIR/run-lan.pid"
+
+usage() {
+  cat <<'EOF'
+Usage : oconnect [commande]
+
+Commandes (formes avec ou sans --) :
+  (vide) | start   Démarre la pile et l'interface (réaffiche la fenêtre si déjà lancée)
+  stop             Arrête la pile et l'interface
+  restart          Arrête puis redémarre
+  status           Affiche l'état de la pile (processus, ports, identité, logs)
+  show             Réaffiche la fenêtre de l'interface
+  logs             Affiche les chemins et la fin des logs
+  update [args]    Lance le gestionnaire de mise à jour (oconnect-update)
+  version          Affiche la version installée
+  help             Affiche cette aide
+
+Configuration : /etc/oconnect/env puis ~/.config/oconnect/env (KEY=VALUE exportés).
+Variables utiles : OC_LAN_HOST_IP, OC_LAN_PHONE_IP, OC_LAN_LOG_DIR, UPDATE_URL, UPDATE_TOKEN.
+EOF
+}
+
+pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+
+raw=${1:-start}
+cmd=${raw#--}
+[ "$raw" = "-h" ] && cmd=help
+case "$cmd" in
+  start)
+    if [ -f "$PIDFILE" ] && pid_alive "$(cat "$PIDFILE" 2>/dev/null)"; then
+      exec "$RUN_LAN" --show
+    fi
+    exec "$RUN_LAN" --daemon
+    ;;
+  stop)
+    exec "$RUN_LAN" --stop
+    ;;
+  restart)
+    "$RUN_LAN" --stop
+    exec "$RUN_LAN" --daemon
+    ;;
+  status)
+    exec "$RUN_LAN" --status
+    ;;
+  show)
+    exec "$RUN_LAN" --show
+    ;;
+  logs)
+    echo "logs O+ Connect : $LOG_DIR"
+    for _f in run-lan.log harness.log harness-internal.log cast-service.log dsp-service.log rc-service.log auto-accept.log; do
+      if [ -f "$LOG_DIR/$_f" ]; then
+        printf '\n== %s ==\n' "$LOG_DIR/$_f"
+        tail -n "${OC_LOG_LINES:-30}" "$LOG_DIR/$_f"
+      fi
+    done
+    exit 0
+    ;;
+  update)
+    shift
+    exec "$ROOT/bin/oconnect-update" "$@"
+    ;;
+  version)
+    printf 'O+ Connect Linux %s\n' "$(cat "$ROOT/share/VERSION")"
+    exit 0
+    ;;
+  help|--help|-h)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "oconnect: commande inconnue : $raw" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

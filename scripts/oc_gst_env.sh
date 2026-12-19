@@ -3,6 +3,12 @@
 # Installe le prefix au premier usage (tools/oc_gst_bootstrap.sh) puis exporte
 # GI_TYPELIB_PATH (GstWebRTC/GstSdp), GST_PLUGIN_PATH (libgstnice) et LD_LIBRARY_PATH.
 
+# Mode installé (paquet système) : les typelibs/plugins viennent des paquets
+# gir1.2-gst-* / gstreamer1.0-*, aucun préfixe local ni bootstrap.
+if [ "${OC_GST_SYSTEM:-0}" = 1 ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 _oc_gst_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _oc_gst_root="$(cd "$_oc_gst_here/.." && pwd)"
 

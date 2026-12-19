@@ -104,7 +104,7 @@ export WFD_SINK_EMBED="${WFD_SINK_EMBED:-1}"
 export WFD_SINK_EMBED_TITLE="${WFD_SINK_EMBED_TITLE:-O+ Connect}"
 
 mkdir -p "$LOG_DIR"
-ELECTRON="$ROOT/node_modules/.bin/electron"
+ELECTRON="${OC_ELECTRON:-$ROOT/node_modules/.bin/electron}"
 QUIT_MARKER="${OC_QUIT_MARKER:-$LOG_DIR/ui-quit}"
 export OC_QUIT_MARKER="$QUIT_MARKER"
 
@@ -127,7 +127,7 @@ stop_pidfile() {
 
 kill_scoped_electrons() {
   local pid cwd cmdline
-  for pid in $(pgrep -f "[n]ode_modules/electron/dist/electron" 2>/dev/null); do
+  for pid in $(pgrep -f "[n]ode_modules/electron/dist/electron|[e]lectron/electron" 2>/dev/null); do
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
     cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
     case "$cmdline" in

@@ -1,0 +1,11 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: O+ Connect
+Comment: Portage Linux non officiel de l'application O+ Connect 16.0.33.
+
+Files: *
+Copyright: Oplus / OPPO (application officielle propriétaire)
+License: Proprietary
+ L'application officielle O+ Connect et ses ressources embarquées restent la
+ propriété d'Oplus/OPPO. Ce paquet est un portage Linux non officiel assemblé
+ à partir de l'application officielle 16.0.33 installée localement ; il n'est
+ ni publié ni supporté par Oplus/OPPO.

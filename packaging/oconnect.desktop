@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=O+ Connect
+Comment=Miroir d'écran et contrôle PC/téléphone (O+ Connect Linux)
+Exec=oconnect
+Icon=oconnect
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true

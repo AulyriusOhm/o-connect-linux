@@ -1,0 +1,8 @@
+[Unit]
+Description=Recherche de mises à jour O+ Connect
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/oconnect-update check --quiet
