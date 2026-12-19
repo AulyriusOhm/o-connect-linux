@@ -65,8 +65,10 @@ $ oconnect-update check      # vérifie la disponibilité d'une version
 $ oconnect-update install    # installe la version validée
 ```
 
-- Un timer systemd fourni par le paquet exécute les vérifications périodiques.
-- Configuration : `/etc/oconnect/update.conf`.
+- Un timer utilisateur systemd (`oconnect-update.timer`, activé à l'installation) exécute les
+  vérifications périodiques (`/usr/bin/oconnect-update check --quiet`).
+- Configuration : `/etc/oconnect/update.conf` (surcharge partielle possible dans
+  `~/.config/oconnect/update.conf`, ex. `UPDATE_TOKEN`, `UPDATE_NOTIFY=0`).
 - Documentation : `docs/MISE-A-JOUR.md`.
 
 ## Développement et tests
@@ -100,7 +102,7 @@ Validation sur téléphone branché : `tools/real-smoke.sh` (voir `docs/VALIDATI
 | `src/` | services Python (`dsp-service`, `cast-service`, `rc-service`) |
 | `harness/` | harnais Electron (`harness-main.js`, patchs, `reset.sh`, selftests) et shim `neon-bridge` |
 | `scripts/` | lancement de la pile (`run-lan.sh`, `auto-accept.py`, `oc_gst_env.sh`) |
-| `packaging/` | paquetage DEB/RPM (`build.sh`, `selftest.sh`) et lanceur `oconnect` |
+| `packaging/` | paquetage DEB/RPM (`build.sh`, `selftest.sh`, `publish-gitea.sh`), lanceur `oconnect`, unités systemd `oconnect-update`, `update.conf` |
 | `tools/` | outils téléphone (`phone-usb/`), bootstrap GStreamer, smoke test réel |
 | `docs/` | architecture, contrats, matrice 1:1, paquetage, mises à jour, rapports |
 
