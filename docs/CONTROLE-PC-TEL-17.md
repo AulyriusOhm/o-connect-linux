@@ -303,12 +303,14 @@ est sérialisé en chaîne JSON (format natif) depuis T47.
 - **Fermeture réelle sur erreur** : `_handle_error` ferme le média (`close_media=True`) ;
   `_handle_audio_error` ferme la seule session média audio.
 - **Reprise auto du miroir** (échec ICE, lien perdu, `MediaSession` impossible) :
-  `SignalingServer.schedule_restart` relance le miroir à 3 s / 10 s / 30 s (max 3 tentatives),
-  annulée par `/stop_mirror`, `/stop_all_cast`, `REMOTE_DISCONNECT`, `/start_mirror` ou une
-  nouvelle session ; trigger via `synergy_trigger.notify_start_mirror` (injecté par `main.py`).
+  `SignalingServer.schedule_restart` relance le miroir à 3 s / 10 s / 30 s (3 tentatives,
+  ré-échelonnées puis abandon ; compteur conservé à la reconnexion, remis à zéro sur la 1re
+  trame décodée ou un `/start_mirror` manuel), annulée par `/stop_mirror`, `/stop_all_cast`,
+  `REMOTE_DISCONNECT`, `/start_mirror` ou l'arrêt du service ; trigger via
+  `synergy_trigger.notify_start_mirror` (injecté par `main.py`).
   `CAST_AUTO_RESTART=0` désactive, `CAST_RESTART_DELAYS="3,10,30"` surcharge les délais.
-- **Plage de débit** : `1280x720` (500..2000 kbps) dès que `main_window_bounds` est inconnue,
-  même avec une cible `/start_mirror` 720x1568 (plus de 10 000 kbps).
+- **Plage de débit** : dérivée du palier de la largeur cible (cible 720 → 1280x720 → 500..2000 kbps ;
+  cible 1080 → palier 1080p) ; `1280x720` dès que `main_window_bounds` est inconnue (plus de 10 000 kbps).
 - **Qualité** : largeur cible plafonnée par le palier de la fenêtre (`quality.window_width_cap`)
   en plus d'`image_quality` (auto/720 → 720 ; 1080 → 1080 si la fenêtre le soutient, sinon 720).
 - **Bitrate** : max `bytes-received` agrégé, horodatage à la réception, intervalle < 0,25 s

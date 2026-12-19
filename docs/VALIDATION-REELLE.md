@@ -80,6 +80,7 @@ notifications, input PC→tél, appels/SMS, déconnexion/reconnexion pilotée de
 | **T36 patchs P09/P09b/P10/P11** (master `60ca5fd`) | P09/P09b `getWifiSSID` tolérant Linux (`[]` → `""`) ; P10 garde IndexedDB si `deviceId` absent ; P11 garde `connectCallbackInfo` miniwindow | `render.log` : **0** `getWifiSSID error`, **0** `FM_MINI_FailureMessage`, **0** `IDBObjectStore` (jalons `NO_UI_MINOR_ERRORS`) |
 | **T31 rc-service** (master `8e9e91d`) | 35+1 routes RC locales, actions hôte | plus d'`ECONNREFUSED`/ENOENT sur `/tmp/dsprc-ipc` et `/tmp/dsprcui-ipc` dans `render.log` |
 | **T30 fichiers** (master `a6452de`) | `FileTransferCmdBody` + `FileTransferService` (module) | couvert par T33/T39 côté transport |
+| **Correctifs cast 19/12 soir** (T53/T54 `25cca91`, T55 `d5731b7`) | fermeture réelle de la session média sur erreur, reprise auto du miroir après échec ICE/lien perdu (3 tentatives espacées de 3/10/30 s, annulée par stop/`REMOTE_DISCONNECT`/`/start_mirror`, reset sur 1re trame), plage de débit selon le palier de la cible (1280x720/500..2000 si fenêtre inconnue), bitrate fiable, logs TIMESYNC/emulator_trigger | à revalider en réel : session 10 min + coupure volontaire → `SESSION FIN` + `session média fermée` (plus de zombie `MEDIA STATS`), puis reprise auto (`reprise auto du miroir dans 3s…`) ; `MEDIA STATS bitrate` non nul |
 | **T35 / T37 / T39** (intégrés : `3f3b27e` / `d11cab9` / `f78dcee`) | T35 shim CrossFile (serveur HTTP miniatures `sendprot`, remplacement des proxys `oshare*`/`searchRemote*`/`fileSearch*`/`fileMovement`, agent) ; T37 presse-papiers/notifications/VerificationCode/appels côté dsp ; T39 serveur HTTP de fichiers PC (download/upload 2001/1004, MD5, cancel, intégrés à `DspEngine`) | implémentés + selftests verts, **reste la validation réelle** des features correspondantes ; le canal B `file_transfer` reste toujours non ouvert par le tél 17.x (T35/T39 côté PC prêts, à exercer au rebranchement) |
 
 ---
@@ -220,16 +221,17 @@ pilote XTest/uinput).
 ## 5. Tests unitaires / simulateurs (avant et après validation réelle)
 
 ```bash
-python3 src/dsp-service/engine/selftest.py        # 209/209
-python3 src/dsp-service/selftest.py               # 130/130
-python3 src/dsp-service/selftest_filetransfer.py  # 53/53
+python3 src/dsp-service/engine/selftest.py        # 255/255
+python3 src/dsp-service/selftest.py               # 156/156
+python3 src/dsp-service/selftest_filetransfer.py  # 96/96
 python3 src/rc-service/selftest.py                # 68/68
 source scripts/oc_gst_env.sh
 python3 src/cast-service/ipc/selftest.py          # 52/52
-python3 src/cast-service/odmf/selftest.py         # 79/79
+python3 src/cast-service/odmf/selftest.py         # 118/118
+python3 src/cast-service/selftest_emulator_trigger.py  # 35/35
 python3 src/cast-service/media/selftest.py        # VERDICT OK
-python3 src/cast-service/selftest_e2e.py          # 47/47
-node harness/shims/neon-bridge/selftest.js        # 147/147
+python3 src/cast-service/selftest_e2e.py          # 58/58
+node harness/shims/neon-bridge/selftest.js        # 215/215
 node harness/patches/verify.js                    # 4 × OK
 python3 tools/phone-usb/tests/test_uiauto.py      # OK
 bash -n tools/real-smoke.sh && ./tools/real-smoke.sh --dry-run   # DRY-RUN OK
