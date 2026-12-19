@@ -115,3 +115,14 @@
 - Le socket ICE vidéo du PC **drop 400-900 paquets/s** (`RcvbufErrors` cumulés > 819k) ; le PC n'émet presque rien (12 p/s : ni NACK massif, ni PLI demandant une image clé).
 - `bitrate=0kbps` dans MEDIA STATS (calcul à revoir), `SET_PARAMETER 1272x2772@60` toujours envoyé (repli), `audio_frames` continu (50/s).
 - Pistes : (a) pourquoi le tél sur-émet (~5,6 Mbps) malgré `b=AS:2000` ; (b) pourquoi le socket lit moins vite qu'il ne reçoit (drops) ; (c) demander une keyframe (PLI) quand le décodage s'arrête ; (d) `gst_event_new_gap` GStreamer-CRITICAL au moment de l'arrêt.
+
+### Résolu 16:42 — cause racine du gel vidéo = résolution/fps demandés trop hauts
+- `SET_PARAMETER` partait sur la résolution native **1272x2772@60** (repli) → le tél encodait **~5,6 Mbps** (il ne respecte pas `b=AS:2000`), socket ICE du PC saturé (`RcvbufErrors` 400-900/s), décodage figé après ~50 s.
+- Correctif (commit `3f14421`) : repli par défaut **720x1568@30** (même ratio portrait, palier « 720p- ») ; `CAST_FALLBACK_WIDTH/HEIGHT` et `CAST_DEFAULT_FPS` restent surchargeables.
+- Mesures après correctif (pile relancée, tél reconnecté par adb) :
+  - 720x1568@30 : ~1 470-1 610 kbps, 30 i/s, `dropped` 0-1, audio 50 trames/s, **6 min sans gel** ; `udp` 232 p/s, `RcvbufErrors` 0.
+  - 900x1960@30 (test) : ~1 660-1 860 kbps, 30 i/s, `dropped` 1, stable 2 min+, `RcvbufErrors` 0 → exploitable via `CAST_FALLBACK_WIDTH=900 CAST_FALLBACK_HEIGHT=1960`.
+  - ICE : 2-3 bascules au démarrage puis plus aucune sur toute la session ; aucun `failed`.
+  - Latence : le changement d'onglet sur le tél apparaît dans la fenêtre miroir en < 0,3 s (mesure capture X11, biaisée en faveur du haut par le temps de lancement d'`adb`).
+- Tests : media OK, IPC 52/52, odmf 91/91, e2e 58/58.
+- Reste : Lot D (l'app tél doit rester au premier plan — comportement du tél), `bitrate=0kbps` intermittent dans MEDIA STATS, `gst_event_new_gap` GStreamer-CRITICAL, Lot F (robustesse/auto-accept dans la pile), image_quality (Lot G).
