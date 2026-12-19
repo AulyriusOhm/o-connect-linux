@@ -4,6 +4,10 @@
 `docs/livrables-2026-12-18/matrice_1to1.md` (qui reste la photo du run réel de référence du
 2026-12-18 10:47:03 → 11:12:38, blocages B1–B15).
 
+19/12 soir : cycle de vie app PC côté harnais (fermer → arrière-plan/tray, Quitter propre →
+nettoyage officiel + arrêt groupé de la pile via `OC_QUIT_MARKER`, `./scripts/run-lan.sh --show` ;
+selftest `harness/lifecycle-selftest.sh` 21/21).
+
 Légende des états :
 
 | Symbole | Signification |
@@ -65,7 +69,7 @@ P01–P11), `docs/START-MIRROR-17.md` (reverse + correctif miroir 17.x), `docs/K
 | 22 | **Mise à jour** (F18) | ⛔ | `updateWebApi` cloud en erreur (`getUpdateInfo`) ; `/get_system_version` servi par rc-service | rc 68/68 | Hors portée (cloud) |
 | 23 | **Permissions locales** (F22) | 🟡 | `check_local_network_permission` (`dspipc`) ; `get_screen_capture_permission` (`"true"`), `get_auxiliary_permission` (`rc-service`) ; `requestNotificationPermission` (shim) ; fenêtres Electron Linux | dsp 156/156, rc 68/68, shim 215/215 | Valider en réel que l'UI ne redemande plus (renderer) |
 | 24 | **Télémétrie / stats** (F26) | ✅ (local) | `/statistics_setting`, `/statistics_record`, `/statistics_record_raw`, `/set_log_mode`, `/auto_upload_log_feedback` (journalisés/non envoyés au cloud) | dsp 156/156 | Envoi cloud non implémenté (pas de compte) |
-| 25 | **Quitter / cohabitation / installeur** (F23) | 🟡 | Propriétaire unique cast-service (`flock`, stand-in `phoneCast.exe`, T26) ; `SIGTERM` propre sur tous les services ; `__shutdown` shim | e2e 58/58, shim 215/215, rc 68/68 | Installeur .deb non traité |
+| 25 | **Quitter / cohabitation / installeur** (F23) | 🟡 | Propriétaire unique cast-service (`flock`, stand-in `phoneCast.exe`, T26) ; `SIGTERM` propre sur tous les services ; `__shutdown` shim ; cycle de vie app PC (harnais, sans patch du bundle) : fermer → arrière-plan/tray (icône + menu Ouvrir/Quitter, clic tray), Quitter propre (nettoyage officiel `close_and_quit_program` → marqueur `OC_QUIT_MARKER` → arrêt groupé de la pile par `run-lan.sh`), garde boucle `before-quit`, `./scripts/run-lan.sh --show`, `OC_TRAY=0` | e2e 58/58, shim 215/215, rc 68/68, lifecycle 21/21 | Installeur .deb non traité ; tray dépend du DE (GNOME `ubuntu-appindicators` OK ici) ; `--show`/`OC_TRAY=0` en repli |
 | 26 | **Harnais UI 16.0.33 sous Linux** | 🟡 | 10 patchs P01/P04–P11 (`docs/HARNESS-REPORT-16.md`), `reset.sh`/`verify.js` OK, `Harness-` logs, `node_modules` Electron | verify 4×OK, `reset.sh` | Valider le run réel avec P09–P11 (0 `getWifiSSID`/`IDB`/`FM_MINI`) |
 | 27 | **Outillage & validation** | 🟡 | `tools/phone-usb/` (connect_pc, watch_scp, pc_stack_wifi, selftests), `tools/real-smoke.sh` (17 jalons, `--dry-run`), `docs/VALIDATION-REELLE.md` | uiauto 16/16, phone-usb selftest OK, dry-run OK | Lancer `tools/real-smoke.sh` tél branché |
 
@@ -275,6 +279,7 @@ tools/phone-usb/connect_pc.sh
 | `2c5789c` | docs 19/12 | réglages validés 19/12 (ICE, 720x1568@30, image_quality, limite arrière-plan, auto-accept) + bilan final des lots A-H |
 | `25cca91` | T53/T54 | correctifs cast du 19/12 soir : fermeture réelle de la session média sur erreur (`close_media=True`), auto-reprise miroir (3 s/10 s/30 s), plage de débit 1280x720 si fenêtre inconnue, cap qualité par palier (`window_width_cap`), mesure bitrate fiable, bruit logs (TIMESYNC 1 ligne/5 s, stderr adb) + docs |
 | `d5731b7` | T55 | relecture vérificateur : escalade réelle 3/10/30 s (replanifiée après chaque essai, abandon après 3, compteur conservé à la reconnexion, reset sur 1re trame ou `/start_mirror`), plage de débit dérivée du palier de la cible (fenêtre 1920x1080 + cible 720 → 500..2000), `_handle_error` dédupliqué, `onCastEnd` supprimé si une autre session vit, `_shutdown` sur échec `_setup`, stop ciblé, logs TCP/UDP séparés ; odmf 118/118 |
+| — | cycle de vie app PC (harnais 19/12 soir) | fermer la fenêtre → arrière-plan (tray + menu Ouvrir/Quitter), Quitter = `close_and_quit_program` → marqueur `OC_QUIT_MARKER` → arrêt groupé `run-lan.sh`, garde boucle `before-quit`, `--show`, `OC_TRAY=0`, `harness/lifecycle-selftest.sh` (21/21) |
 | — | T31 | `src/rc-service` (35+2 routes) ; T27/T25/T26/T24 dans les commits antérieurs |
 | — | T35 / T37 / T39 | intégrés (`3f3b27e` / `d11cab9` / `f78dcee`) — implémentés + selftests verts, validation réelle toujours à faire ; canal B 17.x toujours non ouvert par le tél pour `file_transfer` |
 

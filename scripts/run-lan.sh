@@ -7,6 +7,7 @@
 #   ./scripts/run-lan.sh --stack-only   # cast-service + dsp-service + rc-service vivants, sans Electron (débogage protocole)
 #   ./scripts/run-lan.sh --stop         # arrêt groupé de la pile
 #   ./scripts/run-lan.sh --status       # pids, ports, identité, dernières lignes utiles des logs
+#   ./scripts/run-lan.sh --show         # réaffiche la fenêtre de l'UI vivante (2e instance -> second-instance)
 #
 # Env (surcharges) :
 #   OC_LAN_HOST_IP=192.168.42.1     IP du PC sur la LAN (DSP_LOCAL_IP, CAST_SERVER_IP, VIRTUAL_IP SDP)
@@ -17,6 +18,8 @@
 #   OC_LAN_DURATION=0               durée totale en secondes (0 = jusqu'à SIGINT/--stop)
 #   HARNESS_EXIT_MS=0                durée d'un run Electron (0 = UI sans limite, défaut ; la boucle relance si >0)
 #   OC_LAN_LOOP=1                   relance l'UI officielle quand elle sort (1) ; sinon un seul run
+#   OC_TRAY=0                       désactive l'icône tray de l'app (fermer la fenêtre = arrière-plan muet)
+#   OC_QUIT_MARKER=...              marqueur écrit par l'app sur « Quitter » (défaut $LOG_DIR/ui-quit)
 #   WFD_SINK_EMBED=1                miroir 14.x dans un conteneur X11 calé sur l'app (0=fenêtre autonome)
 #   WFD_SINK_EMBED_TITLE='O+ Connect' titre exact de la fenêtre app suivie
 #
@@ -37,6 +40,13 @@
 #      On ne passe pas par harness/run.sh : son kill_leftovers tuerait cast-service et
 #      dsp-service et il efface les sockets d'événements ; on rejoue ses gardes ici
 #      (copie de harness-main.js, --no-sandbox, balayage des Electron reliquats, timeout dur).
+#
+# Cycle de vie de l'app (UI officielle) :
+#   fermer la fenêtre (bouton X) = arrière-plan (l'app reste vivante, icône tray + menu
+#   Ouvrir/Quitter, le miroir continue) ; Quitter (menu tray ou bouton Quitter de l'UI) =
+#   nettoyage officiel (close_and_quit_program) puis arrêt groupé de la pile via le marqueur
+#   OC_QUIT_MARKER, lu ici : ce script arrête cast/dsp/rc/auto-accept/Electron et se termine ;
+#   --show réaffiche la fenêtre cachée ; OC_TRAY=0 désactive l'icône tray.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -48,9 +58,10 @@ case "${1:-}" in
   --daemon)     MODE=daemon ;;
   --stop)       MODE=stop ;;
   --status)     MODE=status ;;
-  -h|--help)    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  --show)       MODE=show ;;
+  -h|--help)    sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   "")           ;;
-  *)            echo "option inconnue : $1 (--stack-only | --stop | --status)" >&2; exit 2 ;;
+  *)            echo "option inconnue : $1 (--stack-only | --stop | --status | --show)" >&2; exit 2 ;;
 esac
 
 HOST_IP="${OC_LAN_HOST_IP:-192.168.42.1}"
@@ -93,6 +104,8 @@ export WFD_SINK_EMBED_TITLE="${WFD_SINK_EMBED_TITLE:-O+ Connect}"
 
 mkdir -p "$LOG_DIR"
 ELECTRON="$ROOT/node_modules/.bin/electron"
+QUIT_MARKER="${OC_QUIT_MARKER:-$LOG_DIR/ui-quit}"
+export OC_QUIT_MARKER="$QUIT_MARKER"
 
 say() { printf '[run-lan %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
@@ -146,7 +159,7 @@ stop_all() {
   stop_pidfile "$LOG_DIR/rc-service.pid"
   stop_pidfile "$LOG_DIR/auto-accept.pid"
   kill_worktree_services
-  rm -f "$LOG_DIR/run-lan.pid"
+  rm -f "$LOG_DIR/run-lan.pid" "$QUIT_MARKER"
 }
 
 wait_file() {  # wait_file <chemin> <secondes>
@@ -272,6 +285,18 @@ status() {
   [ -f "$LOG_DIR/harness-internal.log" ] && grep -E 'WINDOW did-finish-load|UNCAUGHT|REJECTION|SPAWN.*phoneCast|SELF-EXIT' "$LOG_DIR/harness-internal.log" | tail -n 6 | sed 's/^/    /'
   return 0
 }
+
+if [ "$MODE" = show ]; then
+  pid=$(cat "$LOG_DIR/electron.pid" 2>/dev/null || true)
+  if [ -z "$pid" ] || ! pid_alive "$pid"; then
+    say "aucune UI vivante ($LOG_DIR/electron.pid absent ou pid mort) — lancer ./scripts/run-lan.sh --daemon d'abord"
+    exit 1
+  fi
+  say "réaffichage de la fenêtre (2e instance Electron -> second-instance, UI pid $pid)"
+  HARNESS_NO_DSP=1 HARNESS_EXIT_MS=15000 timeout 12 "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >/dev/null 2>&1 || true
+  say "réaffichage demandé"
+  exit 0
+fi
 
 if [ "$MODE" = stop ]; then
   say "arrêt groupé"
@@ -449,6 +474,7 @@ while :; do
   kill_scoped_electrons
   sleep 0.5
   printf '===== %s UI officielle (HARNESS_EXIT_MS=%s DISPLAY=%s) =====\n' "$(date -Is)" "$EXIT_MS" "$DISPLAY" >> "$LOG_DIR/harness.log"
+  rm -f "$QUIT_MARKER"
   say "lancement UI officielle (run borné ${EXIT_MS}ms)"
   if [ "$EXIT_MS" -gt 0 ]; then
     timeout "$HARD" "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
@@ -461,6 +487,10 @@ while :; do
   rm -f "$LOG_DIR/electron.pid"
   say "UI sortie (code $rc) — $(grep -cE 'UNCAUGHT|REJECTION' "$HARNESS_LOG" 2>/dev/null) UNCAUGHT/REJECTION cumulés, $(grep -c 'WINDOW did-finish-load' "$HARNESS_LOG" 2>/dev/null) fenêtre(s) chargée(s)"
   grep -E 'onAgentFound|phoneCast|SELF-EXIT' "$HARNESS_LOG" 2>/dev/null | tail -n 3 | sed 's/^/    /'
+  if [ -f "$QUIT_MARKER" ]; then
+    say "quit demandé depuis l'application ($(head -n 1 "$QUIT_MARKER" 2>/dev/null)) — arrêt groupé"
+    break
+  fi
 
   [ "$DURATION" -gt 0 ] && [ "$(elapsed)" -ge "$DURATION" ] && break
   [ "$LOOP" = 1 ] || break

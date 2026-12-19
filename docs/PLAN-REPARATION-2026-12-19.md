@@ -157,3 +157,17 @@ Audit du 19/12 (pile cast-service encore active, log `/tmp/oc-lan/cast-service.l
 Relecture indépendante (`verifier`) : 2 défauts corrigés dans T55 `d5731b7` (escalade réelle de la reprise, plage de débit dérivée de la cible) + points mineurs ; odmf 118/118, ipc 52/52, e2e 58/58, trigger 35/35, engine 255/255, dsp 156/156, filetransfer 96/96, rc 68/68, shim 215/215, media VERDICT OK.
 
 Ces correctifs sont couverts par les selftests mais **n'ont pas encore été rejoués sur le téléphone** : validation réelle à refaire (session 10 min, coupure volontaire → reprise auto du miroir).
+
+---
+
+## 9. Cycle de vie de l'app PC (19/12 soir)
+
+L'app PC officielle 16.0.33 tourne sous Electron/harnais (`harness/harness-main.js`) ; le cycle de vie est traité côté harnais, sans patcher le bundle officiel :
+
+- **Fermer la fenêtre (X)** = arrière-plan : le handler officiel fait `preventDefault()+hide()` (conservé), l'app reste vivante, le miroir en cours continue ; une icône tray « O+ Connect » (`resources/assets/icon/iconNew.png`) porte un menu **Ouvrir O+ Connect** (réaffiche la fenêtre) / **Quitter O+ Connect** et un clic sur l'icône réaffiche la fenêtre.
+- **Quitter** (menu tray, ou bouton Quitter de l'UI qui envoie déjà `close_and_quit_program`) = nettoyage officiel puis sortie : le harnais émet `ipc_main_event` `close_and_quit_program` (sender = `webContents` de la fenêtre principale, à défaut un sender factice), garde un watchdog de 8 s (sortie directe + enfants tués) et écrit le marqueur `OC_QUIT_MARKER` (`quit pid=<pid> code=<code> <ISO>`). `run-lan.sh` lit ce marqueur et fait l'**arrêt groupé** de la pile (cast-service, dsp-service, rc-service, auto-accept, Electron, sockets), au premier plan comme en `--daemon`.
+- **Garde boucle `before-quit`** : ≥ 2 `before-quit` en 1,5 s (`app.quit()` officiel qui boucle quand le hash vaut `#/`) → sortie directe (`app.exit(0)` + `process.exit(0)` après 1 s).
+- **`--show`** (`./scripts/run-lan.sh --show`) : si l'UI vivante est cachée, lance une 2e instance bornée (12 s) ; l'app officielle single-instance réaffiche la fenêtre via `second-instance`.
+- **Env** : `OC_TRAY=0` désactive l'icône tray ; `OC_QUIT_MARKER` surcharge le chemin du marqueur (défaut `$LOG_DIR/ui-quit`, supprimé par `stop_all`) ; `OC_TEST_CLOSE_MS` / `OC_TEST_QUIT_MS` sont des hooks de test (fermeture / Quitter programmés).
+- **Test isolé** : `bash harness/lifecycle-selftest.sh` (4 tests, sans téléphone ni services : fermer → hide+tray puis Quitter → marqueur code 0 ; Quitter seul ; `OC_TRAY=0` ; second-instance réaffiche le primaire caché) — 21 vérifications vertes.
+- **Limites** : l'icône tray dépend du DE (GNOME avec `ubuntu-appindicators` : OK ici ; sans indicateur, fermer la fenêtre laisse l'app sans icône → utiliser `OC_TRAY=0` et `--show`, ou le bouton Quitter de l'UI) ; le `TypeError` de la mini-fenêtre au nettoyage officiel reste journalisé sans effet ; à revalider sur la pile live après redémarrage `./scripts/run-lan.sh --stop && ./scripts/run-lan.sh --daemon`.

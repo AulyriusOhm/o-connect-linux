@@ -267,8 +267,19 @@ net.connect = function (...args) {
   return origConnect.apply(this, args);
 };
 
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain } = require('electron');
 const SHOTS = path.join(HARNESS_ROOT, 'logs', 'shots');
+
+const TRAY_ENABLED = process.env.OC_TRAY !== '0';
+const QUIT_MARKER = process.env.OC_QUIT_MARKER || '';
+const TEST_CLOSE_MS = Number(process.env.OC_TEST_CLOSE_MS || 0);
+const TEST_QUIT_MS = Number(process.env.OC_TEST_QUIT_MS || 0);
+const AUX_URL_RE = /#\/(minwindows|picture_preview_window|prewindows|about|hover_menu|context_menu|test)\b/;
+let tray = null;
+let mainWindow = null;
+let anyWindowCreated = false;
+let selfExit = false;
+let quitRequested = false;
 
 if (process.env.HARNESS_USER_DATA) {
   fs.mkdirSync(process.env.HARNESS_USER_DATA, { recursive: true });
@@ -286,15 +297,27 @@ if (process.env.HARNESS_HEADLESS === '1') {
 for (const ev of ['before-quit', 'will-quit', 'quit', 'window-all-closed', 'activate']) {
   app.on(ev, () => log('APP event ' + ev + ' windows=' + BrowserWindow.getAllWindows().length));
 }
+function writeQuitMarker(code) {
+  if (!QUIT_MARKER) return;
+  const line = 'quit pid=' + process.pid + ' code=' + code + ' ' + new Date().toISOString();
+  try {
+    fs.writeFileSync(QUIT_MARKER, line + '\n');
+    log('QUIT marker écrit ' + QUIT_MARKER);
+  } catch (e) {
+    log('QUIT marker échec: ' + e.message);
+  }
+}
 for (const fn of ['quit', 'exit', 'relaunch']) {
   const orig = app[fn];
   app[fn] = function (...args) {
+    if (fn === 'exit' && !selfExit && anyWindowCreated) quitRequested = true;
     const stack = String(new Error().stack).split('\n').slice(1, 6).join(' | ');
     log('APP call ' + fn + '(' + args.map((a) => String(a)).join(',') + ') from ' + stack);
     return orig.apply(this, args);
   };
 }
 process.on('exit', (code) => {
+  if (quitRequested) writeQuitMarker(code);
   killChildren();
   log('PROCESS exit code=' + code);
 });
@@ -306,6 +329,7 @@ if (EXIT_MS > 0) {
     log('SELF-EXIT after ' + EXIT_MS + 'ms windows=' + n);
     // app.quit() loops on the official before-quit handler (background.js:2:379956: the hash
     // "#/" branch calls app.quit() again) and hides the window on non-win; exit directly.
+    selfExit = true;
     app.exit(0);
     setTimeout(() => {
       log('SELF-EXIT forced process.exit(0)');
@@ -317,12 +341,20 @@ if (EXIT_MS > 0) {
 app.on('browser-window-created', (_e, win) => {
   const id = win.id;
   const tag = 'win#' + id;
+  anyWindowCreated = true;
   log('WINDOW created ' + tag + ' bounds=' + JSON.stringify(win.getBounds()) + ' show=' + win.isVisible());
   win.on('show', () => log('WINDOW show ' + tag));
   win.on('ready-to-show', () => log('WINDOW ready-to-show ' + tag));
-  win.on('closed', () => log('WINDOW closed ' + tag));
+  win.on('close', () => log('WINDOW close request ' + tag));
+  win.on('hide', () => log('WINDOW hidden ' + tag));
+  win.on('closed', () => {
+    log('WINDOW closed ' + tag);
+    if (mainWindow === win) mainWindow = null;
+  });
   win.webContents.on('did-finish-load', () => {
-    log('WINDOW did-finish-load ' + tag + ' url=' + win.webContents.getURL() + ' title=' + win.getTitle());
+    const url = win.webContents.getURL();
+    log('WINDOW did-finish-load ' + tag + ' url=' + url + ' title=' + win.getTitle());
+    if (!AUX_URL_RE.test(url)) mainWindow = win;
     try {
       fs.mkdirSync(SHOTS, { recursive: true });
       win.webContents.capturePage().then((img) => {
@@ -341,6 +373,100 @@ app.on('browser-window-created', (_e, win) => {
 
 app.on('web-contents-created', (_e, wc) => {
   wc.on('render-process-gone', (_ev, d) => log('WEB render-process-gone type=' + wc.getType() + ' ' + JSON.stringify(d)));
+});
+
+function findMainWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
+  const wins = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed());
+  return wins.find((w) => !AUX_URL_RE.test(w.webContents ? w.webContents.getURL() : '')) || wins[0] || null;
+}
+
+function showMainWindow(why) {
+  const win = findMainWindow();
+  if (!win) {
+    log('TRAY aucune fenêtre à afficher (' + why + ')');
+    return false;
+  }
+  try {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    try { win.setSkipTaskbar(false); win.moveTop(); win.focus(); } catch (_) {}
+    log('TRAY show fenêtre ' + win.id + ' (' + why + ')');
+    return true;
+  } catch (e) {
+    log('TRAY show fenêtre ' + win.id + ' échec (' + why + '): ' + e.message);
+    return false;
+  }
+}
+
+function quitApp(why) {
+  if (quitRequested) return;
+  quitRequested = true;
+  log('QUIT demandé (' + why + ')');
+  const win = findMainWindow();
+  const sender = win && win.webContents && !win.webContents.isDestroyed()
+    ? win.webContents
+    : { session: { _partition: 'client' }, isDestroyed: () => true, id: -1 };
+  try {
+    ipcMain.emit('ipc_main_event', { sender }, { name: 'close_and_quit_program', data: null });
+  } catch (e) {
+    log('QUIT émission ipc_main_event échouée: ' + e.message);
+    killChildren();
+    app.exit(0);
+    return;
+  }
+  const wd = setTimeout(() => {
+    log('QUIT délai dépassé -> sortie directe');
+    killChildren();
+    app.exit(0);
+  }, 8000);
+  wd.unref?.();
+}
+
+function setupTray() {
+  if (!TRAY_ENABLED) {
+    log('TRAY désactivé (OC_TRAY=0)');
+    return;
+  }
+  try {
+    let iconPath = path.join(RES, 'assets', 'icon', 'iconNew.png');
+    let img = nativeImage.createFromPath(iconPath);
+    if (img.isEmpty()) {
+      log('TRAY icône vide: ' + iconPath + ' -> essai icon.jpg');
+      iconPath = path.join(RES, 'assets', 'icon', 'icon.jpg');
+      img = nativeImage.createFromPath(iconPath);
+    }
+    if (img.isEmpty()) log('TRAY icône vide: ' + iconPath);
+    tray = new Tray(img);
+    tray.setToolTip('O+ Connect');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Ouvrir O+ Connect', click: () => showMainWindow('menu') },
+      { type: 'separator' },
+      { label: 'Quitter O+ Connect', click: () => quitApp('tray') },
+    ]));
+    tray.on('click', () => showMainWindow('clic tray'));
+    log('TRAY créé (icône ' + iconPath + ')');
+  } catch (e) {
+    tray = null;
+    log('TRAY impossible: ' + (e && e.message ? e.message : String(e)));
+  }
+}
+
+let beforeQuitHits = [];
+app.on('before-quit', () => {
+  if (selfExit) return;
+  const now = Date.now();
+  beforeQuitHits = beforeQuitHits.filter((t) => now - t < 1500);
+  beforeQuitHits.push(now);
+  log('APP before-quit guard hits=' + beforeQuitHits.length);
+  if (beforeQuitHits.length >= 2) {
+    log('QUIT boucle before-quit détectée -> sortie directe');
+    quitRequested = true;
+    killChildren();
+    selfExit = true;
+    app.exit(0);
+    setTimeout(() => process.exit(0), 1000).unref?.();
+  }
 });
 
 log('requiring official background.js');
@@ -373,4 +499,13 @@ if (process.env.HARNESS_NO_DSP !== '1') {
 
 app.whenReady().then(() => {
   log('app ready, windows=' + BrowserWindow.getAllWindows().length);
+  setupTray();
+  if (TEST_CLOSE_MS > 0) {
+    setTimeout(() => {
+      const w = findMainWindow();
+      log('TEST close fenêtre ' + (w ? w.id : '-'));
+      if (w) w.close();
+    }, TEST_CLOSE_MS).unref?.();
+  }
+  if (TEST_QUIT_MS > 0) setTimeout(() => quitApp('test'), TEST_QUIT_MS).unref?.();
 });
