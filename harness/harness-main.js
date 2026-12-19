@@ -281,6 +281,59 @@ let anyWindowCreated = false;
 let selfExit = false;
 let quitRequested = false;
 
+const NATIVE_FRAME = process.platform === 'linux' && process.env.OC_NATIVE_FRAME !== '0';
+const REAL_ELECTRON = require('electron');
+const ORIG_BROWSER_WINDOW = REAL_ELECTRON.BrowserWindow;
+
+function isMainWindowOptions(opts) {
+  if (!opts || typeof opts !== 'object') return false;
+  if (opts.isMain === true) return true;
+  const args = opts.webPreferences && opts.webPreferences.additionalArguments;
+  return Array.isArray(args) && args.includes('--window-type=main');
+}
+
+function withNativeFrame(opts) {
+  const o = { ...opts, frame: true, useContentSize: true };
+  delete o.titleBarStyle;
+  delete o.trafficLightPosition;
+  delete o.transparent;
+  delete o.vibrancy;
+  delete o.visualEffectState;
+  delete o.backgroundColor;
+  delete o.isMain;
+  return o;
+}
+
+const HARNESS_BROWSER_WINDOW = NATIVE_FRAME
+  ? new Proxy(ORIG_BROWSER_WINDOW, {
+      construct(target, args) {
+        const [opts, ...rest] = args;
+        if (isMainWindowOptions(opts)) {
+          log('WINDOW frame natif forcé (main)');
+          return Reflect.construct(target, [withNativeFrame(opts), ...rest]);
+        }
+        return Reflect.construct(target, args);
+      },
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    })
+  : ORIG_BROWSER_WINDOW;
+
+const ELECTRON_PROXY = new Proxy(REAL_ELECTRON, {
+  get(target, prop) {
+    if (prop === 'BrowserWindow') return HARNESS_BROWSER_WINDOW;
+    return Reflect.get(target, prop, target);
+  },
+});
+
+const origModuleLoad = Module._load;
+Module._load = function (request) {
+  if (request === 'electron') return ELECTRON_PROXY;
+  return origModuleLoad.apply(this, arguments);
+};
+
 if (process.env.HARNESS_USER_DATA) {
   fs.mkdirSync(process.env.HARNESS_USER_DATA, { recursive: true });
   app.setPath('userData', process.env.HARNESS_USER_DATA);

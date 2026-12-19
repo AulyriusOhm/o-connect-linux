@@ -3,8 +3,10 @@
 #   bash harness/lifecycle-selftest.sh
 #
 # Vérifie : fermer la fenêtre = arrière-plan (hide + icône tray), Quitter = nettoyage
-# officiel + marqueur OC_QUIT_MARKER, OC_TRAY=0, second-instance réaffiche la fenêtre cachée.
-# Prérequis : harness/app construit (bash harness/reset.sh), DISPLAY accessible (défaut :0).
+# officiel + marqueur OC_QUIT_MARKER, OC_TRAY=0, second-instance réaffiche la fenêtre cachée,
+# cadre natif de la fenêtre principale (boutons réduire/agrandir/fermer).
+# Prérequis : harness/app construit (bash harness/reset.sh), DISPLAY accessible (défaut :0),
+# wmctrl et xprop disponibles.
 # Isolation : un dossier temp par test (HARNESS_USER_DATA, sockets, logs, marqueur), aucun
 # service lancé (HARNESS_NO_DSP=1). Ne touche jamais une pile live, ne lance jamais run-lan.sh
 # et ne tue que les pids Electron qu'il a lui-même lancés (jamais de pkill par motif).
@@ -15,6 +17,8 @@ APP="$ROOT/harness/app/resources/app"
 
 [ -x "$ELECTRON" ] || { echo "electron absent: $ELECTRON (node_modules manquant)"; exit 1; }
 [ -f "$APP/harness-main.js" ] || { echo "harness/app absent: lancer bash harness/reset.sh d'abord"; exit 1; }
+command -v wmctrl >/dev/null || { echo "wmctrl requis"; exit 1; }
+command -v xprop >/dev/null || { echo "xprop requis"; exit 1; }
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/oc-lifecycle-XXXXXX") || exit 1
 CHECKS=0
@@ -140,6 +144,37 @@ if kill -0 "$PID" 2>/dev/null; then
 else
   ok "primaire arrêté par SIGTERM (pid exact)"
 fi
+
+echo "== 5. cadre natif de la fenêtre principale (réduire / agrandir / fermer) =="
+D="$TMP/t5"
+DISPLAY="${DISPLAY:-:0}" wmctrl -l > "$TMP/t5-before.txt" 2>/dev/null || true
+start_iso "$D" HARNESS_EXIT_MS=6000
+PID5=$STARTED_PID
+loaded=0
+for i in $(seq 1 80); do
+  grep -qE 'WINDOW did-finish-load win#[0-9]+' "$D/internal.log" 2>/dev/null && { loaded=1; break; }
+  sleep 0.25
+done
+[ "$loaded" = 1 ] && ok "fenêtre principale chargée" || fail "fenêtre principale chargée attendue dans $D/internal.log"
+check_log "$D/internal.log" "WINDOW frame natif forcé (main)" "cadre natif forcé sur la fenêtre principale"
+wid=""
+for i in $(seq 1 20); do
+  wid=$(DISPLAY="${DISPLAY:-:0}" wmctrl -l 2>/dev/null | comm -13 <(sort "$TMP/t5-before.txt") - | awk '/O\+ Connect$/ {print $1}' | head -1)
+  [ -n "$wid" ] && break
+  sleep 0.25
+done
+if [ -n "$wid" ]; then
+  hints=$(DISPLAY="${DISPLAY:-:0}" xprop -id "$wid" _MOTIF_WM_HINTS 2>/dev/null || true)
+  case "$hints" in
+    *"= 0x2, 0x0, 0x1"*) ok "décorations natives demandées (boutons réduire/agrandir/fermer)" ;;
+    *) fail "_MOTIF_WM_HINTS attendu avec décorations=1, obtenu: $hints" ;;
+  esac
+else
+  fail "fenêtre X de la fenêtre principale introuvable (wmctrl)"
+fi
+wait "$PID5" 2>/dev/null
+RC5=$?
+[ "$RC5" = 0 ] && ok "sortie code 0 (rc=$RC5)" || fail "sortie code 0 attendue, rc=$RC5"
 
 if [ "$FAILS" = 0 ]; then
   echo "SELF-CHECK LIFECYCLE OK ($CHECKS vérifications)"

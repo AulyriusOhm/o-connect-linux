@@ -19,6 +19,7 @@
 #   HARNESS_EXIT_MS=0                durée d'un run Electron (0 = UI sans limite, défaut ; la boucle relance si >0)
 #   OC_LAN_LOOP=1                   relance l'UI officielle quand elle sort (1) ; sinon un seul run
 #   OC_TRAY=0                       désactive l'icône tray de l'app (fermer la fenêtre = arrière-plan muet)
+#   OC_NATIVE_FRAME=0               désactive le cadre natif Linux de la fenêtre principale (boutons réduire/agrandir/fermer)
 #   OC_QUIT_MARKER=...              marqueur écrit par l'app sur « Quitter » (défaut $LOG_DIR/ui-quit)
 #   WFD_SINK_EMBED=1                miroir 14.x dans un conteneur X11 calé sur l'app (0=fenêtre autonome)
 #   WFD_SINK_EMBED_TITLE='O+ Connect' titre exact de la fenêtre app suivie
