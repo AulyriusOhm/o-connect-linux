@@ -361,8 +361,9 @@ résidu), commandes debian/fedora/suse, `status`, et la publication
 
 - `oconnect-update status` : configuration effective, version vue, dernier état,
   chemins de l'état, du journal et du cache.
-- `Erreur : HTTP 401/403` → jeton absent/invalide ou dépôt privé sans
-  `UPDATE_TOKEN`.
+- `Erreur : HTTP 401/403` ou `manifeste invalide : JSON illisible` (page HTML de
+  connexion Gitea) → jeton absent/invalide ou dépôt privé sans `UPDATE_TOKEN`
+  (renseigner `~/.config/oconnect/update.conf`, chmod 600).
 - `Erreur : distribution non prise en charge` → renseigner `OC_UPDATE_DISTRO`
   (`debian`, `fedora` ou `suse`) ou vérifier `/etc/os-release`.
 - `Erreur : sha256 incorrect` → artefact corrompu ou manifeste désynchronisé :
