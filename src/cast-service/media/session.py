@@ -435,7 +435,8 @@ class GstMediaSession(MediaSession):
         self._runner.post(lambda: self._emit_local_candidate(mlineindex, candidate))
 
     def _emit_local_candidate(self, mlineindex: int, candidate: str) -> None:
-        if not sdp_tools.is_useful_ice_candidate(candidate):
+        local_ip = os.environ.get("CAST_SERVER_IP") or os.environ.get("DSP_LOCAL_IP") or ""
+        if not sdp_tools.is_useful_ice_candidate(candidate, local_ip):
             with self._state_lock:
                 self._candidates_filtered += 1
             log.info("CANDIDATE local filtré (IPv4 LAN + srflx seulement): %s",

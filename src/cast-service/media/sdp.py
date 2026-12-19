@@ -129,13 +129,14 @@ def strip_rtcp_mux_only(sdp: str) -> str:
     return _join_lines(epure, separator, trailing)
 
 
-def is_useful_ice_candidate(candidate: str) -> bool:
+def is_useful_ice_candidate(candidate: str, local_ip: str | None = None) -> bool:
     """Candidat ICE local à annoncer au téléphone (B7 : IPv4 LAN + srflx seulement).
 
     Les candidats IPv6 (host/srflx), TCP (actif/passif) et loopback ne servent pas
     au lien LAN PC <-> téléphone : 12 des 21 candidats du run réel 2026-12-18
     étaient de ce bruit. On garde les `typ host` IPv4 non loopback et les
-    `typ srflx` IPv4, transport UDP uniquement.
+    `typ srflx` IPv4, transport UDP uniquement, et avec `local_ip` on écarte le
+    srflx en LAN (le téléphone 17.x envoie alors par l'IP publique du routeur).
     """
     if not isinstance(candidate, str) or not candidate.strip():
         return False
@@ -155,7 +156,12 @@ def is_useful_ice_candidate(candidate: str) -> bool:
     typ_index = fields.index("typ")
     if typ_index + 1 >= len(fields):
         return False
-    return fields[typ_index + 1].lower() in ("host", "srflx")
+    typ = fields[typ_index + 1].lower()
+    if typ not in ("host", "srflx"):
+        return False
+    if local_ip and typ == "srflx" and "." in local_ip:
+        return False
+    return True
 
 
 def _same_ipv4_subnet(address: str, local_ip: str) -> bool:

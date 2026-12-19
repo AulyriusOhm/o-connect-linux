@@ -387,6 +387,11 @@ def check_sdp_units() -> bool:
     ]
     mauvais = [c for c, attendu in cas
                if sdp_tools.is_useful_ice_candidate(c) is not attendu]
+    mauvais += [c for c, attendu in (
+        ("candidate:25 1 UDP 1763705599 86.202.67.49 59040 typ srflx "
+         "raddr 192.168.42.71 rport 59040", False),
+        ("candidate:7 1 UDP 2015363839 192.168.42.71 59040 typ host", True),
+    ) if sdp_tools.is_useful_ice_candidate(c, "192.168.42.71") is not attendu]
     print(f"  {'OK   ' if not mauvais else 'ÉCHEC '} filtre ICE : IPv4 UDP host/srflx "
           f"({len(cas)} cas, {len(mauvais)} écart(s))")
     ok = ok and not mauvais
