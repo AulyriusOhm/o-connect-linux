@@ -142,3 +142,16 @@
 
 Commits du jour : `c9ec06f` (filtre ICE distant), `5ca53f3` (srflx), `3f14421`
 (cible 720x1568@30), `6e5110f` (lot F+G), `d4db4a7`/`5a7d59a`/`5dbbfa3` (docs).
+
+## 8. Correctifs du 19/12 soir (audit)
+
+Audit du 19/12 (pile cast-service encore active, log `/tmp/oc-lan/cast-service.log`) : la session média ne se fermait pas réellement sur erreur, le miroir ne reprenait pas seul après échec ICE, la plage de débit retombait à 10 000 kbps quand la fenêtre était inconnue (17:11:40), `bitrate=0kbps` apparaissait par intermittence dans MEDIA STATS, le log TIMESYNC était noyé (21 065 lignes) et l'échec `adb code 1` (17:29:39) ne disait pas pourquoi.
+
+- **Fermeture réelle de la session média sur erreur** : `_handle_error` ferme désormais le média (`close_media=True`) ; `_handle_audio_error` ferme la seule session média audio (le bus vidéo reste intact).
+- **Reprise auto du miroir** après échec ICE, lien perdu ou `MediaSession` impossible : `SignalingServer.schedule_restart` (délais 3 s / 10 s / 30 s, max 3 tentatives). Elle est annulée par `/stop_mirror`, `/stop_all_cast`, `REMOTE_DISCONNECT`, `/start_mirror` ou une nouvelle session. Le trigger de relance passe par `synergy_trigger.notify_start_mirror`, injecté depuis `main.py`. Désactivation : `CAST_AUTO_RESTART=0` ; délais surchargeables : `CAST_RESTART_DELAYS="3,10,30"`.
+- **Plage de débit** : `1280x720` (500..2000 kbps) dès que `main_window_bounds` est inconnue, même avec une cible `/start_mirror` 720x1568 — corrige le `10 000 kbps` du 17:11:40.
+- **Qualité** : la largeur cible est plafonnée par le palier de la fenêtre (`quality.window_width_cap`) en plus d'`image_quality` (`auto`/720 → 720 ; 1080 → 1080 seulement si la fenêtre le soutient, sinon 720).
+- **Mesure bitrate** : max `bytes-received` agrégé, horodatage à la réception, intervalle < 0,25 s ignoré — fin du `bitrate=0kbps` intermittent.
+- **Bruit** : log TIMESYNC limité à 1 ligne / 5 s (UDP et trames TCP ; erreurs toujours journalisées) ; `emulator_trigger` remonte le code et la dernière ligne stderr d'`adb` en cas d'échec (timeout inchangé, non bloquant).
+
+Ces correctifs sont couverts par les selftests mais **n'ont pas encore été rejoués sur le téléphone** : validation réelle à refaire (session 10 min, coupure volontaire → reprise auto du miroir).

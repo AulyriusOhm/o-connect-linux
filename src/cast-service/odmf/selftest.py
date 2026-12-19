@@ -484,6 +484,146 @@ async def check_signaling() -> None:
           "T48 : CAST_VIDEO_ONLY=1 -> pas d'offre audio")
 
 
+async def _open_pair(server, port):
+    phone_key = Identity.generate()
+    video = PhoneSocket(server.identity, port, "12345678")
+    audio = PhoneSocket(server.identity, port, "0000000123456")
+    await video.open()
+    await audio.open()
+    await video.authenticate(server.identity, phone_key)
+    await audio.authenticate(server.identity, phone_key)
+    await video.pair()
+    await audio.pair()
+    return video, audio
+
+
+async def check_restart_and_bitrate() -> None:
+    section("(d) plage de débit — bounds vide + cible /start_mirror (repli 1280x720)")
+    factory = FakeMediaFactory()
+    logs: list[str] = []
+    server = SignalingServer(factory=factory,
+                             cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                             identity=Identity.generate(), events=RecordingEvents(),
+                             log=logs.append)
+    port = await server.start()
+    server.start_mirror({"deviceId": "dev-1272", "phone_width": 1272,
+                         "phone_height": 2772, "image_quality": "auto"})
+    video, audio = await _open_pair(server, port)
+    await video.drain(0.1)
+    media = factory.sessions[0]
+    check(media.calls and media.calls[0][0] == "set_bitrate_range"
+          and media.calls[0][1:] == (500, 2000),
+          "bounds vide + cible /start_mirror 1272x2772 auto -> plage 500..2000",
+          str(media.calls[:1]))
+    check(any("repli 1280x720" in line for line in logs),
+          "log 'repli 1280x720 (fenêtre inconnue)' présent",
+          next((line for line in logs if "repli 1280x720" in line), ""))
+    video.close()
+    audio.close()
+    await server.stop()
+    await asyncio.sleep(0.05)
+
+    section("(d) cap qualité — largeur cible plafonnée par le palier de la fenêtre")
+    check(ControlConfig(width=1272, height=2772, image_quality="1080",
+                        main_window_bounds={"width": 800, "height": 600}
+                        ).target_resolution() == (720, 1568, False),
+          "1080 + fenêtre 800x600 -> 720x1568")
+    check(ControlConfig(width=1272, height=2772, image_quality="1080",
+                        main_window_bounds={"width": 1920, "height": 1080}
+                        ).target_resolution() == (1080, 2354, False),
+          "1080 + fenêtre 1920x1080 -> 1080x2354")
+    check(ControlConfig(width=1272, height=2772,
+                        image_quality="1080").target_resolution() == (720, 1568, False),
+          "1080 sans bounds -> 720x1568 (repli 1280x720)")
+    check(ControlConfig(width=1272, height=2772, image_quality="auto",
+                        main_window_bounds={"width": 800, "height": 600}
+                        ).target_resolution() == (720, 1568, False),
+          "auto + fenêtre 800x600 -> 720x1568")
+
+    section("(d) erreur média — fermeture réelle + reprise auto bornée")
+    restarts: list[dict] = []
+    events = RecordingEvents()
+    logs_r: list[str] = []
+    factory_r = FakeMediaFactory()
+    server_r = SignalingServer(factory=factory_r,
+                               cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                               identity=Identity.generate(), events=events,
+                               log=logs_r.append,
+                               on_restart=lambda params: restarts.append(params) or True,
+                               restart_delays=(0.05,))
+    port_r = await server_r.start()
+    params = {"deviceId": "dev-restart", "phone_width": 1272,
+              "phone_height": 2772, "image_quality": "auto"}
+    server_r.start_mirror(params)
+    video_r, audio_r = await _open_pair(server_r, port_r)
+    media_r, audio_media_r = factory_r.sessions
+    media_r.fail("connexion WebRTC en échec")
+    await asyncio.sleep(0.15)
+    check("onCastFailed" in events.names() and "onCastEnd" in events.names(),
+          "erreur média : onCastFailed ET onCastEnd émis", str(events.names()))
+    check(media_r.closed is True and audio_media_r.closed is True,
+          "erreur média : pipelines vidéo ET audio fermés (close_media=True)")
+    check(len(restarts) == 1 and restarts[0] == params,
+          "erreur média : reprise auto avec les paramètres mémorisés",
+          f"{len(restarts)} appel(s), phone_width="
+          f"{restarts[0].get('phone_width') if restarts else '-'}")
+    check(any("reprise auto" in line for line in logs_r),
+          "log 'reprise auto' présent",
+          next((line for line in logs_r if "reprise auto" in line), ""))
+    check(server_r.sessions == [], "session retirée du registre après erreur")
+    server_r.schedule_restart("encore")
+    await asyncio.sleep(0.1)
+    check(len(restarts) == 1,
+          "borne des tentatives : aucune nouvelle reprise au-delà de restart_delays",
+          f"{len(restarts)} appel(s)")
+    video_r.close()
+    audio_r.close()
+    await server_r.stop()
+    await asyncio.sleep(0.05)
+
+    section("(d) stop_mirror annule une reprise en attente")
+    restarts5: list[dict] = []
+    factory5 = FakeMediaFactory()
+    server5 = SignalingServer(factory=factory5,
+                              cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                              identity=Identity.generate(), events=RecordingEvents(),
+                              log=lambda message: None,
+                              on_restart=lambda params: restarts5.append(params) or True,
+                              restart_delays=(0.2,))
+    port5 = await server5.start()
+    video5, audio5 = await _open_pair(server5, port5)
+    factory5.sessions[0].fail("ICE en échec")
+    await asyncio.sleep(0.05)
+    server5.stop_mirror()
+    await asyncio.sleep(0.3)
+    check(not restarts5, "stop_mirror annule la reprise auto programmée", str(restarts5))
+    video5.close()
+    audio5.close()
+    await server5.stop()
+    await asyncio.sleep(0.05)
+
+    section("(d) REMOTE_DISCONNECT n'entraîne aucune reprise")
+    restarts6: list[dict] = []
+    factory6 = FakeMediaFactory()
+    server6 = SignalingServer(factory=factory6,
+                              cfg=ControlConfig(port=0, host="127.0.0.1", fps=60),
+                              identity=Identity.generate(), events=RecordingEvents(),
+                              log=lambda message: None,
+                              on_restart=lambda params: restarts6.append(params) or True,
+                              restart_delays=(0.05,))
+    port6 = await server6.start()
+    video6, audio6 = await _open_pair(server6, port6)
+    await video6.send({"cmd": "customBroadcast", "data": {"msg": json.dumps(
+        {"COMMAND": "REMOTE_DISCONNECT", "error": "Source Release"})}})
+    await asyncio.sleep(0.1)
+    check(not restarts6,
+          "REMOTE_DISCONNECT : aucune reprise auto déclenchée", str(restarts6))
+    video6.close()
+    audio6.close()
+    await server6.stop()
+    await asyncio.sleep(0.05)
+
+
 def cfg_fields_ok(cfg) -> bool:
     return (cfg.component_name == "" and cfg.application_name == ""
             and cfg.cast_mode == 0 and cfg.welt_auto_hide is True
@@ -550,6 +690,7 @@ def main() -> int:
     check_auth()
     check_commands()
     asyncio.run(check_signaling())
+    asyncio.run(check_restart_and_bitrate())
     return report()
 
 

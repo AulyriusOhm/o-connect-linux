@@ -8,8 +8,8 @@ quand le PC envoie au téléphone le service intent `PcCastEngineService`
 `docs/HEYCAST-WFD-14.md`, `docs/CAST-E2E.md` §6).
 
 Ce module exécute ce trigger `adb` en sous-processus **non bloquant** (timeout
-court, sorties ignorées) : il ne doit jamais ralentir ni casser la réponse
-`/start_mirror` attendue par le main Electron.
+court, stderr capturé pour remonter la cause en cas d'échec) : il ne doit jamais
+ralentir ni casser la réponse `/start_mirror` attendue par le main Electron.
 
 Env :
   * `OC_EMULATOR_CAST_TRIGGER` : `1` (défaut) active, `0` désactive ;
@@ -94,7 +94,7 @@ def trigger(log: Optional[Callable[[str], None]] = None) -> Optional[subprocess.
     argv = command()
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except (OSError, ValueError) as exc:
         log(f"trigger cast émulateur non lancé ({argv[0]}): {exc}")
         return None
@@ -109,11 +109,11 @@ def trigger(log: Optional[Callable[[str], None]] = None) -> Optional[subprocess.
 def _reap(proc: subprocess.Popen, timeout: float,
           log: Callable[[str], None]) -> None:
     try:
-        code = proc.wait(timeout=timeout)
+        _out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
-            proc.wait(timeout=1.0)
+            proc.communicate(timeout=1.0)
         except (OSError, subprocess.TimeoutExpired):
             pass
         log(f"trigger cast émulateur : timeout {timeout:g}s, adb tué (pid={proc.pid})")
@@ -121,7 +121,14 @@ def _reap(proc: subprocess.Popen, timeout: float,
     except OSError as exc:
         log(f"trigger cast émulateur : attente adb échouée ({exc})")
         return
+    code = proc.returncode
     if code != 0:
-        log(f"trigger cast émulateur : adb code {code}")
+        line = f"trigger cast émulateur : adb code {code}"
+        text = (err or b"").decode("utf-8", "replace")
+        detail = next((part.strip() for part in reversed(text.splitlines())
+                       if part.strip()), "")
+        if detail:
+            line += f" — {detail[:200]}"
+        log(line)
     else:
         log("trigger cast émulateur : adb OK")

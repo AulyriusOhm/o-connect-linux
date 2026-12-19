@@ -42,6 +42,21 @@ FRAME_RATE_CODE_LIMITS: dict[int, tuple[int, int]] = {
 HEVC_DECODER_PROBE_WIDTH = 3120  # 0xc30
 HEVC_DECODER_PROBE_HEIGHT = 1440  # 0x5a0
 
+TIER_WIDTH_CAPS = {
+    TIER_720P_MINUS: 720,
+    TIER_1080P: 1080,
+    TIER_2K: 1440,
+    TIER_4K_PLUS: 1440,
+}
+FALLBACK_WINDOW = (1280, 720)
+
+BITRATE_RANGES = {
+    TIER_4K_PLUS: (3000, 10000),
+    TIER_2K: (10000, 10000),
+    TIER_1080P: (10000, 10000),
+    TIER_720P_MINUS: (500, 2000),
+}
+
 
 @dataclass(frozen=True)
 class BitrateRange:
@@ -65,49 +80,35 @@ class BitrateRange:
         }
 
 
-def bitrate_range(width: int, height: int) -> BitrateRange:
-    """`SetVideoResolutionAndBitrate(w, h)` — paliers officiels, seuils stricts."""
+def tier_for(width: int, height: int) -> str:
+    """Palier officiel d'une résolution, seuils stricts (aucun log)."""
     if width < 1 or height < 1:
         raise ValueError(f"[SCK] SetVideoResolutionAndBitrate failed: invalid resolution {width}x{height}")
-
     pixels = width * height
     if pixels > PIXELS_4K:
-        min_kbps, max_kbps, tier = 3000, 10000, TIER_4K_PLUS
-        log.info(
-            "[SCK] SetVideoResolutionAndBitrate: 4K+ resolution (%dx%d, %d pixels), "
-            "min=3000 kbps, max=10000 kbps",
-            width,
-            height,
-            pixels,
-        )
-    elif pixels > PIXELS_1080P:
-        min_kbps, max_kbps, tier = 10000, 10000, TIER_2K
-        log.info(
-            "[SCK] SetVideoResolutionAndBitrate: 2K resolution (%dx%d, %d pixels), "
-            "min=10000 kbps, max=10000 kbps",
-            width,
-            height,
-            pixels,
-        )
-    elif pixels > PIXELS_720P:
-        min_kbps, max_kbps, tier = 10000, 10000, TIER_1080P
-        log.info(
-            "[SCK] SetVideoResolutionAndBitrate: 1080p resolution (%dx%d, %d pixels), "
-            "min=10000 kbps, max=10000 kbps",
-            width,
-            height,
-            pixels,
-        )
-    else:
-        min_kbps, max_kbps, tier = 500, 2000, TIER_720P_MINUS
-        log.info(
-            "[SCK] SetVideoResolutionAndBitrate: 720p- resolution (%dx%d, %d pixels), "
-            "min=500 kbps, max=2000 kbps",
-            width,
-            height,
-            pixels,
-        )
+        return TIER_4K_PLUS
+    if pixels > PIXELS_1080P:
+        return TIER_2K
+    if pixels > PIXELS_720P:
+        return TIER_1080P
+    return TIER_720P_MINUS
 
+
+def bitrate_range(width: int, height: int) -> BitrateRange:
+    """`SetVideoResolutionAndBitrate(w, h)` — paliers officiels, seuils stricts."""
+    tier = tier_for(width, height)
+    pixels = width * height
+    min_kbps, max_kbps = BITRATE_RANGES[tier]
+    log.info(
+        "[SCK] SetVideoResolutionAndBitrate: %s resolution (%dx%d, %d pixels), "
+        "min=%d kbps, max=%d kbps",
+        tier,
+        width,
+        height,
+        pixels,
+        min_kbps,
+        max_kbps,
+    )
     log.info(
         "[SCK] SetVideoResolutionAndBitrate: Calculated bitrate range: min=%d kbps, max=%d kbps",
         min_kbps,
@@ -121,6 +122,19 @@ def bitrate_range(width: int, height: int) -> BitrateRange:
         min_kbps=min_kbps,
         max_kbps=max_kbps,
     )
+
+
+def window_width_cap(bounds) -> int:
+    """Largeur maximale du palier de la fenêtre UI (repli 1280x720 si inconnue)."""
+    bounds = bounds or {}
+    try:
+        bw = int(bounds.get("width") or 0)
+        bh = int(bounds.get("height") or 0)
+    except (TypeError, ValueError):
+        bw = bh = 0
+    if bw <= 0 or bh <= 0:
+        bw, bh = FALLBACK_WINDOW
+    return TIER_WIDTH_CAPS[tier_for(bw, bh)]
 
 
 def max_cast_frame_rate_code(

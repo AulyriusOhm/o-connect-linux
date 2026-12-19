@@ -297,3 +297,24 @@ est sérialisé en chaîne JSON (format natif) depuis T47.
 - **Auto-accept** : `scripts/auto-accept.py` est lancé par `scripts/run-lan.sh`
   (pidfile `auto-accept.pid`, coupé par `--stop`), `HARNESS_EXIT_MS=0` par défaut.
 - **Ré-armement KMS cast** : illimité avec backoff (1 s → 5 s → 10 s plafonné).
+
+### Correctifs du 19/12 soir (audit)
+
+- **Fermeture réelle sur erreur** : `_handle_error` ferme le média (`close_media=True`) ;
+  `_handle_audio_error` ferme la seule session média audio.
+- **Reprise auto du miroir** (échec ICE, lien perdu, `MediaSession` impossible) :
+  `SignalingServer.schedule_restart` relance le miroir à 3 s / 10 s / 30 s (max 3 tentatives),
+  annulée par `/stop_mirror`, `/stop_all_cast`, `REMOTE_DISCONNECT`, `/start_mirror` ou une
+  nouvelle session ; trigger via `synergy_trigger.notify_start_mirror` (injecté par `main.py`).
+  `CAST_AUTO_RESTART=0` désactive, `CAST_RESTART_DELAYS="3,10,30"` surcharge les délais.
+- **Plage de débit** : `1280x720` (500..2000 kbps) dès que `main_window_bounds` est inconnue,
+  même avec une cible `/start_mirror` 720x1568 (plus de 10 000 kbps).
+- **Qualité** : largeur cible plafonnée par le palier de la fenêtre (`quality.window_width_cap`)
+  en plus d'`image_quality` (auto/720 → 720 ; 1080 → 1080 si la fenêtre le soutient, sinon 720).
+- **Bitrate** : max `bytes-received` agrégé, horodatage à la réception, intervalle < 0,25 s
+  ignoré (fin du `bitrate=0kbps` intermittent).
+- **Logs** : TIMESYNC limité à 1 ligne / 5 s ; `emulator_trigger` remonte stderr adb en échec.
+
+La limite tél (app en arrière-plan / écran verrouillé → capture à ~1 i/s) reste côté téléphone :
+l'auto-reprise relance le miroir quand le tél est de nouveau capturable, bornée à 3 tentatives.
+Ces correctifs restent à rejouer sur le téléphone (session 10 min + coupure volontaire → reprise auto).

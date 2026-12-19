@@ -52,6 +52,7 @@ class TimeSyncServer:
         self.log = log or (lambda line: None)
         self._started = False
         self._lock = threading.Lock()
+        self._last_log = 0.0
         self._udp: Optional[socket.socket] = None
         self._tcp: Optional[socket.socket] = None
 
@@ -98,7 +99,10 @@ class TimeSyncServer:
                 data, peer = sock.recvfrom(65536)
             except OSError:
                 return
-            self.log(f"TIMESYNC UDP {peer} {data[:200]!r}")
+            now = time.monotonic()
+            if now - self._last_log >= 5.0:
+                self._last_log = now
+                self.log(f"TIMESYNC UDP {peer} {data[:200]!r}")
             try:
                 sock.sendto(reply(data), peer)
             except OSError as exc:
@@ -124,7 +128,10 @@ class TimeSyncServer:
                     break
                 if not data:
                     break
-                self.log(f"TIMESYNC TCP {peer} {data[:200]!r}")
+                now = time.monotonic()
+                if now - self._last_log >= 5.0:
+                    self._last_log = now
+                    self.log(f"TIMESYNC TCP {peer} {data[:200]!r}")
                 try:
                     client.sendall(reply(data))
                 except OSError as exc:

@@ -623,10 +623,13 @@ class GstMediaSession(MediaSession):
         reply = promise.get_reply()
         if reply is None:
             return
-        self._runner.post(lambda: self._apply_webrtc_stats(reply))
+        maintenant = time.monotonic()
+        self._runner.post(lambda: self._apply_webrtc_stats(reply, maintenant))
 
-    def _apply_webrtc_stats(self, stats: Gst.Structure) -> None:
-        bytes_received = None
+    def _apply_webrtc_stats(self, stats: Gst.Structure,
+                            maintenant: float | None = None) -> None:
+        maintenant = time.monotonic() if maintenant is None else maintenant
+        received: list[int] = []
         lost = 0
         rtt_ms = 0.0
         for index in range(stats.n_fields()):
@@ -638,13 +641,13 @@ class GstMediaSession(MediaSession):
             if not isinstance(value, Gst.Structure):
                 continue
             if value.has_field("bytes-received"):
-                bytes_received = int(value.get_value("bytes-received"))
+                received.append(int(value.get_value("bytes-received")))
                 if value.has_field("packets-lost"):
                     lost = max(lost, int(value.get_value("packets-lost")))
             if value.has_field("round-trip-time"):
                 rtt_ms = float(value.get_value("round-trip-time")) * 1000.0
+        bytes_received = max(received) if received else None
 
-        maintenant = time.monotonic()
         with self._state_lock:
             self._dropped = lost
             self._rtt_ms = rtt_ms
@@ -654,9 +657,11 @@ class GstMediaSession(MediaSession):
                 else:
                     octets, instant = self._bytes_window
                     ecoule = maintenant - instant
-                    if ecoule > 0:
-                        self._bitrate_kbps = (bytes_received - octets) * 8 / 1000.0 / ecoule
-                    self._bytes_window = (bytes_received, maintenant)
+                    if ecoule >= 0.25:
+                        if bytes_received >= octets:
+                            self._bitrate_kbps = ((bytes_received - octets) * 8
+                                                  / 1000.0 / ecoule)
+                        self._bytes_window = (bytes_received, maintenant)
 
     # --- plomberie ---------------------------------------------------------
     def _dispatch(self, callback: Callable, *args) -> None:

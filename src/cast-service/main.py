@@ -20,6 +20,7 @@ import sys
 from typing import Optional
 
 import config
+import synergy_trigger
 from ipc.events import EventBus
 from ipc.http_server import UnixHttpServer
 from ipc.routes import CastRoutes
@@ -98,7 +99,9 @@ async def serve(argv=None) -> None:
     await events.start()
 
     server = SignalingServer(factory=config.make_media_session, cfg=cfg,
-                             identity=identity, events=events, log=LOG.info)
+                             identity=identity, events=events, log=LOG.info,
+                             on_restart=lambda params: synergy_trigger.notify_start_mirror(
+                                 params, log=LOG.info))
     http = UnixHttpServer(config.IPC_SOCKET, CastRoutes(server, log=LOG.info),
                           log=LOG.info)
     try:

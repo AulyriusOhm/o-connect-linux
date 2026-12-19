@@ -80,7 +80,7 @@ notifications, input PC→tél, appels/SMS, déconnexion/reconnexion pilotée de
 | **T36 patchs P09/P09b/P10/P11** (master `60ca5fd`) | P09/P09b `getWifiSSID` tolérant Linux (`[]` → `""`) ; P10 garde IndexedDB si `deviceId` absent ; P11 garde `connectCallbackInfo` miniwindow | `render.log` : **0** `getWifiSSID error`, **0** `FM_MINI_FailureMessage`, **0** `IDBObjectStore` (jalons `NO_UI_MINOR_ERRORS`) |
 | **T31 rc-service** (master `8e9e91d`) | 35+1 routes RC locales, actions hôte | plus d'`ECONNREFUSED`/ENOENT sur `/tmp/dsprc-ipc` et `/tmp/dsprcui-ipc` dans `render.log` |
 | **T30 fichiers** (master `a6452de`) | `FileTransferCmdBody` + `FileTransferService` (module) | couvert par T33/T39 côté transport |
-| **T35 / T37 / T39** (en cours) | T35 shim CrossFile (serveur HTTP miniatures `sendprot`, remplacement des proxys `oshare*`/`searchRemote*`/`fileSearch*`/`fileMovement`, agent) ; T37 presse-papiers/notifications/VerificationCode/appels côté dsp ; T39 serveur HTTP de fichiers PC (download/upload 2001/1004, MD5, cancel, intégrés à `DspEngine`) | à intégrer avant la validation des features correspondantes ; d'ici là : proxys shim journalisés, relais databus générique |
+| **T35 / T37 / T39** (intégrés : `3f3b27e` / `d11cab9` / `f78dcee`) | T35 shim CrossFile (serveur HTTP miniatures `sendprot`, remplacement des proxys `oshare*`/`searchRemote*`/`fileSearch*`/`fileMovement`, agent) ; T37 presse-papiers/notifications/VerificationCode/appels côté dsp ; T39 serveur HTTP de fichiers PC (download/upload 2001/1004, MD5, cancel, intégrés à `DspEngine`) | implémentés + selftests verts, **reste la validation réelle** des features correspondantes ; le canal B `file_transfer` reste toujours non ouvert par le tél 17.x (T35/T39 côté PC prêts, à exercer au rebranchement) |
 
 ---
 
@@ -254,10 +254,11 @@ tools/phone-usb/selftest.sh                       # OK (test_lib, connect_pc, wa
   ouvert seulement si le tél utilise le plugin `wisecast` (canal B : découverte ONet/OAF + cert
   `server.cer` non implémentés) ; le canal B/filetransfer en dépendent aussi.
 - **T35 / T37 / T39** : shim CrossFile, presse-papiers/notifications/VerificationCode/appels côté dsp,
-  serveur HTTP de fichiers PC — en cours à la rédaction ; à intégrer puis valider (voir `docs/MATRICE-1TO1.md` §5).
-- **Fichiers effectifs** : les routes `/file_transfer_*` et le protocole sont en place, mais le canal
-  `file_transfer` (WS canal B) n'est pas ouvert par le 17.x en réel ; la couche shim (T35) et le serveur
-  HTTP PC (T39) restent à livrer.
+  serveur HTTP de fichiers PC — **intégrés** (`3f3b27e` / `d11cab9` / `f78dcee`), selftests verts ; reste la
+  validation réelle (voir `docs/MATRICE-1TO1.md` §5).
+- **Fichiers effectifs** : les routes `/file_transfer_*` et le protocole sont en place, le shim (T35) et le
+  serveur HTTP PC (T39) sont livrés, mais le canal `file_transfer` (WS canal B) n'est pas ouvert par le 17.x
+  en réel : le transfert effectif reste à confirmer au rebranchement.
 - **Notes / IA / contrôle PC à distance** : cloud OPPO (compte requis), hors pile locale.
 - **Notifications** : le firmware 17.x n'a pas de `NotificationListenerService` O+ Connect (seul
   `VerificationCode` côté tél) ; un vrai flux notification reste à confirmer.

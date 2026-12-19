@@ -86,7 +86,7 @@ def wait_for(predicate, timeout: float = 3.0) -> bool:
 
 
 def make_fake_adb(directory: Path, name: str, out: Path, *, sleep: bool = False,
-                  exit_code: int = 0) -> Path:
+                  exit_code: int = 0, stderr: str = "") -> Path:
     script = directory / name
     script.write_text(
         f"#!{sys.executable}\n"
@@ -95,6 +95,8 @@ def make_fake_adb(directory: Path, name: str, out: Path, *, sleep: bool = False,
         "    time.sleep(30)\n"
         f"with open({str(out)!r}, 'w', encoding='utf-8') as handle:\n"
         "    json.dump(sys.argv[1:], handle)\n"
+        f"if {stderr!r}:\n"
+        f"    sys.stderr.write({stderr!r})\n"
         f"sys.exit({exit_code})\n",
         encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
@@ -336,6 +338,21 @@ def check_missing_adb(tmp: Path) -> None:
           "journal : adb non lancé", " | ".join(logs))
 
 
+def check_failure(tmp: Path) -> None:
+    section("(h) adb en échec : code et stderr remontés dans le journal")
+    out = tmp / "fail.json"
+    adb = make_fake_adb(tmp, "adb-fail", out, exit_code=1,
+                        stderr="\nerror: device offline\n\n")
+    logs: list[str] = []
+    with env({"OC_EMULATOR_CAST_TRIGGER": "1", "ADB": str(adb)}):
+        proc = emulator_trigger.trigger(log=logs.append)
+    check(proc is not None, "trigger() renvoie le Popen (échec adb)")
+    check(wait_for(lambda: any("adb code 1" in line for line in logs)),
+          "journal : code de sortie adb 1", " | ".join(logs))
+    check(wait_for(lambda: any("error: device offline" in line for line in logs)),
+          "journal : dernière ligne stderr adb remontée", " | ".join(logs))
+
+
 def main() -> int:
     check_defaults()
     with tempfile.TemporaryDirectory(prefix="cast-trigger-") as name:
@@ -345,6 +362,7 @@ def main() -> int:
         asyncio.run(check_hook(tmp))
         check_timeout(tmp)
         check_missing_adb(tmp)
+        check_failure(tmp)
     return report()
 
 

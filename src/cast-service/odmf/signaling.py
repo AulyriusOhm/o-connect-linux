@@ -22,6 +22,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import socket
 import time
 from dataclasses import dataclass, field
@@ -45,6 +46,26 @@ PLAIN_CMDS = frozenset({"OdmfAuthRequest", "OdmfAuthResponse", "AuthSuccess", "A
 # Plafond de largeur demandée au téléphone par `image_quality` (§4.4). `auto` et
 # `720` restent sur le palier 720p- que la plage 500..2000 kbps tient en réel.
 IMAGE_QUALITY_MAX_WIDTH = {"auto": 720, "720": 720, "1080": 1080, "1440": 1440}
+
+AUTO_RESTART_DELAYS = (3.0, 10.0, 30.0)
+
+
+def _restart_delays_from_env() -> tuple[float, ...]:
+    flag = os.environ.get("CAST_AUTO_RESTART", "1").strip().lower()
+    if flag in ("0", "false", "off", "no"):
+        return ()
+    raw = os.environ.get("CAST_RESTART_DELAYS")
+    if raw is None:
+        return AUTO_RESTART_DELAYS
+    delays: list[float] = []
+    for item in raw.split(","):
+        try:
+            delay = float(item.strip())
+        except ValueError:
+            continue
+        if delay > 0:
+            delays.append(delay)
+    return tuple(delays)
 
 
 def is_audio_bus(bus_id: str) -> bool:
@@ -113,6 +134,8 @@ class ControlConfig:
         else:
             return self.width, self.height, False
         plafond = IMAGE_QUALITY_MAX_WIDTH.get(str(self.image_quality), 720)
+        if plafond > 0:
+            plafond = min(plafond, quality.window_width_cap(self.main_window_bounds))
         if plafond and width > plafond:
             height = max(2, (round(height * plafond / width)) & ~1)
             width = plafond
@@ -437,8 +460,7 @@ class CastSession:
         Sans `/start_mirror`, la résolution de repli (1272x2772) sert de cible :
         la 1re paire ODMF a ainsi un SDP complet au lieu d'une offre nue (B6).
         """
-        width, height, fallback = self.server.cfg.target_resolution()
-        origine = "résolution de repli" if fallback else "cible /start_mirror"
+        width, height, _ = self.server.cfg.target_resolution()
         bounds = self.server.cfg.main_window_bounds or {}
         try:
             bw, bh = int(bounds.get("width") or 0), int(bounds.get("height") or 0)
@@ -451,12 +473,14 @@ class CastSession:
             # sature le Wi-Fi et produit 20-30 s de tampon).
             width, height = bw, bh
             origine = "fenêtre main_window_bounds"
-        elif fallback:
-            # Sans bounds connus (session ODMF ouverte avant /start_mirror, cas
-            # réel 17.x) : plafonner comme une fenêtre 1280x720 plutôt que la
-            # résolution native du tél (sinon 10 000 kbps).
-            width, height = 1280, 720
+        elif width > 0 and height > 0:
+            # Sans bounds connus : plafonner comme une fenêtre 1280x720 plutôt que
+            # la cible native du téléphone (sinon 10 000 kbps).
+            width, height = quality.FALLBACK_WINDOW
             origine = "repli 1280x720 (fenêtre inconnue)"
+        else:
+            width = height = 0
+            origine = ""
         if width <= 0 or height <= 0:
             self.log(f"SetVideoResolutionAndBitrate: résolution inconnue "
                      f"({width}x{height}), plage de débit non imposée — "
@@ -513,10 +537,18 @@ class CastSession:
     def _handle_error(self, message: str) -> None:
         self.log(f"SESSION {self.peer_ip} erreur média: {message}")
         self.server.emit("onCastFailed", {"error": message})
-        self.end(f"erreur média: {message}", close_media=False)
+        self.end(f"erreur média: {message}")
+        self.server.schedule_restart(f"erreur média: {message}")
 
     def _handle_audio_error(self, message: str) -> None:
         self.log(f"SESSION {self.peer_ip} erreur média audio: {message}")
+        media, self.audio_media = self.audio_media, None
+        if media is None:
+            return
+        try:
+            media.close()
+        except Exception as exc:                              # noqa: BLE001
+            self.log(f"media.close (audio): {exc!r}")
 
     # --- messages du téléphone --------------------------------------------
     def _media_for(self, link: Link) -> Optional[MediaSession]:
@@ -581,6 +613,7 @@ class CastSession:
                 self.fold = fold
                 self.log(f"OnPhoneFoldStatus fold={fold}")
         elif name == "REMOTE_DISCONNECT":
+            self.server.cancel_restart()
             self.end(f"REMOTE_DISCONNECT: {body.get('error')}")
         else:
             self.log(f"COMMAND {name} reçu du téléphone (sans effet côté PC)")
@@ -636,12 +669,17 @@ class SignalingServer:
 
     def __init__(self, *, factory: Callable[..., MediaSession], cfg: Optional[ControlConfig] = None,
                  identity: Optional[Identity] = None, events=None,
-                 log: Optional[Callable[[str], None]] = None) -> None:
+                 log: Optional[Callable[[str], None]] = None,
+                 on_restart: Optional[Callable[[dict], object]] = None,
+                 restart_delays: Optional[tuple[float, ...]] = None) -> None:
         self.factory = factory
         self.cfg = cfg or ControlConfig()
         self.identity = identity or Identity.generate()
         self.events = events
         self.log = log or logging.getLogger("cast.signaling").info
+        self.on_restart = on_restart
+        self.restart_delays = (_restart_delays_from_env() if restart_delays is None
+                               else tuple(restart_delays))
         self.odmf_key = make_odmf_key()
         self.sessions: list[CastSession] = []
         self.last_start_mirror: dict = {}
@@ -652,6 +690,8 @@ class SignalingServer:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._bus_counter = 0
         self._timesync: Optional[TimeSyncServer] = None
+        self._restart_attempts = 0
+        self._restart_handle = None
 
     # --- cycle de vie ------------------------------------------------------
     async def start(self) -> int:
@@ -664,6 +704,7 @@ class SignalingServer:
         return ports[-1]
 
     async def stop(self) -> None:
+        self.cancel_restart()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -879,10 +920,12 @@ class SignalingServer:
             self.emit("onCastFailed", {"error": str(exc)})
             video.close()
             audio.close()
+            self.schedule_restart(f"MediaSession impossible: {exc}")
             return None
         video.session = session
         audio.session = session
         self.sessions.append(session)
+        self.note_session_started()
         self.log(f" PAIRED {video.tag} <-> {audio.tag} (is_audio 0/1)")
         return session
 
@@ -980,7 +1023,53 @@ class SignalingServer:
         if session is not None and not session.disconnected:
             self.log(f" Connection refused; retrying in {RETRY_SECS:g} seconds")
             if self._loop is not None:
-                self._loop.call_later(RETRY_SECS, session.end, f"socket {link.tag} perdu")
+                self._loop.call_later(RETRY_SECS, self._end_lost_session,
+                                      session, f"socket {link.tag} perdu")
+
+    def _end_lost_session(self, session: CastSession, reason: str) -> None:
+        if session.disconnected:
+            return
+        session.end(reason)
+        self.schedule_restart(reason)
+
+    def note_session_started(self) -> None:
+        self.cancel_restart()
+
+    def cancel_restart(self) -> None:
+        if self._restart_handle is not None:
+            self._restart_handle.cancel()
+            self._restart_handle = None
+        self._restart_attempts = 0
+
+    def schedule_restart(self, reason: str) -> None:
+        if self._loop is None or self.on_restart is None or not self.restart_delays:
+            return
+        if self._restart_handle is not None or self.sessions:
+            return
+        if self._restart_attempts >= len(self.restart_delays):
+            self.log(f"reprise auto abandonnée après {self._restart_attempts} "
+                     f"tentative(s) ({reason})")
+            return
+        delay = self.restart_delays[self._restart_attempts]
+        self._restart_attempts += 1
+        attempt = self._restart_attempts
+        self.log(f"reprise auto du miroir dans {delay:g}s "
+                 f"(tentative {attempt}/{len(self.restart_delays)}, {reason})")
+        self._restart_handle = self._loop.call_later(delay, self._fire_restart, attempt)
+
+    def _fire_restart(self, attempt: int) -> None:
+        self._restart_handle = None
+        if self.sessions:
+            self.log(f"reprise auto annulée : {len(self.sessions)} session(s) active(s)")
+            return
+        params = dict(self.last_start_mirror or {})
+        try:
+            envoye = bool(self.on_restart(params))
+        except Exception as exc:                              # noqa: BLE001
+            envoye = False
+            self.log(f"reprise auto : échec de on_restart ({exc!r})")
+        self.log(f"reprise auto : start_mirror redemandé (tentative {attempt}) "
+                 f"-> {'ok' if envoye else 'échec'}")
 
     def drop_session(self, session: CastSession) -> None:
         if session in self.sessions:
@@ -993,6 +1082,7 @@ class SignalingServer:
     # --- commandes IPC (ipc/routes.py) -------------------------------------
     def start_mirror(self, params: dict) -> dict:
         """`/start_mirror` (§4.3) : mémorise la cible et les 24 clés, `SET_PARAMETER` (§4.2)."""
+        self.note_session_started()
         params = dict(params or {})
         self.last_start_mirror = params
         self.device_id = params.get("deviceId") or self.device_id
@@ -1058,6 +1148,7 @@ class SignalingServer:
                 "show_front_windows": self.cfg.show_front_windows}
 
     def stop_mirror(self, component_name: str = "", device_id=None) -> dict:
+        self.cancel_restart()
         closed = 0
         for session in list(self.sessions):
             if device_id and session.device_id and session.device_id != device_id:
@@ -1069,6 +1160,7 @@ class SignalingServer:
         return {"closed": closed}
 
     def stop_all_cast(self) -> dict:
+        self.cancel_restart()
         closed = len(self.sessions)
         for session in list(self.sessions):
             session.end("stop_all_cast")
