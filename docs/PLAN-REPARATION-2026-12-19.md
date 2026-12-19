@@ -108,3 +108,10 @@
 - Après fermeture du panneau O+ Connect (retour page PC) et swipes sur le tél : la vidéo ne reprend pas.
 - Piste suivante : côté tél (logcat app 17.x / ScreenRecord) voir si c'est l'app qui arrête la capture vidéo après ~60 s d'écran immobile ou quand on quitte l'onglet Multi-Screen Connect ; sinon vérifier le pipeline vidéo (gap/rtpjitterbuffer) après reprise.
 - Logs utiles : `/tmp/oc-lan/cast-service.log` (à `NICE_DEBUG=all G_MESSAGES_DEBUG=all` pour libnice — très volumineux, ~2 Mo/s, ne pas laisser tourner).
+
+### Constat 16:23 (session 16:21, avec filtre candidats + srflx écarté)
+- ICE stable : 3 bascules au démarrage, aucun `failed` sur 2 min (le filtre distant a bien réglé le transport).
+- Vidéo : ~780 frames décodées (~17 i/s, `dropped=0`), puis **arrêt du décodage à ~50 s** alors que le téléphone continue d'émettre ~3500-5000 paquets/s (~700 Ko/s, ~200 o/paquet, ~5,6 Mbps — bien au-dessus du `b=AS:2000`).
+- Le socket ICE vidéo du PC **drop 400-900 paquets/s** (`RcvbufErrors` cumulés > 819k) ; le PC n'émet presque rien (12 p/s : ni NACK massif, ni PLI demandant une image clé).
+- `bitrate=0kbps` dans MEDIA STATS (calcul à revoir), `SET_PARAMETER 1272x2772@60` toujours envoyé (repli), `audio_frames` continu (50/s).
+- Pistes : (a) pourquoi le tél sur-émet (~5,6 Mbps) malgré `b=AS:2000` ; (b) pourquoi le socket lit moins vite qu'il ne reçoit (drops) ; (c) demander une keyframe (PLI) quand le décodage s'arrête ; (d) `gst_event_new_gap` GStreamer-CRITICAL au moment de l'arrêt.
