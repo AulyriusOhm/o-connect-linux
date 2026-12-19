@@ -50,9 +50,11 @@ MEDIA_SINK = os.environ.get("CAST_MEDIA_SINK", "auto")
 
 # --- plan de contrôle -------------------------------------------------------
 # Le fps transmis à StartClient est plafonné par l'UI via GetMaxCastFrameRate
-# (§4.7 : 60/90/120). Le plan de contrôle n'a pas cette sonde : 60 est le plancher
-# prouvé de la table, et `/start_mirror` ne transporte aucun fps (§4.3).
-DEFAULT_FPS = int(os.environ.get("CAST_DEFAULT_FPS", "60"))
+# (§4.7 : 60/90/120). Le plan de contrôle n'a pas cette sonde : 30 est la valeur
+# mesurée en réel (CPH2791, 19/12) qui tient sur Wi-Fi LAN avec la plage
+# 500..2000 kbps (à 60 i/s sur la résolution native le téléphone émettait
+# ~5,6 Mbps, le socket du PC saturait et la vidéo se figeait).
+DEFAULT_FPS = int(os.environ.get("CAST_DEFAULT_FPS", "30"))
 # Cible de `SET_PARAMETER` et de la plage de débit quand `/start_mirror` n'a pas été
 # appelé avant la connexion du téléphone (cast-service permanent + téléphone qui se
 # connecte directement après `rsp_odmf_key`). 0 = comportement historique (aucune
@@ -60,10 +62,11 @@ DEFAULT_FPS = int(os.environ.get("CAST_DEFAULT_FPS", "60"))
 DEFAULT_WIDTH = int(os.environ.get("CAST_DEFAULT_WIDTH", "0"))
 DEFAULT_HEIGHT = int(os.environ.get("CAST_DEFAULT_HEIGHT", "0"))
 # Résolution de repli quand `/start_mirror` n'a pas encore été appelé : le SDP et
-# `SET_PARAMETER` reçoivent une cible valide (1272x2772, résolution réelle du
-# téléphone 17.x du run 2026-12-18) au lieu de 0x0. `0x0` désactive le repli.
-FALLBACK_WIDTH = int(os.environ.get("CAST_FALLBACK_WIDTH", "1272"))
-FALLBACK_HEIGHT = int(os.environ.get("CAST_FALLBACK_HEIGHT", "2772"))
+# `SET_PARAMETER` reçoivent une cible valide au lieu de 0x0. 720x1568 = 720p-
+# portrait, même ratio que le téléphone 1272x2772 : mesuré à ~1,5 Mbps / 30 i/s
+# sur CPH2791 (19/12), plus aucun drop et flux stable. `0x0` désactive le repli.
+FALLBACK_WIDTH = int(os.environ.get("CAST_FALLBACK_WIDTH", "720"))
+FALLBACK_HEIGHT = int(os.environ.get("CAST_FALLBACK_HEIGHT", "1568"))
 # Transceiver audio : le téléphone 17.x refuse `m=audio` sur le chemin PC_CAST
 # (`Source Release` ~100 ms après ON_ALLOW ; 20/11 et 18/12 19:21) → offre vidéo
 # seule par défaut (`auto`). `CAST_VIDEO_ONLY=0` réactive `m=audio` hors Extended

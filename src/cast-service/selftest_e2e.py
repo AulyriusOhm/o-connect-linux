@@ -50,6 +50,7 @@ gi.require_version("GstWebRTC", "1.0")
 gi.require_version("GstSdp", "1.0")
 from gi.repository import GLib, Gst, GstSdp, GstWebRTC  # noqa: E402
 
+from config import DEFAULT_FPS  # noqa: E402
 from media import pipeline as gst_pipeline  # noqa: E402
 from media import sdp as sdp_tools  # noqa: E402
 from media.selftest import default_source  # noqa: E402
@@ -663,8 +664,8 @@ async def run(args) -> int:
         data = reply.get("data") or {}
         check(status == 200 and reply.get("status") == 200
               and data.get("width") == 1272 and data.get("height") == 2772
-              and data.get("fps") == 60,
-              "/start_mirror -> 200, cible 1272x2772@60", json.dumps(data))
+              and data.get("fps") == DEFAULT_FPS,
+              f"/start_mirror -> 200, cible 1272x2772@{DEFAULT_FPS}", json.dumps(data))
         check(data.get("audio_output_source") == 0 and data.get("cast_mode") == 0
               and data.get("welt_auto_hide") is True
               and data.get("show_front_windows") is False,
@@ -792,9 +793,9 @@ async def run(args) -> int:
         check(bool(phone.set_parameters)
               and phone.set_parameters[0] == {
                   "COMMAND": "SET_PARAMETER", "width": 1272, "height": 2772,
-                  "fps": 60, "rotatesWithContent": True,
+                  "fps": DEFAULT_FPS, "rotatesWithContent": True,
                   "foldRotatesWithContent": False},
-              "SET_PARAMETER 1272x2772@60 reçu du PC (customBroadcast chiffré)",
+              f"SET_PARAMETER 1272x2772@{DEFAULT_FPS} reçu du PC (customBroadcast chiffré)",
               json.dumps(phone.set_parameters[:1]))
 
         section("(e) réponses du téléphone -> décodage H265 + OPUS -> onCastSuccess")
