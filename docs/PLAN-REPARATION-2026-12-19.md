@@ -126,3 +126,19 @@
   - Latence : le changement d'onglet sur le tél apparaît dans la fenêtre miroir en < 0,3 s (mesure capture X11, biaisée en faveur du haut par le temps de lancement d'`adb`).
 - Tests : media OK, IPC 52/52, odmf 91/91, e2e 58/58.
 - Reste : Lot D (l'app tél doit rester au premier plan — comportement du tél), `bitrate=0kbps` intermittent dans MEDIA STATS, `gst_event_new_gap` GStreamer-CRITICAL, Lot F (robustesse/auto-accept dans la pile), image_quality (Lot G).
+
+## 7. Bilan final 19/12 17:05
+
+| Lot | État | Preuve |
+|---|---|---|
+| A — ICE stable | ✅ | filtre candidats distants + srflx écarté : 2-3 bascules au démarrage, 0 `failed`, sessions de 2 à 10 min |
+| B — latence | ✅ | 720x1568@30 → ~1,5 Mbps, aucun tampon ; changement d'écran visible < 0,3 s |
+| C — glitchs | ✅ | 0 drop (`dropped=0`, `RcvbufErrors=0`) ; `gst_event_new_gap` disparu avec la saturation |
+| D — arrière-plan | ⚠️ limite tél | l'app tél réduit à 1 i/s hors premier plan et ne rétablit pas (SET_PARAMETER à chaud inefficace) — documenté (CONTROLE-PC-TEL-17 §9) |
+| E — audio T48 | ✅ | 50 trames/s continu sur toutes les sessions stables |
+| F — robustesse | ✅ | auto-accept intégré à run-lan (`--stop`), ré-armement KMS illimité + backoff, `HARNESS_EXIT_MS=0` défaut ; reprise ICE auto non implémentée (reconnexion manuelle côté app) |
+| G — qualité | ✅ | cible 720x1568@30 par défaut, `image_quality` plafonne (auto/720→720, 1080→1080x2354, 1440→1440x3136) ; 1080 testé : ~2,9 Mbps → drops (plage 2000), garder 720 en LAN |
+| H — doc & non-régression | ✅ | `CONTROLE-PC-TEL-17.md` §9 ; tests : media OK, IPC 52/52, odmf 91/91, e2e 58/58, engine 255/255, dsp 156/156, rc 68/68 |
+
+Commits du jour : `c9ec06f` (filtre ICE distant), `5ca53f3` (srflx), `3f14421`
+(cible 720x1568@30), `6e5110f` (lot F+G), `d4db4a7`/`5a7d59a`/`5dbbfa3` (docs).

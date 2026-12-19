@@ -270,3 +270,30 @@ est sérialisé en chaîne JSON (format natif) depuis T47.
   mouseup 1` (la capture poll à 60 Hz : un clic < 30 ms peut être manqué).
 - Sans câble USB/débogage, seul le clavier (cast) reste disponible ; le
   pointeur dépend du verrou tél (pliant).
+
+## 9. Réglages validés le 2026-12-19 (CPH2791 en Wi-Fi, cast-service webrtcbin)
+
+- **Candidats ICE** : le tél 17.x annonce 5 candidats (2 × 192.168.1.18, 172.30.193.167,
+  172.18.11.218, 127.0.0.1) + IPv6/TCP ; le PC ne garde que l'IPv4 UDP du même /24
+  (`is_useful_remote_candidate`) et n'annonce que son IPv4 LAN host (pas de `srflx`
+  en LAN, `is_useful_ice_candidate(candidate, local_ip)`). Sans ce filtre :
+  bascules `connected ↔ completed` en boucle puis `ICE failed` à ~67 s.
+- **Cible d'encodage** : `720x1568@30` par défaut (`CAST_FALLBACK_WIDTH/HEIGHT=720/1568`,
+  `CAST_DEFAULT_FPS=30`). À 1272x2772@60 le tél encodait ~5,6 Mbps (il ne respecte
+  pas `b=AS:2000`) : socket ICE saturé (`RcvbufErrors` 400-900/s), vidéo figée ~50 s.
+  À 720x1568@30 : ~1,5 Mbps, 30 i/s, `dropped` 0, session stable > 10 min.
+- **`image_quality`** (`auto`/`720`/`1080`/`1440`) plafonne la largeur demandée :
+  `auto`/`720` → 720 ; `1080` → 1080x2354 ; `1440` → 1440x3136. Mesuré : 1080x2354@30
+  → ~2,9 Mbps et drops (~600/s) car la plage SDP reste 500..2000 kbps (fenêtre
+  1280x720 → palier 720p-) : garder `auto`/`720` en Wi-Fi LAN.
+- **Audio** : bus séparé (T48), 50 trames/s continu, non affecté par la vidéo.
+- **Latence** : changement d'écran visible dans la fenêtre miroir en < 0,3 s.
+- **Limite tél** (Lot D) : quand l'app O+ Connect n'est plus au premier plan, le tél
+  réduit la capture à ~1 i/s et ne la rétablit pas au retour (un SET_PARAMETER à
+  chaud ne la réveille pas) → rester sur l'app ou reconnecter.
+- **Découverte** : le Wi-Fi du tél peut se couper seul (`Wi-Fi is disabled`) → plus
+  de QUERY SDP, appareil « hors ligne » dans l'app ; réactiver le Wi-Fi.
+  `svc power stayon true` évite que l'écran s'éteigne (60 s) pendant les tests.
+- **Auto-accept** : `scripts/auto-accept.py` est lancé par `scripts/run-lan.sh`
+  (pidfile `auto-accept.pid`, coupé par `--stop`), `HARNESS_EXIT_MS=0` par défaut.
+- **Ré-armement KMS cast** : illimité avec backoff (1 s → 5 s → 10 s plafonné).
