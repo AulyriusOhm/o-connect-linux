@@ -1,5 +1,10 @@
 # HARNESS-REPORT — main process O+ Connect 17.100.10 sous Linux
 
+> **Note (19/12)** : rapport **historique** du 2026-12-18. Les stubs `harness/stubs/**` cités
+> ci-dessous ont été **retirés du dépôt** le 19/12 : ils sont remplacés par le shim Linux réel
+> `harness/shims/neon-bridge` et les services Python `src/dsp-service` / `src/cast-service`
+> (voir `docs/HARNESS-REPORT-16.md`). Ces mentions sont conservées pour mémoire.
+
 Portage 1:1 : le **main process officiel** (`official/asar/background.js`, 12 455 580 o,
 non modifié) est exécuté **tel quel** par Electron 26.6.10 sous Linux, après 5 micro-patchs
 byte-exacts sur la **copie** `harness/app/resources/app/background.js`.
@@ -56,7 +61,7 @@ reconstruction complète par `harness/patches/reset.sh` puis relance — reprodu
 |---|---|---|
 | loader harness chargé | `harness-main start pid=128702 platform=linux` | 1 |
 | `process.resourcesPath` réécrit | `resourcesPath(after) = .../harness/app/resources applied=true` | 5 |
-| `require(*.node)` intercepté | `INTERCEPT require(*.node) .../neon-bridge/index.node` → `-> stub .../harness/stubs/neon-bridge/index.js` | 7-8 |
+| `require(*.node)` intercepté | `INTERCEPT require(*.node) .../neon-bridge/index.node` → `-> stub .../harness/stubs/neon-bridge/index.js` (stub historique, retiré du dépôt le 19/12) | 7-8 |
 | main officiel évalué en entier | `official background.js require() returned` | 57 |
 | stub DSP (socket Unix) lancé | `dsp stub pid=128732` | 59 |
 | `app.ready` | `app ready, windows=0` | 60 |
@@ -94,7 +99,7 @@ Effort : **S** ≤ ½ j, **M** 1-3 j, **L** > 3 j. « État » = *résolu* (patc
 
 | # | Message verbatim (extrait) | Module webpack | Cause | Correctif testé | Effort | État |
 |---|---|---|---|---|---|---|
-| **B01** | `ERR_DLOPEN_FAILED \| /…/harness/app/resources/neon-bridge/index.node: en-tête ELF invalide` | **8** (loader), requis par **40** | `index.node` = PE32+ win32-x64 (8 027 160 o) chargé par `require()` au niveau module : `r=a.join(process.resourcesPath,"neon-bridge","index.node");const o=i(r)` (offset 62940) | interception de `Module._extensions['.node']` dans le loader → `harness/stubs/neon-bridge/index.js` (Proxy journalisant). Vérifié aussi le chemin « natif réel » : `HARNESS_REAL_NATIVE=1` → `-> real native load FAILED: ERR_DLOPEN_FAILED \| … en-tête ELF invalide` | S (démarrer) / L (sémantique réelle) | **résolu** |
+| **B01** | `ERR_DLOPEN_FAILED \| /…/harness/app/resources/neon-bridge/index.node: en-tête ELF invalide` | **8** (loader), requis par **40** | `index.node` = PE32+ win32-x64 (8 027 160 o) chargé par `require()` au niveau module : `r=a.join(process.resourcesPath,"neon-bridge","index.node");const o=i(r)` (offset 62940) | interception de `Module._extensions['.node']` dans le loader → `harness/stubs/neon-bridge/index.js` (Proxy journalisant ; stub retiré du dépôt le 19/12, remplacé par `harness/shims/neon-bridge/index.js`). Vérifié aussi le chemin « natif réel » : `HARNESS_REAL_NATIVE=1` → `-> real native load FAILED: ERR_DLOPEN_FAILED \| … en-tête ELF invalide` | S (démarrer) / L (sémantique réelle) | **résolu** |
 | **B02** | `App threw an error during load / Error: Cannot find module '/…/node_modules/electron/dist/resources/neon-bridge/index.node'` | **8** | `process.resourcesPath` pointe sur `node_modules/electron/dist/resources` (app non packagée) | `Object.defineProperty(process,'resourcesPath',{value: harness/app/resources})` avant le `require` du main officiel | S | **résolu** |
 | **B03** | `TypeError [ERR_INVALID_ARG_TYPE]: The "path" argument must be of type string. Received undefined / at Object.dirname (node:path:1276:5) / at Object.<anonymous> (…background.js:2:1393158)` | **5** (`getAppExePath`) | `if("win32"…)return t;if("darwin"…)return r.a.dirname(t)` — aucune branche linux → `undefined` → `path.dirname(undefined)` à l'init | **P01** : ajout de `;if("linux"===process.platform)return t` | S | **résolu** |
 | **B04** | `Reason: Error: connect ECONNREFUSED ::1:80` (client HTTP local sur `socketPath=undefined`) | **5** (`getDspUrl/getRcUrl/getCastUrl`) | les 3 URLs ne connaissent que `\\.\pipe\*` (win) et `/tmp/oplus-*-ipc` (mac) → `void 0` sur linux → `http.request` sans `socketPath` = TCP localhost:80 | **P04** : `"darwin"===process.platform\|\|"linux"===process.platform` sur les 3 getters (transport socket Unix, déjà supporté par le module 11) | S | **résolu** |
@@ -102,10 +107,10 @@ Effort : **S** ≤ ½ j, **M** 1-3 j, **L** > 3 j. « État » = *résolu* (patc
 | **B06** | `ERROR:ozone_platform_x11.cc(241)] Missing X server or $DISPLAY` / `ERROR:env.cc(255)] The platform failed to initialize.  Exiting.` puis `exited with signal SIGSEGV` | — (Chromium) | Electron 26 exige un serveur X/Wayland ; `--ozone-platform=headless` n'est **pas** supporté par ce build (segfault) ; `xvfb-run`/`Xvfb` **absents** de la machine | runs bornés sur l'affichage existant (`DISPLAY=:0`) : `timeout 90 npx electron …` + auto-exit interne `HARNESS_EXIT_MS`. `HARNESS_HEADLESS=1` (appendSwitch) n'aide pas non plus sans X | S | **documenté** (installer `Xvfb` pour du vrai headless) |
 | **B07** | `读取目录失败: Error: ENOENT: no such file or directory, scandir '/…/harness/app/cast-service/output'` | **68** (`CastManager` ctor) | `let e=path.join(__dirname,"../../cast-service/output")` lu par `getCastfileName()` au constructeur ; le dossier n'existe pas hors install Windows | rien à corriger : `catch` renvoie `""` (bruit de log). **Ne pas** créer ce dossier (service de cast construit en parallèle dans `src/cast-service/`) | S | **documenté** |
 | **B08** | `[ListenerManager] Invalid parameters: { emitter: r {…}, event: undefined, handler: [Function (anonymous)], stack: … }` (×2) | **385** (`register`), sites appelants **92**, **207** | enregistrement d'un listener avec un **canal d'événement undefined** (enum `ConnectionEventType`/`UpdateEventType` non résolu sur ce chemin) ; le gestionnaire renvoie un no-op, donc **non bloquant** | **P03** (diagnostic) : ajout de `stack:new Error().stack` → site fautif identifié (`background.js:5:151501` ← module 92 ← module 207). Correctif réel = retrouver le canal attendu (M) | S (diag) / M (fond) | **documenté** |
-| **B09** | `REJECTION SyntaxError: "undefined" is not valid JSON / at JSON.parse (<anonymous>) / at …background.js:2:1065880` puis `unhandledRejection Promise: [object Promise]` | **129** (`getRegionInfo`) | `JSON.parse(t.data)` sur une réponse DSP vide : le stub DSP répond `{"code":0}` sans `client_device_id`, et certains appels n'ont pas de `data` | bruit non bloquant. Correctif réel : implémenter `/get_local_device`, `/login_and_get_user_info`, `/statistics_record` dans `harness/stubs/dsp-stub.js` avec les champs attendus (le stub répond déjà `get_local_device` correctement) | S | **documenté** |
+| **B09** | `REJECTION SyntaxError: "undefined" is not valid JSON / at JSON.parse (<anonymous>) / at …background.js:2:1065880` puis `unhandledRejection Promise: [object Promise]` | **129** (`getRegionInfo`) | `JSON.parse(t.data)` sur une réponse DSP vide : le stub DSP répond `{"code":0}` sans `client_device_id`, et certains appels n'ont pas de `data` | bruit non bloquant. Correctif réel : implémenter `/get_local_device`, `/login_and_get_user_info`, `/statistics_record` dans `harness/stubs/dsp-stub.js` (stub retiré du dépôt le 19/12, remplacé par `src/dsp-service`) avec les champs attendus (le stub répond déjà `get_local_device` correctement) | S | **documenté** |
 | **B10** | `SPAWN exec cmd=launchctl stop com.oplus.dsp.rc` / `launchctl unload /home/user/Library/LaunchAgents/com.oplus.dsp.rc.plist` / `killall -9 "oplus_remote_service"` | **40** (`async function Ra()`) | `if(!qt){…launchctl/killall…}` avec `qt=isWin()` : **le chemin macOS s'exécute sur linux** (au quit) | laissé tel quel : 3 exec qui échouent en ENOENT au moment de la fermeture. Correctif = `if(!qt&&!isLinux())` ou ajouter une branche linux (arrêt du service) — patch minifié de ~4 ko, risque > bénéfice | S | **documenté** |
 | **B11** | `SPAWN spawn cmd=/…/app_process/screenshare.app/Contents/MacOS/screenshare argv=[null]` | **133** (`class p` screenshare launcher) | `getProdProcessPath(){return d.a.join(__dirname,"..","/app_process/screenshare.app/Contents/MacOS/screenshare")}` — **aucune garde de plateforme** : chemin macOS en dur | spawn d'un bundle macOS inexistant → ENOENT avalé par la classe de base (module 374). Le vrai `screenshare.exe` Windows passera par le pipe `castipc` ; hors périmètre (service de cast en parallèle) | M | **documenté** |
-| **B12** | `getProdProcessPath()` = `""` sur linux (cast) | **68** (`CastManager`) | `…:s.a.isWin()?…:""` → `spawn("")` lève ENOENT, le cast ne démarre jamais | **P05** : branche linux → `harness/app/app_process/phoneCast.exe` = **shim shebang** (logue `argv`, `cwd`, `execArgv`, sort 0 : `harness/stubs/phoneCast.js`). Testé isolément : `argv=["1","1","X"]`, exit 0 | S | **résolu** (stub) |
+| **B12** | `getProdProcessPath()` = `""` sur linux (cast) | **68** (`CastManager`) | `…:s.a.isWin()?…:""` → `spawn("")` lève ENOENT, le cast ne démarre jamais | **P05** : branche linux → `harness/app/app_process/phoneCast.exe` = **shim shebang** (logue `argv`, `cwd`, `execArgv`, sort 0 : `harness/stubs/phoneCast.js` — stub retiré du dépôt le 19/12). Testé isolément : `argv=["1","1","X"]`, exit 0 | S | **résolu** (stub) |
 | **B13** | (latent) `http://undefined:80` sur l'*ex-service* | **5** (`getEXUrl`) + **261** | `getEXUrl()` mac-only → `undefined` sur linux, utilisé par `screenshareStart`/HDR | **P06** : branche linux → `/tmp/oplus-ex-ipc` (miroir macOS) ; le service n'existe pas encore sous Linux → ENOENT explicite au lieu d'un TCP bidon | S | **résolu** (transport) |
 
 ### Journal des runs (chaque blocage = un run)
@@ -178,7 +183,7 @@ Contrats de **forme** observés (ce qu'un vrai shim doit renvoyer, sinon crash) 
      `http.request({socketPath})` standard → **réimplémentable en JS pur** (pas besoin de N-API).
      C'est le vrai « chaînon manquant » pour la découverte d'appareils.
   2. **RPC locaux** : `dspipc`/`dsprcipc`/`castipc`/`exipc` sont des serveurs HTTP sur socket Unix
-     → un serveur Node les remplace (déjà amorcé : `harness/stubs/dsp-stub.js`).
+     → un serveur Node les remplace (amorcé alors par `harness/stubs/dsp-stub.js`, stub retiré du dépôt le 19/12 ; remplacé par `src/dsp-service`).
   3. **Spécifique Windows, non portable** : `find_processes_by_name`, `GetSystemInfo`,
      `ReadRegistry`/`WriteRegistry`/`EnumerateRegistrySubkeys`, `ShellExecuteEx` (UAC),
      `QueryServiceStatus`, `wifiInformation` (WLAN API), `startDrag`/`copyFilesToClipboard`
@@ -204,10 +209,10 @@ Créés (tous sous `harness/` sauf mention) :
 | `harness/patches/verify.js` | **preuve** : annule les 5 patchs → SHA-256 identique à `official/asar/background.js` (`13a24470d5cc003d`, 10 289 851 car.). |
 | `harness/patches/reset.sh` | reconstruit `harness/app` depuis `official/asar` + `~/.local/…/oplus-wine/resources` puis ré-applique et vérifie. |
 | `harness/run.sh` | lancement **borné** : `pkill` des instances orphelines avant/après, sync du loader, `timeout` (90 s), auto-exit (45 s), redirection log, résumé des events fenêtre, compteur de processus restants. |
-| `harness/stubs/neon-bridge/index.js` | remplacement JS de `index.node` (Proxy journalisant). |
-| `harness/stubs/proxy-stub.js` | fabrique de Proxy + logger `[HARNESS]` partagé. |
-| `harness/stubs/dsp-stub.js` | serveur HTTP sur socket Unix `/tmp/oplus-dsp-ipc` (remplace `bin/dsp.exe`/pipe `dspipc`). |
-| `harness/stubs/phoneCast.js` + `harness/app/app_process/phoneCast.exe` | stub de `phoneCast.exe` : logue `argv`/`cwd` dans `harness/logs/phonecast-stub.log`, sort 0. |
+| ~~`harness/stubs/neon-bridge/index.js`~~ | remplacement JS de `index.node` (Proxy journalisant). **Retiré du dépôt le 19/12** (remplacé par `harness/shims/neon-bridge/index.js`). |
+| ~~`harness/stubs/proxy-stub.js`~~ | fabrique de Proxy + logger `[HARNESS]` partagé. **Retiré du dépôt le 19/12**. |
+| ~~`harness/stubs/dsp-stub.js`~~ | serveur HTTP sur socket Unix `/tmp/oplus-dsp-ipc` (remplace `bin/dsp.exe`/pipe `dspipc`). **Retiré du dépôt le 19/12** (remplacé par `src/dsp-service`). |
+| `harness/stubs/phoneCast.js` (**retiré du dépôt le 19/12**) + `harness/app/app_process/phoneCast.exe` | stub de `phoneCast.exe` : logue `argv`/`cwd` dans `harness/logs/phonecast-stub.log`, sort 0. |
 | `docs/HARNESS-REPORT.md` | ce document. |
 
 Modifiés : `package.json` (scripts `harness`, `harness:rebuild`, `harness:verify` ;

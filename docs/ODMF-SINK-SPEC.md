@@ -20,8 +20,8 @@ porte sa source. Tout ce qui n'est pas prouvé par le binaire est marqué
 | `PCC/<F>` | `…/odmf_exports/…/sdk_odmf/pc/peer_connection_client.cc/<F>__<addr>.c` |
 | `NB/<F>` | `…/odmf_exports/…/sdk_odmf/transportbus/near_transport_bus.cc/<F>__<addr>.c` |
 | `SIG/<mod>/<F>` | `…/odmf_exports/…/sdk_odmf/signaling/<mod>.cc/<F>__<addr>.c` |
-| `ENGX/<F>` | `docs/evidence/odmf_extra/<F>__<addr>.c` (décompilation complémentaire, cf. `docs/evidence/README.md`) |
-| `PCX/<F>` | `docs/evidence/phonecast/<F>__<addr>.c` (décompilation `phoneCast.exe`) |
+| `ENGX/<F>` | décompilation complémentaire `odmf_extra/<F>__<addr>.c` — **preuves de décompilation retirées du dépôt (19/12)** |
+| `PCX/<F>` | décompilation `phoneCast.exe` `phonecast/<F>__<addr>.c` — **preuves de décompilation retirées du dépôt (19/12)** |
 | `STR <va>` | constante `.rdata` de `odmf.dll`, vérifiée par lecture binaire (adresse VA) |
 | `MOD/<x>` | attribution de module, `…/docs/reverse/bin/odmf/function_modules.tsv` |
 

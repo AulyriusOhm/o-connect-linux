@@ -126,7 +126,7 @@ class DspEngine:
 
 Remplace `resources/neon-bridge/index.node` (N-API Rust, absent sous Linux).
 Module **JS pur**, chargé par `harness-main.js` (même point d'interception que
-les stubs actuels `harness/stubs/neon-bridge/index.js`).
+le stub historique `harness/stubs/neon-bridge/index.js`, retiré du dépôt le 19/12).
 
 - `subscribe(id, cb)` : ids `child_process_callback`, `databus_callback`,
   `account_status`, `bind_service`, `ptc_exit`, `onNetworkChange`,

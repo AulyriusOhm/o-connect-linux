@@ -4,8 +4,8 @@ Remplace `resources/neon-bridge/index.node` (N-API Windows, PE32+) sous Linux.
 Contrat : `docs/CONTRATS-DSP.md` §1 et §3, `docs/NATIFS-CONTRATS.md` §2.3.
 
 Câblage (T4 / `harness-main.js`) : dans `Module._extensions['.node']`, charger
-`harness/shims/neon-bridge/index.js` à la place de
-`harness/stubs/neon-bridge/index.js` pour `neon-bridge/index.node`.
+`harness/shims/neon-bridge/index.js` à la place du stub historique
+`harness/stubs/neon-bridge/index.js` (retiré du dépôt le 19/12) pour `neon-bridge/index.node`.
 Le module exporte directement l'objet API (`require(...)` → objet méthode),
 comme le `.node` d'origine (module webpack 1024 → module 8 `default`).
 

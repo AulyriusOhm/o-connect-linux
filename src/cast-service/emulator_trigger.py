@@ -4,8 +4,8 @@ Quand l'UI 16.0.33 lance le cast, elle appelle `GET /start_mirror` sur la socket
 `/tmp/oplus-cast-ipc` (src/cast-service). Pour un téléphone 14.x, le flux miroir
 (serveur RTSP/WFD du téléphone + `wfd_sink.py` lancé par dsp-service) démarre
 quand le PC envoie au téléphone le service intent `PcCastEngineService`
-(`dev.trigger.near`, cf. `scripts/oc-emulator-up.sh`,
-`docs/HEYCAST-WFD-14.md`, `docs/CAST-E2E.md` §6).
+(`dev.trigger.near`, cf. `docs/HEYCAST-WFD-14.md`,
+`docs/CAST-E2E.md` §6 ; le script `scripts/oc-emulator-up.sh` a été retiré du dépôt le 19/12).
 
 Ce module exécute ce trigger `adb` en sous-processus **non bloquant** (timeout
 court, stderr capturé pour remonter la cause en cas d'échec) : il ne doit jamais
@@ -16,7 +16,8 @@ Env :
   * `OC_EMULATOR_SERIAL`        : série adb (défaut `192.168.42.10:5555`) ;
   * `ADB`                       : binaire adb (défaut `~/Android/Sdk/platform-tools/adb`) ;
   * `OC_EMULATOR_TRIGGER_TIMEOUT` : délai max du sous-processus, secondes (défaut `5`) ;
-  * extras du trigger (alignés sur `scripts/oc-emulator-up.sh`) :
+  * extras du trigger (identiques au script historique `scripts/oc-emulator-up.sh`, retiré
+    du dépôt le 19/12) :
     `OC_LAN_HOST_IP` (`192.168.42.1`), `OC_CAST_MAC` (`AABBCCDDEEFF`),
     `OC_CAST_DEV_ID` (`9F0928687F48`), `OC_CAST_DEV_TYPE` (`6`),
     `OC_CAST_DEV_NAME` (`DeepPurple`).
@@ -66,7 +67,7 @@ def timeout_seconds() -> float:
 
 
 def command() -> list[str]:
-    """Arguments adb du trigger (extras identiques à scripts/oc-emulator-up.sh)."""
+    """Arguments adb du trigger (extras identiques au script historique scripts/oc-emulator-up.sh, retiré du dépôt le 19/12)."""
     return [
         adb_path(), "-s", serial(), "shell",
         "am", "startservice",

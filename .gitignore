@@ -1,8 +1,8 @@
 # Artefacts dérivés de l'installation Windows officielle (régénérables par tools/)
 official/
-node_modules/
+/node_modules
 harness/logs/
-# copie de travail du harness, reconstruite par harness/patches/reset.sh (~180 Mo)
+# copie de travail du harness, reconstruite par harness/reset.sh (~180 Mo)
 harness/app/
 
 # Python
@@ -13,3 +13,7 @@ __pycache__/
 # Runtime local
 *.log
 .plasma/
+
+# Paquets générés par packaging/build.sh
+dist/
+build/

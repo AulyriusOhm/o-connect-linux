@@ -16,12 +16,15 @@ valeurs d'UI (choix de qualité, payloads émis).
 
 ## 0. Outils et artefacts produits
 
-| Fichier | Rôle |
+Note (19/12) : les quatre outils ci-dessous ont été **retirés du dépôt** lors du nettoyage ;
+leurs sorties `official/main/*` restent régénérables depuis `official/asar/background.js`.
+
+| Fichier (outil retiré du dépôt le 19/12) | Rôle |
 |---|---|
-| `tools/beautify_main.sh` | js-beautify de `background.js` → `official/main/beautified.js` (+ `chunk-0.beautified.js`), puis découpage webpack. `--with-modules` embellit aussi les modules. |
-| `tools/split_webpack.py` | découpe le tableau webpack en `official/main/modules/NNNN.js` (index = **module id webpack**, donc `n(232)` → `modules/0232.js`) + `official/main/modules-index.tsv` (index, chemin, taille, offset, tête). Vérifie le réassemblage à l'identique. |
-| `tools/extract_ipc.py` | résout les alias `X=n(id)` + les exports `n.d(t,"Nom",()=>var)` + les objets enum, et produit `official/main/ipc-channels.tsv` (373 canaux) et `official/main/enums.tsv` (1 190 entrées). |
-| `tools/main_grep.py` | grep de `background.js` avec **offset + module webpack + contexte** ; `--module N` affiche un module. |
+| ~~`tools/beautify_main.sh`~~ | js-beautify de `background.js` → `official/main/beautified.js` (+ `chunk-0.beautified.js`), puis découpage webpack. `--with-modules` embellit aussi les modules. |
+| ~~`tools/split_webpack.py`~~ | découpe le tableau webpack en `official/main/modules/NNNN.js` (index = **module id webpack**, donc `n(232)` → `modules/0232.js`) + `official/main/modules-index.tsv` (index, chemin, taille, offset, tête). Vérifie le réassemblage à l'identique. |
+| ~~`tools/extract_ipc.py`~~ | résout les alias `X=n(id)` + les exports `n.d(t,"Nom",()=>var)` + les objets enum, et produit `official/main/ipc-channels.tsv` (373 canaux) et `official/main/enums.tsv` (1 190 entrées). |
+| ~~`tools/main_grep.py`~~ | grep de `background.js` avec **offset + module webpack + contexte** ; `--module N` affiche un module. |
 
 Sorties générées :
 
@@ -34,8 +37,9 @@ official/main/enums.tsv
 official/main/ipc-channels.tsv
 ```
 
-Rejeu : `bash tools/beautify_main.sh --with-modules` (≈ 2 min 20 s, 16 cœurs),
-puis `python3 tools/extract_ipc.py`.
+Rejeu (outils retirés du dépôt le 19/12) : js-beautify de `background.js` avec découpage des
+modules (≈ 2 min 20 s, 16 cœurs), puis extraction des canaux IPC et enums, mêmes sorties
+`official/main/*`.
 
 ---
 
@@ -360,7 +364,7 @@ firstUnlockToast, onAutoGameCasted, onHelpCallback
 
 ## 3. (c) Canaux `ipcMain` / `ipcRenderer`
 
-Outil : `tools/extract_ipc.py` (résolution des alias et des enums). Sortie
+Outil : `tools/extract_ipc.py` (**retiré du dépôt le 19/12** ; résolution des alias et des enums). Sortie
 complète : **`official/main/ipc-channels.tsv`** — 373 canaux uniques :
 
 ```

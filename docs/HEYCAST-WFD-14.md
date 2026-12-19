@@ -200,7 +200,12 @@ donne la cause exacte à l'instant du 403.
    `cast-service` ODMF 17.x qui garde son 7236 local) ; cadence réelle ~0,3 fps en TCG
    (encodeur logiciel de l'émulateur).
 
-## 5. Relance tout-en-un (`scripts/oc-emulator-up.sh`)
+## 5. Relance tout-en-un (`scripts/oc-emulator-up.sh`) — script retiré du dépôt (19/12)
+
+> **Nettoyage du 19/12** : `scripts/oc-emulator-up.sh` et les APK `tools/emulator/*`
+> (`AccessoryFramework-eth0-signed.apk`, `ptctrigger.apk`, `debug.keystore`, ~63 Mo) ont été
+> retirés du dépôt. Section conservée pour mémoire (procédure émulateur 14.x) ; la pile PC se
+> lance désormais par `./scripts/run-lan.sh` (ou `oconnect` avec les paquets).
 
 Émulateur ColorOS 16 (`192.168.42.10:5555`) + pile PC, de zéro jusqu'au miroir affiché :
 
@@ -223,16 +228,16 @@ connecté) :
 
 | Élément | Valeur attendue | Panne / réparation |
 |---|---|---|
-| `com.heytap.accessory` | AF **patché eth0 signé v3** (AndroidMultiLanServer/LanDiscover sur eth0), md5 `99158fb877cbf9667879841f4cb78240`, 65 680 211 o, `tools/emulator/AccessoryFramework-eth0-signed.apk` monté en bind `/data/local/tmp/AF-eth0.apk` → `/my_stock/priv-app/AccessoryFramework/AccessoryFramework.apk` (`chmod 644`, `chcon u:object_r:system_file:s0`), scanné par PMS | le script compare le md5 du fichier **visible** à `99158fb8…` ; si absent/stock/corrompu : `umount -l`, push (si md5 tél ≠), `mount --bind`, `chmod 644`, `chcon u:object_r:system_file:s0`, `rm -f /data/system/package_cache/*/AccessoryFramework-*`, `kill -9 $(pidof system_server)`, attendre `pm path com.heytap.accessory` puis re-vérifier le md5. **Ne plus jamais restaurer l'AF stock GSI** (16.12.30, md5 `5435393718850a7b982bb2fa4fa56dfc`) : sans le patch eth0, `LanDiscover` émet le `QUERY` sur `wlan0` `10.99.0.2` et le PC ne reçoit rien (LAN PTC cassé). Le bind ne survit pas au reboot de l'émulateur → le script le repose. Une install en `/data/app` (signée debug) crashe `PantaConnectApplication` (`SecurityException`) : ne pas le faire. |
+| `com.heytap.accessory` | AF **patché eth0 signé v3** (AndroidMultiLanServer/LanDiscover sur eth0), md5 `99158fb877cbf9667879841f4cb78240`, 65 680 211 o, `tools/emulator/AccessoryFramework-eth0-signed.apk` (**APK retiré du dépôt le 19/12**) monté en bind `/data/local/tmp/AF-eth0.apk` → `/my_stock/priv-app/AccessoryFramework/AccessoryFramework.apk` (`chmod 644`, `chcon u:object_r:system_file:s0`), scanné par PMS | le script compare le md5 du fichier **visible** à `99158fb8…` ; si absent/stock/corrompu : `umount -l`, push (si md5 tél ≠), `mount --bind`, `chmod 644`, `chcon u:object_r:system_file:s0`, `rm -f /data/system/package_cache/*/AccessoryFramework-*`, `kill -9 $(pidof system_server)`, attendre `pm path com.heytap.accessory` puis re-vérifier le md5. **Ne plus jamais restaurer l'AF stock GSI** (16.12.30, md5 `5435393718850a7b982bb2fa4fa56dfc`) : sans le patch eth0, `LanDiscover` émet le `QUERY` sur `wlan0` `10.99.0.2` et le PC ne reçoit rien (LAN PTC cassé). Le bind ne survit pas au reboot de l'émulateur → le script le repose. Une install en `/data/app` (signée debug) crashe `PantaConnectApplication` (`SecurityException`) : ne pas le faire. |
 | `com.oplus.linker` | 14.10.90 (OPSynergy) | un bind 17.x sur `/system/system_ext/priv-app/OPSynergy/OPSynergy.apk` → `--check` échoue avec le message explicite |
 | `com.oplus.cast` | 14.0.004 | idem |
 | `Screencast.apk` | patché SPS/PPS, md5 `31860f3c9e87dcbda9e2cde6af8d6e25`, monté en bind sur `/system/system_ext/priv-app/Screencast/Screencast.apk` | mount bind **perdu au reboot de l'émulateur** → le script le repose (`/data/local/tmp/castfix/Screencast_patched.apk`) |
 | plugin pcc | patché tour 18 (`dev.trigger.near`), md5 `b08805ed4c59c390b222a756dcfcb016`, dans `ShadowPluginManager/.../plugin-pcconnection...apk` (`/data/local/tmp/pcc_plugin_patched4.apk`) | persiste en `/data` ; remplacement + purge `oat/` si diff |
-| helper `dev.swarm.ptc.trig` | installé (`tools/emulator/ptctrigger.apk`) | `pm install -r` si absent ; `settings put secure authentication_state 1` |
+| helper `dev.swarm.ptc.trig` | installé (`tools/emulator/ptctrigger.apk`, **APK retiré du dépôt le 19/12**) | `pm install -r` si absent ; `settings put secure authentication_state 1` |
 | `PROJECT_MEDIA` | `appops set com.oplus.cast|com.oplus.linker|com.android.shell PROJECT_MEDIA allow` | consentement MediaProjection auto-accepté |
 | pile PC | `dsp-service` (10150/10152/8080), `cast-service` (7236), Electron 16.0.33 | `./scripts/run-lan.sh --daemon` si le pidfile `/tmp/oc-lan/dsp-service.pid` est mort |
 
-Trigger utilisé par le script (extras identiques à `tools/phone-trigger/run.sh`) : broadcast
+Trigger utilisé par le script (extras historiques, `tools/phone-trigger/run.sh` absent du dépôt) : broadcast
 `dev.swarm.ptc.trig.TRIGGER` (`--ei duration 15000 --ei holdMs 3600000 --es connect global
 --es connectType WLAN`), **relancé avec retry** tant qu'aucune ligne `SESSION-CONNECTEE` /
 `connect_callback onConnected` n'apparaît dans `/tmp/oc-lan/dsp-service.log` depuis le début
