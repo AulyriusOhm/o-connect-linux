@@ -93,11 +93,11 @@ Staging `build/root`, copié tel quel dans les deux paquets :
 /usr/share/icons/hicolor/256x256/apps/oconnect.png icône (extraite de icon.ico au build)
 /usr/share/doc/oconnect/copyright                 mention propriétaire
 /usr/lib/systemd/user/oconnect-update.service     vérification des mises à jour (oneshot)
-/usr/lib/systemd/user/oconnect-update.timer       OnBootSec=2min, OnUnitActiveSec=24h, Persistent=true
+/usr/lib/systemd/user/oconnect-update.timer       OnBootSec=2min, OnUnitActiveSec=24h
 /etc/oconnect/update.conf                         configuration des mises à jour (conffile / %config(noreplace))
 ```
 
-Sont exclus du staging : `__pycache__`, `*.pyc`, tous les `selftest*.py`
+Sont exclus du staging : `__pycache__`, `*.pyc`, tous les `selftest*.py` et `harness/shims/**/selftest*.js`
 (`cast-service/selftest_e2e.py`, `selftest_emulator_trigger.py`,
 `heycast/selftest.py`, `ipc/selftest.py`, `media/selftest.py`,
 `odmf/selftest.py`, `dsp-service/selftest.py`, `selftest_filetransfer.py`,
