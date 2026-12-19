@@ -9,7 +9,6 @@ const cp = require('child_process');
 const INSTALL = path.resolve(__dirname, '..', '..');          // harness/app
 const RES = path.join(INSTALL, 'resources');                  // harness/app/resources
 const HARNESS_ROOT = path.resolve(INSTALL, '..');             // harness
-const STUBS = path.join(HARNESS_ROOT, 'stubs');               // harness/stubs
 const SHIMS = path.join(HARNESS_ROOT, 'shims');               // harness/shims
 const REPO = path.resolve(HARNESS_ROOT, '..');                // repo root
 const LOG = process.env.HARNESS_LOG || path.resolve(HARNESS_ROOT, 'logs', 'harness-internal.log');
@@ -82,28 +81,30 @@ function genericStub(name) {
   return new Proxy(target, handler);
 }
 
-// Map an intercepted native addon to its Linux JS replacement.
+// Map an intercepted native addon to its Linux JS replacement (harness/shims only).
 // 16.0.33 loads <app>/index.node (neon-bridge) and <app>/network-interface.node via
-// process.dlopen; the neon-bridge Linux shim lives in harness/shims/neon-bridge/index.js
-// (T3) and falls back to the logging proxy in harness/stubs/neon-bridge/index.js.
+// process.dlopen; the neon-bridge Linux shim lives in harness/shims/neon-bridge/index.js.
 function resolveNodeShim(filename) {
   const base = path.basename(filename);
   if (base === 'index.node') {
-    for (const c of [path.join(SHIMS, 'neon-bridge', 'index.js'), path.join(STUBS, 'neon-bridge', 'index.js')]) {
-      if (fs.existsSync(c)) return c;
-    }
-    return null;
+    const c = path.join(SHIMS, 'neon-bridge', 'index.js');
+    return fs.existsSync(c) ? c : null;
   }
   if (base === 'network-interface.node') {
-    for (const c of [path.join(SHIMS, 'network-interface.js'), path.join(STUBS, 'network-interface.js')]) {
-      if (fs.existsSync(c)) return c;
-    }
-    return null;
+    const c = path.join(SHIMS, 'network-interface.js');
+    return fs.existsSync(c) ? c : null;
   }
-  for (const c of [path.join(SHIMS, base.replace(/\.node$/, '.js')), path.join(STUBS, base.replace(/\.node$/, '.js'))]) {
-    if (fs.existsSync(c)) return c;
+  const c = path.join(SHIMS, base.replace(/\.node$/, '.js'));
+  return fs.existsSync(c) ? c : null;
+}
+
+function fallbackStubFor(filename) {
+  const base = path.basename(filename);
+  if (base === 'index.node') {
+    log('SHIM MANQUANT ' + filename + ' (attendu: ' + path.join(SHIMS, 'neon-bridge', 'index.js') + ')')
+    return genericStub('neon-bridge');
   }
-  return null;
+  return genericStub(base.replace(/\.node$/, ''));
 }
 
 const realNodeLoader = Module._extensions['.node'];
@@ -125,8 +126,8 @@ Module._extensions['.node'] = function (module, filename) {
     module.exports = require(shim);
     return;
   }
-  log('  -> generic proxy stub (no file found)');
-  module.exports = genericStub(path.basename(filename, '.node'));
+  log('  -> generic proxy stub (aucun shim dans harness/shims)');
+  module.exports = fallbackStubFor(filename);
 };
 
 const realDlopen = process.dlopen;
@@ -147,7 +148,8 @@ function dlopenIntercept(module, filename, ...rest) {
     module.exports = require(shim);
     return;
   }
-  return realDlopen.call(process, module, filename, ...rest);
+  log('INTERCEPT process.dlopen ' + filename + ' (aucun shim)');
+  module.exports = fallbackStubFor(filename);
 }
 try {
   process.dlopen = dlopenIntercept;
@@ -179,6 +181,7 @@ function fmtArg(a) {
   return typeof a === 'string' ? a : a && a.length !== undefined ? Array.from(a).join(' ') : JSON.stringify(a);
 }
 
+const rawSpawn = cp.spawn;
 const rawSpawnSync = cp.spawnSync;
 const CAST_IPC = process.env.CAST_IPC_SOCKET || '/tmp/oplus-cast-ipc';
 const CAST_LOCK = process.env.CAST_OWNER_LOCK || (CAST_IPC + '.lock');
@@ -244,18 +247,111 @@ process.on('uncaughtException', (e) => {
 
 const http = require('http');
 const https = require('https');
+const { EventEmitter } = require('events');
+const { Readable } = require('stream');
+const CLOUD_SUFFIXES = ['oppo.com', 'heytap.com', 'heytapmobi.com', 'allawntech.com', 'allawn.com', 'allawnos.com', 'allawnfs.com', 'wanyol.com', 'oppomobile.com', 'oneplus.com', 'realme.com'];
+function isCloudHost(host) {
+  if (!host) return false;
+  const h = String(host).toLowerCase().replace(/^\[|\]$/g, '').replace(/:\d+$/, '');
+  if (h === 'localhost' || h === '0.0.0.0' || h === '::1' || h.startsWith('127.') || h.startsWith('::ffff:')) return false;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return false;
+  return CLOUD_SUFFIXES.some((d) => h === d || h.endsWith('.' + d));
+}
+function hostFromRequest(args) {
+  const o = args[0];
+  if (o && typeof o === 'object' && !(o instanceof URL)) {
+    if (o.socketPath) return { host: '', path: o.path || '', cb: undefined };
+    const cb = args.find((a) => typeof a === 'function');
+    const raw = o.hostname || o.host || '';
+    return { host: String(raw), path: o.path || '', cb };
+  }
+  const cb = args.find((a) => typeof a === 'function');
+  try {
+    const u = o instanceof URL ? o : new URL(String(o));
+    return { host: u.hostname, path: (u.pathname || '/') + (u.search || ''), cb };
+  } catch (_) {
+    return { host: '', path: '', cb };
+  }
+}
+function blockedRequest(host, urlPath, cb, mod, fn) {
+  log('NET block cloud host=' + host + ' via=' + (mod === http ? 'http' : 'https') + '.' + fn + ' path=' + urlPath);
+  const req = new EventEmitter();
+  req.method = 'GET';
+  req.path = urlPath || '';
+  req.host = host;
+  req.setHeader = () => {};
+  req.getHeader = () => undefined;
+  req.removeHeader = () => {};
+  req.setTimeout = () => req;
+  req.setNoDelay = () => req;
+  req.setSocketKeepAlive = () => req;
+  req.flushHeaders = () => {};
+  req.abort = () => {};
+  req.destroy = () => req;
+  req.write = () => true;
+  let ended = false;
+  req.end = () => {
+    if (ended) return req;
+    ended = true;
+    process.nextTick(() => {
+      const res = new Readable({ read() { this.push(null); } });
+      res.statusCode = 403;
+      res.statusMessage = 'Blocked';
+      res.headers = {};
+      res.rawHeaders = [];
+      res.httpVersion = '1.1';
+      res.httpVersionMajor = 1;
+      res.httpVersionMinor = 1;
+      res.req = req;
+      res.socket = null;
+      res.connection = null;
+      res.setTimeout = () => res;
+      if (typeof cb === 'function') {
+        try { cb(res); } catch (e) { log('NET block response cb threw: ' + e.message); }
+      }
+      req.emit('response', res);
+      res.on('end', () => req.emit('close'));
+    });
+    return req;
+  };
+  return req;
+}
 for (const mod of [http, https]) {
   for (const fn of ['request', 'get']) {
     const orig = mod[fn];
     mod[fn] = function (...args) {
       const o = args[0];
+      const target = hostFromRequest(args);
       if (o && typeof o === 'object') {
         log('HTTP ' + (mod === http ? 'http' : 'https') + '.' + fn + ' ' + (o.method || 'GET') + ' ' + (o.href || ('host=' + o.host + ' hostname=' + o.hostname + ' port=' + o.port + ' path=' + o.path + ' socketPath=' + o.socketPath)));
       } else {
         log('HTTP ' + (mod === http ? 'http' : 'https') + '.' + fn + ' ' + String(args[0]));
       }
+      if (!o?.socketPath && isCloudHost(target.host)) {
+        const req = blockedRequest(target.host, target.path, target.cb, mod, fn);
+        if (fn === 'get') req.end();
+        return req;
+      }
       return orig.apply(this, args);
     };
+  }
+}
+function installWebRequestBlock(wc) {
+  try {
+    const ses = wc && wc.session;
+    if (!ses || ses.__ocCloudBlockInstalled) return;
+    ses.__ocCloudBlockInstalled = true;
+    const urls = [];
+    for (const d of CLOUD_SUFFIXES) urls.push('*://*.' + d + '/*');
+    ses.webRequest.onBeforeRequest({ urls }, (details, cb) => {
+      let host = '';
+      try { host = new URL(details.url).hostname; } catch (_) {}
+      log('NET block cloud host=' + host + ' via=webRequest url=' + details.url);
+      cb({ cancel: true });
+    });
+    log('NET webRequest cloud block installé (' + CLOUD_SUFFIXES.length + ' suffixes)');
+  } catch (e) {
+    log('NET webRequest cloud block impossible: ' + e.message);
   }
 }
 const net = require('net');
@@ -274,10 +370,16 @@ const TRAY_ENABLED = process.env.OC_TRAY !== '0';
 const QUIT_MARKER = process.env.OC_QUIT_MARKER || '';
 const TEST_CLOSE_MS = Number(process.env.OC_TEST_CLOSE_MS || 0);
 const TEST_QUIT_MS = Number(process.env.OC_TEST_QUIT_MS || 0);
+const TEST_UPDATE_MS = Number(process.env.OC_TEST_UPDATE_MS || 0);
+const TEST_UI_MS = Number(process.env.OC_TEST_UI_MS || 0);
+const TEST_UI_FORCE_LOGIN = process.env.OC_TEST_UI_FORCE_LOGIN === '1';
 const AUX_URL_RE = /#\/(minwindows|picture_preview_window|prewindows|about|hover_menu|context_menu|test)\b/;
+const LOGIN_URL_RE = /\/(?:login|loginHome)\/index\.html/i;
 let tray = null;
 let mainWindow = null;
 let anyWindowCreated = false;
+let uiSelfTestDone = false;
+let uiSelfTestTimer = null;
 let selfExit = false;
 let quitRequested = false;
 
@@ -391,6 +493,244 @@ if (EXIT_MS > 0) {
   }, EXIT_MS);
 }
 
+function uiCleanupInPage() {
+  const STYLE_ID = 'oc-ui-cleanup-style';
+  const HIDE_CLASS = 'oc-ui-cleanup-hidden';
+  const stats = window.__ocUiCleanupStats || (window.__ocUiCleanupStats = { total: 0, compte: 0, ia: 0, notes: 0, maj: 0, feedback: 0, route_login: 0 });
+  if (window.__ocUiCleanup) {
+    window.__ocUiCleanup.sweep();
+    return Object.assign({}, window.__ocUiCleanupStats);
+  }
+  const CSS = '#step1,.aiSearchInput,.ai_tip,.xiaobuIcon,.xiaobuBoxout,.langdingTip,' +
+    '.user_information,.usereldialog,.AccountInvalidDialog,' +
+    '.newVersion,.update-popup,.update-popup .el-dialog,.edition,' +
+    '.feedback,.experience,.note-main{' + 'display:none !important}' +
+    '.' + HIDE_CLASS + '{display:none !important}';
+  function ensureStyle() {
+    let s = document.getElementById(STYLE_ID);
+    if (!s) {
+      s = document.createElement('style');
+      s.id = STYLE_ID;
+      s.textContent = CSS;
+      (document.head || document.documentElement).appendChild(s);
+    }
+  }
+  function mark(el, cat) {
+    if (!el || el.nodeType !== 1) return;
+    if (!el.classList.contains(HIDE_CLASS)) {
+      el.classList.add(HIDE_CLASS);
+      el.setAttribute('data-oc-hidden', cat);
+      stats[cat] = (stats[cat] || 0) + 1;
+      stats.total++;
+    }
+  }
+  function hideAll(sel, cat) {
+    const list = document.querySelectorAll(sel);
+    for (const el of list) mark(el, cat);
+  }
+  function checkRoute() {
+    const h = location.hash || '';
+    if (/^#\/(login|account|register)\b/i.test(h)) {
+      stats.route_login++;
+      location.hash = '#/home';
+      return;
+    }
+    if (/^#\/note\b/i.test(h)) {
+      stats.notes++;
+      location.hash = '#/home';
+    }
+  }
+  const NOTE_RE = /^(NOTE|NOTE_LOGIN|NOTE_STICKY|Remarques|Notes|Griffonnez rapidement|Synchroniser les notes)/i;
+  const NOTE_TEXT_RE = /^(Remarques|Notes|Griffonnez rapidement.*|Synchroniser les notes)$/i;
+  const ACCOUNT_TEXT = /^(Se connecter|Se connecter au Compte HeyTap|Compte actuel|Se déconnecter|Se déconnecter de votre compte\s*\?|Se déconnecter de votre compte\u00a0\?)$/i;
+  const MAJ_TEXT = /^(Mettre à jour|Nouvelle|Installer la nouvelle version)$/i;
+  const FEEDBACK_TEXT = /^(Aide|Aide et retours d.expérience|Aide et commentaires|Envoyer des commentaires|Feedback|Commentaires|Help)$/i;
+  const PRIVACY_TEXT = /(confidentialit|privacy|user agreement|contrat d.utilisation|accord d.utilisation)/i;
+  function markForText(el, cat, containerSel) {
+    mark(el, cat);
+    const box = containerSel && el.closest ? el.closest(containerSel) : null;
+    if (box && box !== el) mark(box, cat);
+  }
+  function sweepTexts() {
+    const all = document.querySelectorAll('.sidebar *, .settings-dialog *, .el-dialog *, .el-popover *, .el-message-box *, .interconnection *, .update-popup *, .note-main *');
+    for (const el of all) {
+      if (el.children.length > 0) continue;
+      const txt = (el.textContent || '').trim();
+      if (!txt) continue;
+      if (el.closest('.' + HIDE_CLASS)) continue;
+      const devIdEl = el.closest('[device_id]');
+      if (devIdEl && NOTE_RE.test((devIdEl.textContent || '').trim())) {
+        mark(devIdEl.closest('.navigator_datalist, .retractnavigation_datalist, .box-item, li, .text-container') || devIdEl, 'notes');
+        continue;
+      }
+      if (NOTE_TEXT_RE.test(txt)) {
+        markForText(el, 'notes', '.navigator_datalist, .retractnavigation_datalist, .box-item, li, .note-main');
+        continue;
+      }
+      if (ACCOUNT_TEXT.test(txt)) {
+        markForText(el, 'compte', '.user_information, .primary, button, .menu-item, .box-item, li, .el-popover');
+        continue;
+      }
+      if (MAJ_TEXT.test(txt)) {
+        markForText(el, 'maj', '.edition, .update-popup, button, .el-button, .menu-item');
+        continue;
+      }
+      if (el.closest('.settings-dialog .left-menu') && FEEDBACK_TEXT.test(txt)) {
+        markForText(el, 'feedback', '.menu-item');
+        continue;
+      }
+      if (el.closest('.interconnection') && el.classList.contains('item-label') && PRIVACY_TEXT.test(txt)) {
+        markForText(el, 'feedback', '.item-row');
+        continue;
+      }
+    }
+  }
+  function sweep() {
+    ensureStyle();
+    checkRoute();
+    hideAll('#step1, .aiSearchInput, .ai_tip, .xiaobuIcon, .xiaobuBoxout, .langdingTip', 'ia');
+    hideAll('.user_information, .usereldialog, .AccountInvalidDialog, .usereldialog .dialog-footer, [class*="AccountInvalid"]', 'compte');
+    hideAll('.newVersion, .update-popup, .edition', 'maj');
+    hideAll('.feedback, .experience', 'feedback');
+    hideAll('.note-main', 'notes');
+    sweepTexts();
+  }
+  ensureStyle();
+  sweep();
+  const schedule = () => {
+    if (window.__ocUiCleanupPending) return;
+    window.__ocUiCleanupPending = true;
+    setTimeout(() => {
+      window.__ocUiCleanupPending = false;
+      try { sweep(); } catch (_) {}
+    }, 80);
+  };
+  try {
+    const mo = new MutationObserver(schedule);
+    mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    window.__ocUiCleanupObserver = mo;
+  } catch (_) {}
+  window.addEventListener('hashchange', schedule);
+  window.addEventListener('popstate', schedule);
+  window.__ocUiCleanupInterval = setInterval(() => {
+    try { sweep(); } catch (_) {}
+  }, 1200);
+  window.__ocUiCleanup = { sweep, stats: window.__ocUiCleanupStats };
+  return Object.assign({}, window.__ocUiCleanupStats);
+}
+
+function uiSelfTestInPage(forceLogin) {
+  return (async () => {
+    const out = {
+      route: '',
+      forbidden_visible: [],
+      step1_hidden: false,
+      aiSearchInput_hidden: false,
+      xiaobu_hidden: false,
+      core_sidebar: false,
+      core_sidebar_items: [],
+      core_devices: false,
+      core_connect: false,
+      login_forced: !!forceLogin,
+      login_redirect: '',
+      login_view_hidden: true,
+      pass: false,
+    };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const vis = (el) => {
+      if (!el || !el.isConnected) return false;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return !(r.width === 0 && r.height === 0);
+    };
+    await sleep(250);
+    if (window.__ocUiCleanup) window.__ocUiCleanup.sweep();
+    if (forceLogin) {
+      location.hash = '#/login';
+      await sleep(600);
+      if (window.__ocUiCleanup) window.__ocUiCleanup.sweep();
+      await sleep(250);
+    }
+    out.route = location.hash || '';
+    const forbidden = ['Se connecter', 'Compte actuel', 'Remarques', 'Mettre à jour'];
+    for (const el of document.querySelectorAll('body *')) {
+      if (el.children.length > 0) continue;
+      if (!vis(el)) continue;
+      if (el.closest('#oc-ui-cleanup-style, script, style')) continue;
+      const txt = (el.textContent || '').trim();
+      if (forbidden.includes(txt)) out.forbidden_visible.push(txt);
+      if (el.tagName === 'INPUT' && /Recherch|Search/i.test(el.getAttribute('placeholder') || '')) {
+        out.forbidden_visible.push('placeholder:' + el.getAttribute('placeholder'));
+      }
+    }
+    const step1 = document.querySelector('#step1');
+    out.step1_hidden = !step1 || !vis(step1);
+    const aiInput = document.querySelector('.aiSearchInput');
+    out.aiSearchInput_hidden = !aiInput || !vis(aiInput);
+    const xiaobu = document.querySelector('.xiaobuIcon');
+    out.xiaobu_hidden = !xiaobu || !vis(xiaobu);
+    const sidebar = document.querySelector('.sidebar');
+    out.core_sidebar = !!sidebar && vis(sidebar);
+    if (sidebar) {
+      for (const el of sidebar.querySelectorAll('li, .text-container > div, .name')) {
+        const txt = (el.textContent || '').trim();
+        if (txt && vis(el) && !out.core_sidebar_items.includes(txt) && txt.length < 40) out.core_sidebar_items.push(txt);
+      }
+    }
+    out.core_devices = !!document.querySelector('.interconnect_not_login, .interconnect_login, .inter-connection, .inter-connection-list, .my-device, .device-content-box');
+    out.core_connect = !!document.querySelector('.interconnect_not_login .primary, .interconnect_not_login .floor-buttons, .interconnect_login .primary, .floor-buttons, .device-list-item, .device-content');
+    out.login_redirect = location.hash === '#/login' ? 'NOT_REDIRECTED' : (location.hash || '');
+    out.login_view_hidden = !Array.from(document.querySelectorAll('.login, .login-container, .login_page, iframe[src*="login"], script[src*="account_web_sdk"]')).some(vis);
+    out.pass = out.route === '#/home' && out.forbidden_visible.length === 0 && out.step1_hidden &&
+      out.aiSearchInput_hidden && out.xiaobu_hidden && out.core_sidebar && out.core_sidebar_items.length > 0 &&
+      out.core_devices && out.core_connect && out.login_view_hidden &&
+      (!forceLogin || out.login_redirect === '#/home' || out.login_redirect === '#/');
+    return out;
+  })();
+}
+
+function installUiCleanup(win, tag) {
+  try {
+    win.webContents.executeJavaScript('(' + uiCleanupInPage.toString() + ')()', true).then((s) => {
+      const stats = s && typeof s === 'object' ? s : {};
+      const total = stats.total || 0;
+      log('UI cleanup installé ' + tag);
+      log('UI cleanup masqués=' + total + ' compte=' + (stats.compte || 0) + ' ia=' + (stats.ia || 0) +
+        ' notes=' + (stats.notes || 0) + ' maj=' + (stats.maj || 0) + ' feedback=' + (stats.feedback || 0) +
+        ' route_login=' + (stats.route_login || 0));
+      setTimeout(() => {
+        if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+        win.webContents.capturePage().then((img) => {
+          fs.mkdirSync(SHOTS, { recursive: true });
+          const f = path.join(SHOTS, 'win-' + win.id + '-clean.png');
+          fs.writeFileSync(f, img.toPNG());
+          log('UI cleanup screenshot ' + f + ' size=' + JSON.stringify(img.getSize()));
+        }).catch((e) => log('UI cleanup screenshot failed ' + tag + ': ' + e.message));
+      }, 900).unref?.();
+    }).catch((e) => log('UI cleanup échec ' + tag + ': ' + (e && e.message ? e.message : String(e))));
+  } catch (e) {
+    log('UI cleanup échec ' + tag + ': ' + (e && e.message ? e.message : String(e)));
+  }
+}
+
+function scheduleUiSelfTest(win) {
+  if (!(TEST_UI_MS > 0) || uiSelfTestDone || uiSelfTestTimer) return;
+  uiSelfTestTimer = setTimeout(async () => {
+    uiSelfTestTimer = null;
+    if (uiSelfTestDone || win.isDestroyed()) return;
+    uiSelfTestDone = true;
+    try {
+      const res = await win.webContents.executeJavaScript('(' + uiSelfTestInPage.toString() + ')(' + JSON.stringify(TEST_UI_FORCE_LOGIN) + ')', true);
+      log('UI SELFTEST ' + JSON.stringify(res));
+      log('UI SELFTEST ' + (res && res.pass ? 'OK' : 'FAIL'));
+    } catch (e) {
+      log('UI SELFTEST FAIL erreur=' + (e && e.message ? e.message : String(e)));
+    }
+  }, TEST_UI_MS);
+  uiSelfTestTimer.unref?.();
+}
+
 app.on('browser-window-created', (_e, win) => {
   const id = win.id;
   const tag = 'win#' + id;
@@ -407,7 +747,12 @@ app.on('browser-window-created', (_e, win) => {
   win.webContents.on('did-finish-load', () => {
     const url = win.webContents.getURL();
     log('WINDOW did-finish-load ' + tag + ' url=' + url + ' title=' + win.getTitle());
-    if (!AUX_URL_RE.test(url)) mainWindow = win;
+    if (!AUX_URL_RE.test(url)) {
+      mainWindow = win;
+      installWebRequestBlock(win.webContents);
+      installUiCleanup(win, tag);
+      scheduleUiSelfTest(win);
+    }
     try {
       fs.mkdirSync(SHOTS, { recursive: true });
       win.webContents.capturePage().then((img) => {
@@ -426,6 +771,16 @@ app.on('browser-window-created', (_e, win) => {
 
 app.on('web-contents-created', (_e, wc) => {
   wc.on('render-process-gone', (_ev, d) => log('WEB render-process-gone type=' + wc.getType() + ' ' + JSON.stringify(d)));
+  wc.on('did-finish-load', () => {
+    let url = '';
+    try { url = wc.getURL(); } catch (_) {}
+    if (LOGIN_URL_RE.test(url)) {
+      log('UI cleanup vue login bloquée url=' + url);
+      try {
+        wc.executeJavaScript('(()=>{const s=document.createElement("style");s.textContent="html,body{display:none !important}";(document.head||document.documentElement).appendChild(s);})()', true).catch(() => {});
+      } catch (_) {}
+    }
+  });
 });
 
 function findMainWindow() {
@@ -476,6 +831,37 @@ function quitApp(why) {
   wd.unref?.();
 }
 
+function runUpdate() {
+  const candidates = [
+    process.env.OC_UPDATE_BIN,
+    '/usr/bin/oconnect-update',
+    path.join(REPO, 'bin', 'oconnect-update'),
+  ].filter(Boolean);
+  let bin = null;
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+        fs.accessSync(c, fs.constants.X_OK);
+        bin = c;
+        break;
+      }
+    } catch (_) {}
+  }
+  if (!bin) {
+    log('UPDATE binaire absent (oconnect-update)');
+    return false;
+  }
+  try {
+    const child = rawSpawn(bin, ['install'], { detached: true, stdio: 'ignore' });
+    child.unref?.();
+    log('UPDATE spawn ' + bin + ' install');
+    return true;
+  } catch (e) {
+    log('UPDATE spawn échec ' + bin + ': ' + (e && e.message ? e.message : String(e)));
+    return false;
+  }
+}
+
 function setupTray() {
   if (!TRAY_ENABLED) {
     log('TRAY désactivé (OC_TRAY=0)');
@@ -494,6 +880,8 @@ function setupTray() {
     tray.setToolTip('O+ Connect');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Ouvrir O+ Connect', click: () => showMainWindow('menu') },
+      { type: 'separator' },
+      { label: 'Mettre à jour O+ Connect', click: () => runUpdate() },
       { type: 'separator' },
       { label: 'Quitter O+ Connect', click: () => quitApp('tray') },
     ]));
@@ -535,19 +923,15 @@ if (process.env.HARNESS_NO_DSP !== '1') {
     const fd = fs.openSync(DSP_LOG, 'a');
     dsp = cp.spawn('python3', ['-m', 'main'], { cwd: DSP_DIR, stdio: ['ignore', fd, fd] });
     log('dsp-service (real, ' + DSP_DIR + ') pid=' + dsp.pid + ' log=' + DSP_LOG);
+    const killDsp = () => {
+      try { dsp.kill('SIGKILL'); } catch (_) {}
+    };
+    app.on('will-quit', killDsp);
+    app.on('quit', killDsp);
+    process.on('exit', killDsp);
   } else {
-    dsp = cp.spawn(process.execPath, [path.join(STUBS, 'dsp-stub.js')], {
-      stdio: ['ignore', 'ignore', 'ignore'],
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSP_SOCKET: '/tmp/oplus-dsp-ipc' },
-    });
-    log('dsp stub (src/dsp-service/main.py absent) pid=' + dsp.pid);
+    log('DSP SERVICE MANQUANT (' + path.join(DSP_DIR, 'main.py') + ')');
   }
-  const killDsp = () => {
-    try { dsp.kill('SIGKILL'); } catch (_) {}
-  };
-  app.on('will-quit', killDsp);
-  app.on('quit', killDsp);
-  process.on('exit', killDsp);
 }
 
 app.whenReady().then(() => {
@@ -560,5 +944,6 @@ app.whenReady().then(() => {
       if (w) w.close();
     }, TEST_CLOSE_MS).unref?.();
   }
+  if (TEST_UPDATE_MS > 0) setTimeout(() => runUpdate(), TEST_UPDATE_MS).unref?.();
   if (TEST_QUIT_MS > 0) setTimeout(() => quitApp('test'), TEST_QUIT_MS).unref?.();
 });

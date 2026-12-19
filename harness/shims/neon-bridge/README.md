@@ -3,9 +3,11 @@
 Remplace `resources/neon-bridge/index.node` (N-API Windows, PE32+) sous Linux.
 Contrat : `docs/CONTRATS-DSP.md` §1 et §3, `docs/NATIFS-CONTRATS.md` §2.3.
 
-Câblage (T4 / `harness-main.js`) : dans `Module._extensions['.node']`, charger
-`harness/shims/neon-bridge/index.js` à la place du stub historique
-`harness/stubs/neon-bridge/index.js` (retiré du dépôt le 19/12) pour `neon-bridge/index.node`.
+Câblage (`harness-main.js`) : `Module._extensions['.node']` et `process.dlopen` résolvent
+uniquement dans `harness/shims/` ; pour `neon-bridge/index.node`, ils chargent
+`harness/shims/neon-bridge/index.js` (résolution uniquement dans `harness/shims/`). Si le shim
+manque, le harnais journalise `SHIM MANQUANT <fichier>` (un proxy générique reste utilisé pour
+les `.node` inconnus comme `network-interface.node`).
 Le module exporte directement l'objet API (`require(...)` → objet méthode),
 comme le `.node` d'origine (module webpack 1024 → module 8 `default`).
 

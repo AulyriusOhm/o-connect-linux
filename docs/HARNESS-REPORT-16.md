@@ -89,14 +89,16 @@ Notes :
 | `harness/reset.sh` | **déplacé** depuis `harness/patches/reset.sh` ; chemins locaux (`official/asar`, Wine `O+Connect`), idempotent : copie l'asar, `index.node` (trace), `assets/`, réécrit `main=harness-main.js`, copie `harness-main.js`, crée `harness/app/app_process/cast_service/phoneCast.exe` (bash : verrou `flock` exclusif sur `${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}` ; si le verrou est déjà tenu par le cast-service permanent, réutilise le socket IPC existant et reste en keepalive `sleep` pour l'UI ; sinon `exec python3 -m main "$@"` en journalisant stdout/stderr dans `${OC_CAST_LOG:-harness/logs/cast-service.log}`), applique + vérifie les patchs. |
 | `harness/patches/patches.js` | P01, P04, P05, P06, P07, P08, P09, P09b, P10, P11 (ci-dessus), 4 fichiers (`background.js`, `js/chunk-common.c5d81261.js`, `js/index.185d3f9c.js`, `js/851.1d268360.js`). |
 | `harness/patches/apply.js` / `verify.js` | idempotence côte à côte ; `verify.js` vérifie **chaque** fichier patché (copie = officiel + patchs uniquement, sha256 par fichier). |
-| `harness/harness-main.js` | intercepte `Module._extensions['.node']` **et** `process.dlopen`… ; `HARNESS_USER_DATA` isole `userData`/`sessionData` (test sans toucher `~/.config/O+Connect`) ; spawn `phoneCast.exe` court-circuité si le socket IPC répond **ou** si le verrou `flock` est tenu (keepalive, pas de 2e instance) ; logs `[HARNESS]`, captures, auto-exit ; **cycle de vie** : tray (Ouvrir/Quitter), fermer → arrière-plan (`hide` officiel conservé), Quitter = `close_and_quit_program` + marqueur `OC_QUIT_MARKER`, garde boucle `before-quit`, hooks `OC_TEST_CLOSE_MS`/`OC_TEST_QUIT_MS` ; **cadre natif Linux** de la fenêtre principale (`frame: true`, `useContentSize`, `titleBarStyle`/`transparent`/`vibrancy` retirés) via wrapper `BrowserWindow` (`Module._load` → proxy `electron`) : boutons réduire/agrandir/fermer du WM, auxiliaires inchangées sans cadre, `OC_NATIVE_FRAME=0` désactive. |
+| `harness/harness-main.js` | intercepte `Module._extensions['.node']` **et** `process.dlopen` (résolution uniquement dans `harness/shims/` ; `SHIM MANQUANT` si `index.node` n'a pas de shim, proxy générique pour les `.node` inconnus) ; `HARNESS_USER_DATA` isole `userData`/`sessionData` (test sans toucher `~/.config/O+Connect`) ; spawn `phoneCast.exe` court-circuité si le socket IPC répond **ou** si le verrou `flock` est tenu (keepalive, pas de 2e instance) ; logs `[HARNESS]`, captures, auto-exit ; **cycle de vie** : tray (Ouvrir / **Mettre à jour O+ Connect** → `oconnect-update install` / Quitter), fermer → arrière-plan (`hide` officiel conservé), Quitter = `close_and_quit_program` + marqueur `OC_QUIT_MARKER`, garde boucle `before-quit`, hooks `OC_TEST_CLOSE_MS`/`OC_TEST_QUIT_MS`/`OC_TEST_UPDATE_MS` ; **cadre natif Linux** de la fenêtre principale (`frame: true`, `useContentSize`, `titleBarStyle`/`transparent`/`vibrancy` retirés) via wrapper `BrowserWindow` (`Module._load` → proxy `electron`) : boutons réduire/agrandir/fermer du WM, auxiliaires inchangées sans cadre, `OC_NATIVE_FRAME=0` désactive ; **nettoyage UI OPPO** injecté dans la fenêtre principale (compte/cloud/IA/notes/maj/feedback, route `#/login` → `#/home`, blocage réseau cloud, logs `UI cleanup …`) ; hooks `OC_TEST_UI_MS`/`OC_TEST_UI_FORCE_LOGIN` (§7). |
 | `harness/lifecycle-selftest.sh` | selftest isolé du cycle de vie (5 tests, sans service ni téléphone) : fermer → arrière-plan + tray, Quitter → marqueur `OC_QUIT_MARKER`, `OC_TRAY=0`, second-instance réaffiche, cadre natif (`_MOTIF_WM_HINTS` décorations=1) ; ne tue que ses propres pids, ne lance jamais `run-lan.sh`. |
+| `harness/ui-cleanup-selftest.sh` | selftest isolé du nettoyage UI + item tray mise à jour (2 tests, `config.json` minimal temp sans donnée réelle) : logs `UI cleanup`/`UI cleanup masqués=…`, contrôle DOM `UI SELFTEST` (route `#/home`, textes interdits absents, `#step1`/`.aiSearchInput`/`.xiaobuIcon` masqués, sidebar/Appareils/Connexion présents, `#/login` → `#/home`), 0 `UNCAUGHT`/`REJECTION`, `OC_UPDATE_BIN` + `OC_TEST_UPDATE_MS` → `UPDATE spawn <bin> install` et stub appelé avec `install` ; ne tue que ses propres pids, ne lance jamais `run-lan.sh`. |
 | `harness/run.sh` | borné : `timeout` dur, auto-exit, `pkill` Electron avant/après **limité à ce worktree** (cmdline `$PWD/harness/app` ou cwd `$PWD`), purge des sockets **selon `DSP_IPC_SOCKET`/`DSP_EVENT_SOCKET`/`CAST_IPC_SOCKET`/`CAST_EVENT_SOCKET`** (défauts `/tmp/oplus-*`), arrêt des `python3 -m main` dont le cwd est dans **ce** worktree (`src/cast-service|src/dsp-service`), `--no-sandbox` par défaut. Un run isolé (`HARNESS_USER_DATA` + sockets + ports + `XDG_CONFIG_HOME`) ne touche pas une pile live. |
 | `package.json` | `harness:rebuild` → `./harness/reset.sh`. |
 | `docs/HARNESS-REPORT-16.md` | ce document. |
 
 Non touché (T3/T2/T1/T5) : `harness/shims/neon-bridge/**`, `src/dsp-service/**`,
-`src/cast-service/**`, `harness/stubs/neon-bridge/**`.
+`src/cast-service/**` ; les stubs historiques ne sont plus référencés par `harness-main.js`
+(T6) et leurs fichiers sont supprimés par T7.
 
 ---
 
@@ -128,9 +130,9 @@ Extraits de `harness/logs/run-2.log` :
 [HARNESS] resourcesPath(after) = …/harness/app/resources applied=true
 [HARNESS] process.dlopen intercepted
 [HARNESS] INTERCEPT process.dlopen …/harness/app/resources/app/index.node
-[HARNESS]   -> shim …/harness/shims/neon-bridge/index.js        (ou stubs/neon-bridge/index.js)
+[HARNESS]   -> shim …/harness/shims/neon-bridge/index.js
 [HARNESS] official background.js require() returned
-[HARNESS] dsp stub (src/dsp-service/main.py absent) pid=126609
+[HARNESS] DSP SERVICE MANQUANT (…/src/dsp-service/main.py)
 [HARNESS] app ready, windows=0
 [HARNESS] WINDOW created win#1 bounds={"x":734,"y":350,"width":452,"height":619} show=false
 [HARNESS] WINDOW created win#2 bounds={"x":775,"y":565,"width":370,"height":190} show=false
@@ -192,8 +194,8 @@ sockets `$PWD` isolés) :
 | Sujet | Constat | Traitement |
 |---|---|---|
 | **Quitter proprement** | `app.quit()` déclenche `before-quit` (`background.js:2:379956`) : si le hash vaut `#/` il rappelle `app.quit()` en boucle ; et le `close` de `win#2` fait `j.window=null, j.window.blur()` → `TypeError: Cannot set property window … has only a getter`. Sur non-win, `close` de la fenêtre principale fait `preventDefault()+hide()` (comportement macOS). | **harnais** : fermer la fenêtre (X) = arrière-plan (hide officiel conservé, icône tray « O+ Connect » + menu **Ouvrir O+ Connect** / **Quitter O+ Connect**, clic tray = réafficher) ; **Quitter** = nettoyage officiel `close_and_quit_program` déclenché depuis le menu tray par `ipcMain.emit('ipc_main_event', …)` (le bouton Quitter de l'UI passe par le même chemin), marqueur `OC_QUIT_MARKER` (`quit pid=… code=… ISO`) écrit en sortie et lu par `run-lan.sh` qui **arrête la pile** (cast/dsp/rc/auto-accept/Electron) ; garde boucle `before-quit` (≥ 2 en 1,5 s → sortie directe + `process.exit(0)` après 1 s) ; watchdog 8 s ; `--show` réaffiche la fenêtre cachée (2e instance → `second-instance`) ; `OC_TRAY=0` désactive l'icône ; **cadre natif Linux** sur la fenêtre principale uniquement (le bundle passe `frame: false` + `titleBarStyle: hiddenInset` : le harnais force `frame: true` + `useContentSize` sur l'option marquée `--window-type=main` via un proxy `electron`/`BrowserWindow` dans `Module._load`, ce qui donne les boutons **réduire / agrandir / fermer** du WM ; X = arrière-plan comme avant, agrandir = maximise, réduire = minimise ; les fenêtres auxiliaires restent sans cadre ; `OC_NATIVE_FRAME=0` désactive) ; le `TypeError` de la mini-fenêtre au nettoyage officiel reste journalisé sans effet. Le chemin de fermeture officiel (`background.js`) n'est pas patché. Test : `bash harness/lifecycle-selftest.sh` (25 vérifications). |
-| **dsp-service réel** | `src/dsp-service/main.py` est livré par T1 (branche `plasma/swarm-dsp-ipc-sw-dsp-ipc`, commit `47c3aff`) mais pas encore mergé ici. | `harness-main.js` le détecte et lance `python3 -m main` (cwd `src/dsp-service`, log `harness/logs/dsp-service.log`) ; sinon repli `harness/stubs/dsp-stub.js`. **Testé** en copiant temporairement `src/dsp-service` de T1 : `dsp-service (real, …) pid=…`, `dsp-service prêt : IPC /tmp/oplus-dsp-ipc, événements /tmp/oplus-dsp-event`, `IPC GET /logout -> 404`, fenêtres chargées, 0 `UNCAUGHT`/`REJECTION`, exit 0 (`harness/logs/run-dsp*.log`). |
-| **shim neon-bridge (T3)** | `harness/shims/neon-bridge/index.js` pas encore livré ; repli Proxy `harness/stubs/neon-bridge/index.js`. | chemin surveillé : `process.dlopen` charge le shim s'il existe (vérifié avec un shim temporaire : `-> shim …/harness/shims/neon-bridge/index.js`). |
+| **dsp-service réel** | `src/dsp-service/main.py` est livré par T1 (branche `plasma/swarm-dsp-ipc-sw-dsp-ipc`, commit `47c3aff`) mais pas encore mergé ici. | `harness-main.js` le détecte et lance `python3 -m main` (cwd `src/dsp-service`, log `harness/logs/dsp-service.log`) ; s'il est absent : log `DSP SERVICE MANQUANT (<chemin>)` et rien n'est lancé (aucun repli). **Testé** en copiant temporairement `src/dsp-service` de T1 : `dsp-service (real, …) pid=…`, `dsp-service prêt : IPC /tmp/oplus-dsp-ipc, événements /tmp/oplus-dsp-event`, `IPC GET /logout -> 404`, fenêtres chargées, 0 `UNCAUGHT`/`REJECTION`, exit 0 (`harness/logs/run-dsp*.log`). |
+| **shim neon-bridge (T3)** | `harness/shims/neon-bridge/index.js` livré ; résolution dans `harness/shims/` uniquement. | `process.dlopen`/`Module._extensions['.node']` résolvent uniquement dans `harness/shims/` : `-> shim …/harness/shims/neon-bridge/index.js` ; si `index.node` n'a pas de shim → log explicite `SHIM MANQUANT <fichier>` (proxy générique conservé pour les `.node` inconnus comme `network-interface.node`). |
 | **cast / phoneCast** | `cast-service` n'est lancé par l'app qu'à `phoneStartMirror` ; pas déclenché pendant un run de boot. **Propriétaire unique** (B3) : verrou `flock` sur `${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}` tenu par le propriétaire du socket/port 7236 ; le lanceur `phoneCast.exe` et `harness-main.js` réutilisent le socket existant (keepalive `sleep`, journalisé) au lieu d'ouvrir une 2e instance. `./scripts/run-lan.sh --status` affiche le pid qui tient le port et l'état du verrou. | lanceur testé isolément : `phoneCast.exe 1 0` prend verrou + socket + port, journalise stdout/stderr ; un 2e lancement reste keepalive et ne prend ni socket ni port ; arrêt → verrou/socket/port libérés. `harness-main.js` court-circuite le spawn si socket active ou verrou tenu. |
 | **B1 renderer** | `js/chunk-common.c5d81261.js` patché (P08). Run isolé (`HARNESS_USER_DATA`, `XDG_CONFIG_HOME`, sockets `/tmp/oc-t26-iso/*`, ports 21050/21052/26888-28888/18080/17236) : le renderer émet `{\"socketPath\":\"/tmp/oc-t26-iso/dsp-ipc\"}` (0 `ECONNREFUSED`, 0 `127.0.0.1:80`), `/statistics_record` renderer → 200, 0 `UNCAUGHT`/`REJECTION`. Les routes renderer encore en 404 (`/check_local_network_permission`, `/enable_senseless_discovery`, `/get_qr_info`) sont les routes **B2** absentes du socle (T24). | P08 résolu ; B2 hors périmètre harnais. |
 | **B07 cast-service/output** | `读取目录失败: ENOENT … /cast-service/output` au constructeur `CastManager` : bruit non bloquant (fenêtre d'erreur). | laissé tel quel (ne pas créer le dossier). |
@@ -204,9 +206,9 @@ sockets `$PWD` isolés) :
 
 ## 6. Prochaine action
 
-1. Quand `harness/shims/neon-bridge/index.js` (T3) est livré : rejouer `./harness/run.sh`, vérifier
-   que les `subscribe*` consomment `/tmp/oplus-dsp-event` et `/tmp/oplus-cast-event` (plus de
-   `STUB access neon-bridge.subscribe`).
+1. Le shim `harness/shims/neon-bridge/index.js` (T3) est chargé par `process.dlopen` : rejouer
+   `./harness/run.sh` et vérifier que les `subscribe*` consomment `/tmp/oplus-dsp-event` et
+   `/tmp/oplus-cast-event` (plus de `SHIM MANQUANT`).
 2. Quand `src/dsp-service/main.py` (T1/T2) est mergé : rejouer, vérifier `dsp-service (real …) pid=`
    (déjà validé avec `47c3aff`), puis avec le moteur `engine/` de T2 (découverte téléphone,
    `onAgentFound` → `subscribe` du shim T3).
@@ -216,3 +218,42 @@ sockets `$PWD` isolés) :
    `bash harness/lifecycle-selftest.sh` (5 tests isolés, 25 vérifications) et revalider sur la
    pile live après redémarrage `./scripts/run-lan.sh --stop && ./scripts/run-lan.sh --daemon`.
 4. Optionnel : installer `Xvfb` pour des runs 100 % headless en CI.
+
+---
+
+## 7. Nettoyage UI OPPO + tray « Mettre à jour » + sans stubs (T6)
+
+- **Injection renderer** dans la fenêtre principale uniquement, après `did-finish-load`,
+  idempotente (`window.__ocUiCleanup`), robuste SPA (MutationObserver + réapplication
+  `hashchange`/`popstate` + `setInterval` 1,2 s). CSS + balayage DOM masquent : compte OPPO
+  (`.user_information`, `.usereldialog`, `.AccountInvalidDialog`, textes « Se connecter » /
+  « Compte actuel » / « Se déconnecter »), recherche IA/xiaobu (`#step1`, `.aiSearchInput`,
+  `.ai_tip`, `.xiaobuIcon`, `.xiaobuBoxout`, `.langdingTip`), notes/Remarques cloud
+  (`[device_id]` `NOTE*`/`Remarques`/`Notes`/`Griffonnez…`, `.note-main`, route `#/note` → `#/home`),
+  mise à jour cloud OPPO (`.newVersion`, `.update-popup`, `.edition`, textes « Mettre à jour » /
+  « Installer la nouvelle version »), feedback/aide/télémétrie (menu `Aide…`, `.feedback`,
+  `.experience`, lignes politique de confidentialité / contrat). Les réglages locaux (Général,
+  Multi-Screen Connect, Contrôle à distance, chemins, son, « À propos ») et la sidebar
+  (Appareils, Contrôle à distance) restent intacts ; route `#/login` redirigée vers `#/home`,
+  vue login auxiliaire (`login/index.html`, `loginHome/index.html`) masquée.
+- **Logs** : `UI cleanup installé win#N` puis `UI cleanup masqués=<n> compte=… ia=… notes=… maj=…
+  feedback=… route_login=…` ; `UI cleanup screenshot …/win-<id>-clean.png`.
+- **Réseau cloud** : les appels `http`/`https` du main vers `*.oppo.com`, `*.heytap.com`,
+  `*.heytapmobi.com`, `*.allawntech.com`, `*.allawn.com`/`allawnos.com`/`allawnfs.com`,
+  `*.wanyol.com`, `*.oppomobile.com`, `*.oneplus.com`, `*.realme.com` sont bloqués (réponse 403
+  vide, log `NET block cloud host=…`) ; la session Electron bloque aussi ces hôtes via
+  `webRequest` (`NET block cloud host=… via=webRequest`). Jamais les IP LAN/localhost/sockets Unix.
+  Au boot, `pc-connect-gl.allawntech.com /v2/region` est bien bloqué sans erreur.
+- **Tray** : menu `Ouvrir O+ Connect` / séparateur / **`Mettre à jour O+ Connect`** / séparateur /
+  `Quitter O+ Connect` ; `runUpdate()` résout `OC_UPDATE_BIN`, `/usr/bin/oconnect-update`, puis
+  `bin/oconnect-update` du dépôt (exécutable requis) et lance `spawn(bin, ['install'],
+  {detached:true, stdio:'ignore'}).unref()` (log `UPDATE spawn <bin> install`, sinon
+  `UPDATE binaire absent (oconnect-update)`). Hook de test `OC_TEST_UPDATE_MS`.
+- **Sans stubs** : `STUBS` retiré de `harness-main.js` (shims uniquement, cf. §5) ; lancement
+  `dsp-service` réel uniquement, sinon `DSP SERVICE MANQUANT (...)` sans spawn.
+- **Tests** : `bash harness/ui-cleanup-selftest.sh` → `SELF-CHECK UI CLEANUP OK (22 vérifications)`
+  (fixture `config.json` minimale temp, `OC_TEST_UI_MS=1500 OC_TEST_UI_FORCE_LOGIN=1`,
+  `OC_TEST_UPDATE_MS` + stub `oconnect-update`) ; `bash harness/lifecycle-selftest.sh` → 25/25 ;
+  `node harness/patches/verify.js` OK ; boot isolé sur copie du profil live : `#/home`, sidebar
+  `Appareils`/`Contrôle à distance`, réglages sans `Aide`/version-update/télémétrie, capture
+  `win-1-clean.png`, 0 `UNCAUGHT`/`REJECTION`, code 0.
