@@ -214,9 +214,13 @@ Ordre de chargement (fichiers shell `KEY=VALUE`, exportés via
 2. `${XDG_CONFIG_HOME:-$HOME/.config}/oconnect/env` (utilisateur, optionnel).
 
 Variables usuelles : `OC_LAN_HOST_IP` (IP du PC sur la LAN), `OC_LAN_PHONE_IP`
-(IP du téléphone), `OC_LAN_LOG_DIR`, `OC_GST_SYSTEM`, `OC_ELECTRON`,
-`OC_LAN_DEVICE_TYPE`, `OC_TRAY`, `OC_NATIVE_FRAME`, `UPDATE_URL`,
-`UPDATE_TOKEN`, `UPDATE_NOTIFY`. Exemple `~/.config/oconnect/env` :
+(IP du téléphone pour les annonces/probes legacy), `OC_LAN_LOG_DIR`,
+`OC_GST_SYSTEM`, `OC_ELECTRON`, `OC_LAN_DEVICE_TYPE`, `OC_TRAY`,
+`OC_NATIVE_FRAME`. (Les réglages de mise à jour `UPDATE_URL`/`UPDATE_TOKEN`/
+`UPDATE_NOTIFY` se configurent dans `/etc/oconnect/update.conf` ou
+`~/.config/oconnect/update.conf`, ou via les variables `OC_UPDATE_*` — voir
+`docs/MISE-A-JOUR.md`, pas dans `~/.config/oconnect/env`.) Exemple
+`~/.config/oconnect/env` :
 
 ```bash
 OC_LAN_HOST_IP=192.168.42.1

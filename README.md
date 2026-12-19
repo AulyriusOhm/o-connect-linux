@@ -35,6 +35,8 @@ $ sudo apt install ./dist/oconnect_16.0.33-1_amd64.deb   # Debian/Ubuntu
 $ sudo dnf install ./dist/oconnect-16.0.33-1.x86_64.rpm   # Fedora
 ```
 
+Les paquets sont produits dans `dist/` (gitignoré). Publication d'une release
+Gitea : `packaging/publish-gitea.sh` (voir `docs/MISE-A-JOUR.md`).
 Détails (contenu des paquets, lanceur, staging, checks) : `docs/PAQUETAGE.md`.
 
 ## Lancement et utilisation
@@ -43,7 +45,7 @@ Détails (contenu des paquets, lanceur, staging, checks) : `docs/PAQUETAGE.md`.
 $ oconnect                # démarre la pile (services Python + UI officielle)
 $ oconnect --show         # réaffiche la fenêtre si l'app tourne en arrière-plan
 $ oconnect --status       # état de la pile, sockets, processus
-$ oconnect --logs         # derniers journaux (/tmp/oc-lan)
+$ oconnect --logs         # chemins et fin des journaux (~/.local/state/oconnect/logs par défaut)
 $ oconnect --stop         # arrête la pile
 $ oconnect --update       # met à jour les paquets si une version est disponible
 $ oconnect --version
@@ -121,4 +123,6 @@ Validation sur téléphone branché : `tools/real-smoke.sh` (voir `docs/VALIDATI
   télémétrie distante) n'est pas implémenté ; les mises à jour passent par `oconnect-update`.
 - Certaines fonctions sont implémentées et couvertes par les selftests mais restent à confirmer
   avec un téléphone branché : voir la légende et la colonne « Reste à valider » de `docs/MATRICE-1TO1.md`.
-- Le téléphone doit être sur la même LAN que le PC (`OC_LAN_PHONE_IP`).
+- Le téléphone doit être sur la même LAN que le PC (la découverte 17.x est réactive aux QUERY du
+téléphone ; `OC_LAN_PHONE_IP` ne sert qu'aux annonces/probes legacy, configurable dans
+`~/.config/oconnect/env`).
