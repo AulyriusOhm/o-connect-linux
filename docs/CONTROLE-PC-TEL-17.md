@@ -164,11 +164,37 @@ automatiquement par `DspEngine.start()` quand un display est joignable
   `asyncio.Queue` (256 max) et consommés séquentiellement par un worker du
   moteur, pour qu'un `press` ne double pas un `move` en cours.
 
-Limites connues de la capture physique (hors routes qui restent complètes) :
-les raccourcis Ctrl/Alt ne sont pas synthétisés (le texte est commité, les
-modificateurs seuls sont ignorés), la répétition automatique d'une touche tenue
-n'est pas générée, et la molette dépend de la saisie X11 passive (à vérifier
-en réel ; `/kms_scroll` reste disponible pour un appel direct).
+Raccourcis et répétition automatique (capture physique) :
+* **Modificateurs** : les keysyms Ctrl/Alt/Meta sont émis comme événements
+  `key` down/up (`{"kind":"key","name":"ctrl|alt|meta","pressed":bool}`)
+  et suivis par le moteur (`_mirror_mods`) ; les touches physiques d'un même
+  modificateur sont comptées par keycode X11 (Ctrl gauche+droit → un seul
+  release après le dernier keycode). `shift` n'entre pas dans `_mirror_mods` :
+  il est porté par le drapeau `shift` des événements texte ; le moteur
+  n'envoie la touche `shift` (VK 160) down avant puis up après les taps VK
+  que pour les majuscules ASCII (`A`–`Z`), car les chiffres et la ponctuation
+  atteints avec Shift sur une disposition non QWERTY (AZERTY) sont déjà
+  résolus par le keysym. Quand Ctrl/Alt/Meta est tenu, un
+  caractère est converti en raccourci VK (`kms.text_vk` puis `INJECT type 3`
+  down/up) **sans commit texte** ; un caractère hors jeu VK est ignoré
+  (`KmsDialectError`). Sans modificateur, le chemin habituel
+  (`kms_input_text` mode `keys` puis repli `commit`) reste inchangé.
+* **Répétition automatique** : `KeyRepeater` dans `mirror_input.py` (pur, sans
+  X11) répète la touche tenue après un délai `DSP_MIRROR_REPEAT_DELAY`
+  (défaut 0.5 s) puis toutes les `DSP_MIRROR_REPEAT_INTERVAL` (défaut 0.05 s) :
+  texte → `{"kind":"text","text":…,"repeat":true}`, touche spéciale →
+  `{"kind":"key","name":…,"pressed":true,"repeat":true}`. Les
+  modificateurs ne sont jamais répétés ; l'état est indexé par keycode X11
+  (un changement de Shift entre l'appui et le relâchement n'empêche pas
+  l'arrêt de la répétition ; le drapeau shift est conservé pour la répétition
+  d'un texte sous Shift). L'état de répétition est remis à zéro sur perte
+  de focus, perte de fenêtre (`_release_window`, `stop`) et sortie du pointeur
+  hors fenêtre ; les modificateurs ctrl/alt/meta tenus sont alors relâchés
+  (`pressed:false` émis via `release_held_modifiers`) avant reset. À l'arrêt
+  de la capture, le moteur envoie réellement les releases au téléphone
+  (`kms_key(name, pressed=False)`) avant de vider `_mirror_mods`.
+* **Molette** : dépend de la saisie X11 passive (à vérifier en réel ;
+  `/kms_scroll` reste disponible pour un appel direct).
 
 Limite téléphone 17.20.11 (T47) : le pointeur KMS (socket 36932) n'est armé par
 `KmsDbsReceiver` que si `CommonUtils.isLocalDeviceSupportKMShare()` est vrai,
@@ -182,11 +208,21 @@ est sérialisé en chaîne JSON (format natif) depuis T47.
 
 ## 5. Tests
 
-* `python3 src/dsp-service/engine/selftest.py` : **253/253 OK** (+6 T46, +1 T47) —
-  `kms_click` bouton 2 down/up, `kms_long_press`, `kms_drag` (type 1/2/1),
-  `kms_move` relatif type 0 vs `drag=True` type 2, `kms_input_text("café")`
-  → `key_events` commitText, `dbs_msg_payload` en chaîne JSON (T47) et
-  `mirror_input` pur (fractions/pixels, masque boutons X11, keysyms texte/spécial/mod, arêtes clavier).
+* `python3 src/dsp-service/engine/selftest.py` : **284/284 OK** (dont +18 T1
+  saisie miroir, +9 T4 revue et +2 T5 AZERTY/sans shift) — `kms_click` bouton 2 down/up, `kms_long_press`,
+  `kms_drag` (type 1/2/1), `kms_move` relatif type 0 vs `drag=True` type 2,
+  `kms_input_text("café")` → `key_events` commitText, `dbs_msg_payload` en
+  chaîne JSON (T47), `mirror_input` pur (fractions/pixels, masque boutons X11,
+  keysyms texte/spécial/mod, arêtes clavier, Ctrl gauche+droit), `KeyRepeater`
+  pur (délai 0.5 s / intervalle 0.05 s, env borné >= 0.001 s, release par
+  keycode dont Shift changé, drapeau shift répété, reset, modificateurs jamais
+  répétés), `release_held_modifiers` + `X11MirrorCapture._release_window`
+  (releases émis, état vidé) et raccourcis moteur (ctrl down `keyCode 162`,
+  texte `c` sous ctrl → `keyCode 67` down/up sans `key_events`, Shift+t →
+  `160`/`84`/`84`/`160`, Ctrl+Shift+t, AZERTY Shift+« 2 » sans `160`, caractère non VK sous shift en commit,
+  ctrl up `162 false`, texte après relâchement → chemin VK/commit habituel,
+  repeat key/text, reset et releases `162/164/91 false` à l'arrêt/démarrage,
+  échec `kms_key` sans effet sur `_mirror_mods`, file pleine conservant `key`).
 * `python3 src/dsp-service/selftest.py` : **156/156 OK** (+20 T46) — 56 routes
   au contrat (44 + 12 KMS), toutes les routes `/kms_*` via HTTP Unix (params
   fractions/pixels/hex, `mode=commit`, 400 paramètres, 501 canal déconnecté,

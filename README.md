@@ -48,8 +48,15 @@ $ oconnect --status       # état de la pile, sockets, processus
 $ oconnect --logs         # chemins et fin des journaux (~/.local/state/oconnect/logs par défaut)
 $ oconnect --stop         # arrête la pile
 $ oconnect --update       # met à jour les paquets si une version est disponible
+$ oconnect --autostart on # démarre automatiquement à l'ouverture de session
 $ oconnect --version
 ```
+
+- Démarrage automatique : `oconnect autostart on` crée
+  `${XDG_CONFIG_HOME:-~/.config}/autostart/oconnect.desktop` (`Exec=oconnect start`),
+  `oconnect autostart off` le supprime, `oconnect autostart status` (ou `oconnect autostart`
+  sans argument) affiche l'état et le chemin du fichier. Les deux formes `autostart` / `--autostart`
+  sont acceptées.
 
 - Tray : menu **Ouvrir O+ Connect** / **Mettre à jour O+ Connect** / **Quitter O+ Connect**.
   Fermer la fenêtre laisse l'application tourner en arrière-plan ; **Quitter** arrête proprement la pile.

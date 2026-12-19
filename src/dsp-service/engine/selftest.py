@@ -976,6 +976,335 @@ async def check_kms(engine, phone, events) -> None:
           "mirror-input texte : touches VK (INJECT type 3) prioritaires sur key_events",
           str(seen_e))
 
+    rep = mi.KeyRepeater(delay=0.5, interval=0.05)
+    rep.press(38, "text", "a", 1.0)
+    before = rep.due(1.49)
+    first = rep.due(1.5)
+    between = rep.due(1.54)
+    second = rep.due(1.55)
+    check(before is None
+          and first == {"kind": "text", "text": "a", "repeat": True}
+          and between is None
+          and second == {"kind": "text", "text": "a", "repeat": True},
+          "KeyRepeater texte : délai 0.5 s puis intervalle 0.05 s",
+          f"{first} / {second}")
+    rep.release(38)
+    check(rep.due(2.0) is None,
+          "KeyRepeater : release par keycode arrête la répétition")
+    rep.press(56, "text", "b", 3.0)
+    rep.release(38)
+    shift_same = rep.due(3.6)
+    rep.release(56)
+    check(shift_same == {"kind": "text", "text": "b", "repeat": True}
+          and rep.due(4.0) is None,
+          "KeyRepeater : release d'un autre keycode n'arrête pas la touche tenue")
+    rep.press(38, "text", "A", 5.0)
+    rep.release(38)
+    check(rep.due(6.0) is None,
+          "KeyRepeater : Shift changé entre press ('A') et release → arrêt par keycode")
+    rep.press(38, "text", "A", 7.0, True)
+    shifted_rep = rep.due(7.5)
+    rep.release(38)
+    check(shifted_rep == {"kind": "text", "text": "A", "repeat": True,
+                          "shift": True},
+          "KeyRepeater : répétition d'un texte sous Shift conserve le drapeau shift",
+          str(shifted_rep))
+    rep.press(22, "key", "backspace", 10.0)
+    key_rep = rep.due(10.5)
+    rep.reset()
+    check(key_rep == {"kind": "key", "name": "backspace", "pressed": True,
+                      "repeat": True}
+          and rep.due(11.5) is None,
+          "KeyRepeater touche spéciale : repeat pressed=True, reset l'arrête",
+          str(key_rep))
+    rep.press(37, "mod", "ctrl", 20.0)
+    rep.press(62, "key", "shift", 20.0)
+    check(rep.due(21.0) is None,
+          "KeyRepeater : modificateurs jamais répétés")
+    prev_delay = os.environ.get("DSP_MIRROR_REPEAT_DELAY")
+    prev_interval = os.environ.get("DSP_MIRROR_REPEAT_INTERVAL")
+    try:
+        os.environ["DSP_MIRROR_REPEAT_DELAY"] = "0.2"
+        os.environ["DSP_MIRROR_REPEAT_INTERVAL"] = "0.01"
+        rep_env = mi.KeyRepeater()
+        os.environ["DSP_MIRROR_REPEAT_INTERVAL"] = "0"
+        rep_env_min = mi.KeyRepeater()
+    finally:
+        for _name, _prev in (("DSP_MIRROR_REPEAT_DELAY", prev_delay),
+                             ("DSP_MIRROR_REPEAT_INTERVAL", prev_interval)):
+            if _prev is None:
+                os.environ.pop(_name, None)
+            else:
+                os.environ[_name] = _prev
+    rep_env.press(38, "text", "x", 0.0)
+    check(rep_env.delay == 0.2 and rep_env.interval == 0.01
+          and rep_env.due(0.19) is None and rep_env.due(0.2) is not None,
+          "KeyRepeater : DSP_MIRROR_REPEAT_DELAY/INTERVAL surchargent les défauts",
+          f"delay={rep_env.delay} interval={rep_env.interval}")
+    check(rep_env_min.interval == 0.001,
+          "KeyRepeater : DSP_MIRROR_REPEAT_INTERVAL env borné à >= 0.001 s",
+          str(rep_env_min.interval))
+
+    held_mods = {"ctrl": {37}, "alt": {64}}
+    mod_releases = mi.release_held_modifiers(held_mods)
+    check(mod_releases == [{"kind": "key", "name": "alt", "pressed": False},
+                           {"kind": "key", "name": "ctrl", "pressed": False}]
+          and held_mods == {},
+          "mirror_input : release_held_modifiers émet les releases et vide l'état",
+          str(mod_releases))
+    held_ctrl: dict[str, set[int]] = {}
+    ctrl_left = mi.press_held_modifier(held_ctrl, "ctrl", 37)
+    ctrl_right = mi.press_held_modifier(held_ctrl, "ctrl", 105)
+    ctrl_mid = mi.release_held_modifier(held_ctrl, "ctrl", 37)
+    ctrl_last = mi.release_held_modifier(held_ctrl, "ctrl", 105)
+    check(ctrl_left == {"kind": "key", "name": "ctrl", "pressed": True}
+          and ctrl_right == {"kind": "key", "name": "ctrl", "pressed": True}
+          and ctrl_mid is None
+          and ctrl_last == {"kind": "key", "name": "ctrl", "pressed": False}
+          and held_ctrl == {},
+          "mirror_input : Ctrl gauche+droit → un seul release après le dernier",
+          f"{ctrl_left}/{ctrl_mid}/{ctrl_last}")
+    cap_events = []
+    capture = mi.X11MirrorCapture(cap_events.append)
+    capture._held_mods = {"ctrl": {37}, "meta": {133}}
+    capture._release_window()
+    check({(e["name"], e["pressed"]) for e in cap_events}
+          == {("ctrl", False), ("meta", False)}
+          and capture._held_mods == {},
+          "X11MirrorCapture : _release_window émet le release des modificateurs tenus",
+          str(cap_events))
+
+    await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                       "pressed": True})
+    ctrl_down = await kms_client_expect(cast_reader, 3)
+    check(ctrl_down["json"] == {"type": 3, "keyCode": 162, "pressed": True,
+                                "platform": 2, "modifier": 0}
+          and engine._mirror_mods == {"ctrl"},
+          "mirror-input ctrl down -> INJECT type 3 keyCode 162 + mods suivis",
+          str(ctrl_down["json"]))
+
+    await engine._handle_mirror_event({"kind": "text", "text": "c"})
+    cc_down = await kms_client_expect(cast_reader, 3)
+    cc_up = await kms_client_expect(cast_reader, 3)
+    ok_no_commit = not any(
+        topic == "Oplus_Cast" and payload.get("key") == "key_events"
+        and json.loads(payload.get("value") or "{}").get("msg_body") == "c"
+        for topic, payload, _ in phone.databus)
+    check(cc_down["json"].get("type") == 3
+          and cc_down["json"].get("keyCode") == 67
+          and cc_down["json"].get("pressed") is True
+          and cc_up["json"].get("keyCode") == 67
+          and cc_up["json"].get("pressed") is False
+          and ok_no_commit,
+          "mirror-input texte avec ctrl -> raccourci VK (keyCode 67 down/up) sans commit",
+          f"{cc_down['json']} / {cc_up['json']}")
+
+    await engine._handle_mirror_event({"kind": "text", "text": "é"})
+    await asyncio.sleep(0.05)
+    ok_skip_commit = not any(
+        topic == "Oplus_Cast" and payload.get("key") == "key_events"
+        and json.loads(payload.get("value") or "{}").get("msg_body") == "é"
+        for topic, payload, _ in phone.databus)
+    check(ok_skip_commit,
+          "mirror-input raccourci : caractère hors VK ignoré sans commit texte")
+
+    await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                       "pressed": False})
+    ctrl_up = await kms_client_expect(cast_reader, 3)
+    check(ctrl_up["json"].get("keyCode") == 162
+          and ctrl_up["json"].get("pressed") is False
+          and engine._mirror_mods == set(),
+          "mirror-input ctrl up -> INJECT type 3 keyCode 162 false, mods vidés",
+          str(ctrl_up["json"]))
+
+    await engine._handle_mirror_event({"kind": "text", "text": "c"})
+    after_down = await kms_client_expect(cast_reader, 3)
+    after_up = await kms_client_expect(cast_reader, 3)
+    check(after_down["json"].get("keyCode") == 67
+          and after_down["json"].get("pressed") is True
+          and after_up["json"].get("keyCode") == 67
+          and after_up["json"].get("pressed") is False,
+          "mirror-input texte après relâchement ctrl -> chemin VK habituel (67 down/up)",
+          f"{after_down['json']} / {after_up['json']}")
+
+    await engine._handle_mirror_event({"kind": "text", "text": "é"})
+    ok_commit_back = await wait_for(lambda: any(
+        topic == "Oplus_Cast" and payload.get("key") == "key_events"
+        and json.loads(payload.get("value") or "{}").get("msg_body") == "é"
+        for topic, payload, _ in phone.databus), 2)
+    check(ok_commit_back,
+          "mirror-input texte non VK sans modificateur -> commit key_events rétabli")
+
+    await engine._handle_mirror_event({"kind": "text", "text": "T",
+                                       "shift": True})
+    sh_frames = [await kms_client_expect(cast_reader, 3) for _ in range(4)]
+    seen_sh = [(f["json"].get("keyCode"), f["json"].get("pressed"))
+               for f in sh_frames]
+    check(seen_sh == [(160, True), (84, True), (84, False), (160, False)]
+          and engine._mirror_mods == set(),
+          "mirror-input Shift+t -> shift 160 down, VK 84 down/up, shift 160 up",
+          str(seen_sh))
+
+    await engine._handle_mirror_event({"kind": "text", "text": "2",
+                                       "shift": True})
+    az_frames = [await kms_client_expect(cast_reader, 3) for _ in range(2)]
+    seen_az = [(f["json"].get("keyCode"), f["json"].get("pressed"))
+               for f in az_frames]
+    check(seen_az == [(50, True), (50, False)],
+          "mirror-input AZERTY Shift+é ('2') -> VK 50 sans shift 160",
+          str(seen_az))
+
+    await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                       "pressed": True})
+    az_ctrl = await kms_client_expect(cast_reader, 3)
+    await engine._handle_mirror_event({"kind": "text", "text": "2",
+                                       "shift": True})
+    azc_frames = [await kms_client_expect(cast_reader, 3) for _ in range(2)]
+    await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                       "pressed": False})
+    azc_up = await kms_client_expect(cast_reader, 3)
+    seen_azc = [(f["json"].get("keyCode"), f["json"].get("pressed"))
+                for f in azc_frames]
+    check(az_ctrl["json"].get("keyCode") == 162
+          and seen_azc == [(50, True), (50, False)]
+          and azc_up["json"].get("keyCode") == 162,
+          "mirror-input Ctrl+Shift+é ('2') -> ctrl 162 + VK 50 sans shift 160",
+          f"{az_ctrl['json']} {seen_azc} {azc_up['json']}")
+
+    await engine._handle_mirror_event({"kind": "text", "text": "à",
+                                       "shift": True})
+    ok_shift_commit = await wait_for(lambda: any(
+        topic == "Oplus_Cast" and payload.get("key") == "key_events"
+        and json.loads(payload.get("value") or "{}").get("msg_body") == "à"
+        for topic, payload, _ in phone.databus), 2)
+    check(ok_shift_commit,
+          "mirror-input caractère non VK sous shift -> repli commit intact")
+
+    await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                       "pressed": True})
+    cs_ctrl = await kms_client_expect(cast_reader, 3)
+    await engine._handle_mirror_event({"kind": "text", "text": "T",
+                                       "shift": True})
+    cs_frames = [await kms_client_expect(cast_reader, 3) for _ in range(4)]
+    await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                       "pressed": False})
+    cs_up = await kms_client_expect(cast_reader, 3)
+    seen_cs = [(f["json"].get("keyCode"), f["json"].get("pressed"))
+               for f in cs_frames]
+    check(cs_ctrl["json"].get("keyCode") == 162
+          and cs_ctrl["json"].get("pressed") is True
+          and seen_cs == [(160, True), (84, True), (84, False), (160, False)]
+          and cs_up["json"].get("keyCode") == 162
+          and cs_up["json"].get("pressed") is False,
+          "mirror-input Ctrl+Shift+t -> ctrl 162, shift 160 + VK 84, ctrl 162 up",
+          f"{cs_ctrl['json']} {seen_cs} {cs_up['json']}")
+
+    await engine._handle_mirror_event({"kind": "key", "name": "backspace",
+                                       "pressed": True, "repeat": True})
+    bs_rep = await kms_client_expect(cast_reader, 3)
+    await engine._handle_mirror_event({"kind": "text", "text": "x",
+                                       "repeat": True})
+    xr_down = await kms_client_expect(cast_reader, 3)
+    xr_up = await kms_client_expect(cast_reader, 3)
+    check(bs_rep["json"].get("keyCode") == 8
+          and bs_rep["json"].get("pressed") is True
+          and xr_down["json"].get("keyCode") == 88
+          and xr_down["json"].get("pressed") is True
+          and xr_up["json"].get("keyCode") == 88
+          and xr_up["json"].get("pressed") is False,
+          "mirror-input repeat : touche spéciale pressed=true, texte VK down/up",
+          f"{bs_rep['json']} {xr_down['json']}")
+
+    await engine._handle_mirror_event({"kind": "key", "name": "alt",
+                                       "pressed": True})
+    alt_down = await kms_client_expect(cast_reader, 3)
+    held_alt = set(engine._mirror_mods)
+    await engine._stop_mirror_input()
+    alt_stop = await kms_client_expect(cast_reader, 3)
+    stopped_clear = set(engine._mirror_mods)
+    await engine._handle_mirror_event({"kind": "key", "name": "meta",
+                                       "pressed": True})
+    meta_down = await kms_client_expect(cast_reader, 3)
+    held_meta = set(engine._mirror_mods)
+    engine._start_mirror_input()
+    check(held_alt == {"alt"} and alt_down["json"].get("keyCode") == 164
+          and alt_stop["json"].get("keyCode") == 164
+          and alt_stop["json"].get("pressed") is False
+          and stopped_clear == set()
+          and held_meta == {"meta"} and meta_down["json"].get("keyCode") == 91
+          and engine._mirror_mods == set(),
+          "mirror-input arrêt/démarrage : release 164 émis puis modificateurs réinitialisés",
+          f"{held_alt}/{alt_stop['json']}/{stopped_clear}/{held_meta}")
+
+    await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                       "pressed": True})
+    await engine._handle_mirror_event({"kind": "key", "name": "meta",
+                                       "pressed": True})
+    await kms_client_expect(cast_reader, 3)
+    await kms_client_expect(cast_reader, 3)
+    emitted = mi.release_held_modifiers(set(engine._mirror_mods))
+    for release_event in emitted:
+        await engine._handle_mirror_event(release_event)
+    rel_frames = [await kms_client_expect(cast_reader, 3) for _ in range(2)]
+    check(engine._mirror_mods == set()
+          and {(f["json"].get("keyCode"), f["json"].get("pressed"))
+               for f in rel_frames} == {(162, False), (91, False)},
+          "mirror-input releases émis (perte focus/fenêtre) -> _mirror_mods vidé",
+          str(emitted))
+
+    await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                       "pressed": True})
+    await engine._handle_mirror_event({"kind": "key", "name": "alt",
+                                       "pressed": True})
+    await engine._handle_mirror_event({"kind": "key", "name": "meta",
+                                       "pressed": True})
+    for _ in range(3):
+        await kms_client_expect(cast_reader, 3)
+    await engine._stop_mirror_input()
+    stop_frames = [await kms_client_expect(cast_reader, 3) for _ in range(3)]
+    check(engine._mirror_mods == set()
+          and {f["json"].get("keyCode") for f in stop_frames}
+          == {162, 164, 91}
+          and all(f["json"].get("pressed") is False for f in stop_frames),
+          "mirror-input _stop_mirror_input -> releases 162/164/91 false émis",
+          str([f["json"] for f in stop_frames]))
+
+    orig_kms_key = engine.kms_key
+
+    async def _fail_kms_key(*_args, **_kwargs):
+        raise km.KmsNotConnected("canal coupé")
+
+    engine.kms_key = _fail_kms_key
+    try:
+        await engine._handle_mirror_event({"kind": "key", "name": "ctrl",
+                                           "pressed": True})
+    finally:
+        engine.kms_key = orig_kms_key
+    check(engine._mirror_mods == set(),
+          "mirror-input échec kms_key : _mirror_mods inchangé",
+          str(engine._mirror_mods))
+
+    prev_queue = engine._mirror_queue
+    test_queue = asyncio.Queue(maxsize=2)
+    engine._mirror_queue = test_queue
+    kept = []
+    try:
+        engine._queue_mirror_event({"kind": "move", "fx": 0.1, "fy": 0.1})
+        engine._queue_mirror_event({"kind": "text", "text": "x"})
+        engine._queue_mirror_event({"kind": "key", "name": "ctrl",
+                                    "pressed": False})
+        engine._queue_mirror_event({"kind": "text", "text": "y"})
+        kept = [test_queue.get_nowait() for _ in range(test_queue.qsize())]
+    finally:
+        for _kept in kept:
+            test_queue.task_done()
+        engine._mirror_queue = prev_queue
+    check([event.get("kind") for event in kept] == ["text", "key"]
+          and kept[0].get("text") == "x"
+          and kept[1].get("name") == "ctrl",
+          "mirror-input file pleine : événement key conservé, autre kind jeté",
+          str(kept))
+
     from engine import adb_input as ai
     with tempfile.TemporaryDirectory() as td:
         fake = os.path.join(td, "adb")

@@ -30,6 +30,7 @@ fi
 RUN_LAN="$ROOT/scripts/run-lan.sh"
 LOG_DIR="$OC_LAN_LOG_DIR"
 PIDFILE="$LOG_DIR/run-lan.pid"
+AUTOSTART_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/oconnect.desktop"
 
 usage() {
   cat <<'EOF'
@@ -43,11 +44,14 @@ Commandes (formes avec ou sans --) :
   show             Réaffiche la fenêtre de l'interface
   logs             Affiche les chemins et la fin des logs
   update [args]    Lance le gestionnaire de mise à jour (oconnect-update)
+  autostart [on|off|status]  Active/désactive le démarrage à l'ouverture de session
+                   (défaut : status)
   version          Affiche la version installée
   help             Affiche cette aide
 
 Configuration : /etc/oconnect/env puis ~/.config/oconnect/env (KEY=VALUE exportés).
 Variables utiles : OC_LAN_HOST_IP, OC_LAN_PHONE_IP, OC_LAN_LOG_DIR.
+Démarrage automatique : $HOME/.config/autostart/oconnect.desktop (ou $XDG_CONFIG_HOME).
 Mises à jour : /etc/oconnect/update.conf, ~/.config/oconnect/update.conf ou OC_UPDATE_*.
 EOF
 }
@@ -91,6 +95,60 @@ case "$cmd" in
     shift
     [ "$#" -gt 0 ] || set -- install
     exec "$ROOT/bin/oconnect-update" "$@"
+    ;;
+  autostart)
+    case "${2:-status}" in
+      on|--on)
+        if ! mkdir -p "$(dirname "$AUTOSTART_FILE")"; then
+          echo "oconnect: impossible de créer le dossier autostart : $(dirname "$AUTOSTART_FILE")" >&2
+          exit 1
+        fi
+        if ! cat > "$AUTOSTART_FILE" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=O+ Connect
+Comment=Miroir d'écran et contrôle PC/téléphone (O+ Connect Linux)
+Exec=oconnect start
+Icon=oconnect
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+        then
+          echo "oconnect: impossible d'écrire le fichier autostart : $AUTOSTART_FILE" >&2
+          exit 1
+        fi
+        if ! chmod 644 "$AUTOSTART_FILE"; then
+          echo "oconnect: impossible de régler les permissions de $AUTOSTART_FILE" >&2
+          exit 1
+        fi
+        echo "oconnect: démarrage automatique activé : $AUTOSTART_FILE"
+        ;;
+      off|--off)
+        if [ -e "$AUTOSTART_FILE" ]; then
+          if ! rm -f "$AUTOSTART_FILE"; then
+            echo "oconnect: impossible de supprimer le fichier autostart : $AUTOSTART_FILE" >&2
+            exit 1
+          fi
+          echo "oconnect: démarrage automatique désactivé ($AUTOSTART_FILE supprimé)"
+        else
+          echo "oconnect: démarrage automatique déjà désactivé ($AUTOSTART_FILE absent)"
+        fi
+        ;;
+      status|--status)
+        if [ -f "$AUTOSTART_FILE" ]; then
+          echo "Démarrage automatique : activé"
+        else
+          echo "Démarrage automatique : désactivé"
+        fi
+        echo "Fichier : $AUTOSTART_FILE"
+        ;;
+      *)
+        echo "oconnect: argument autostart inconnu : $2" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+    exit 0
     ;;
   version)
     printf 'O+ Connect Linux %s\n' "$(cat "$ROOT/share/VERSION")"

@@ -223,6 +223,7 @@ class DspEngine:
         self._mirror_queue: Optional[asyncio.Queue] = None
         self._mirror_worker: Optional[asyncio.Task] = None
         self._mirror_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._mirror_mods: set[str] = set()
         self._mirror_enabled = (
             os.environ.get("DSP_MIRROR_INPUT", "1").strip().lower()
             not in ("0", "false", "off", "no"))
@@ -376,7 +377,7 @@ class DspEngine:
             except subprocess.TimeoutExpired:
                 self._wfd_sink_proc.kill()
         self._wfd_sink_proc = None
-        self._stop_mirror_input()
+        await self._stop_mirror_input()
         for task in list(self._kms_tasks):
             task.cancel()
         self._kms_tasks.clear()
@@ -392,6 +393,7 @@ class DspEngine:
 
     # ------------------------------------------------- capture fenêtre miroir (T46)
     def _start_mirror_input(self) -> None:
+        self._mirror_mods.clear()
         if not self._mirror_enabled or self._mirror_input is not None:
             return
         try:
@@ -415,9 +417,15 @@ class DspEngine:
             self._mirror_loop = None
             self.log("[mirror-input] capture inactive (pas de DISPLAY ou DSP_MIRROR_INPUT=0)")
 
-    def _stop_mirror_input(self) -> None:
+    async def _stop_mirror_input(self) -> None:
         capture = self._mirror_input
         self._mirror_input = None
+        for name in sorted(self._mirror_mods):
+            try:
+                await self.kms_key(name, pressed=False)
+            except (kms.KmsError, OSError):
+                pass
+        self._mirror_mods.clear()
         if capture is not None:
             capture.stop()
         worker = self._mirror_worker
@@ -440,7 +448,15 @@ class DspEngine:
         try:
             queue.put_nowait(event)
         except asyncio.QueueFull:
-            pass
+            if event.get("kind") != "key":
+                return
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            else:
+                queue.task_done()
+            queue.put_nowait(event)
 
     async def _mirror_event_worker(self) -> None:
         queue = self._mirror_queue
@@ -481,12 +497,45 @@ class DspEngine:
                 text = str(event.get("text") or "")
                 if not text:
                     return
+                shift = (bool(event.get("shift"))
+                         and any("A" <= char <= "Z" for char in text))
+                if self._mirror_mods:
+                    try:
+                        codes = kms.text_vk(text)
+                    except kms.KmsDialectError:
+                        return
+                    if shift:
+                        await self.kms_key("shift", pressed=True)
+                    try:
+                        for code in codes:
+                            await self.kms_key(code, pressed=True)
+                            await self.kms_key(code, pressed=False)
+                    finally:
+                        if shift:
+                            await self.kms_key("shift", pressed=False)
+                    return
                 try:
-                    await self.kms_input_text(text, mode="keys")
+                    kms.text_vk(text)
                 except kms.KmsDialectError:
                     await self.kms_input_text(text, mode="commit")
+                    return
+                if shift:
+                    await self.kms_key("shift", pressed=True)
+                try:
+                    await self.kms_input_text(text, mode="keys")
+                finally:
+                    if shift:
+                        await self.kms_key("shift", pressed=False)
             elif kind == "key":
-                await self.kms_key(event.get("name"), pressed=event.get("pressed"))
+                name = str(event.get("name") or "")
+                pressed = event.get("pressed")
+                key = name.strip().lower()
+                await self.kms_key(name, pressed=pressed)
+                if key in ("ctrl", "alt", "meta"):
+                    if pressed:
+                        self._mirror_mods.add(key)
+                    else:
+                        self._mirror_mods.discard(key)
             else:
                 return
         except kms.KmsNotConnected:

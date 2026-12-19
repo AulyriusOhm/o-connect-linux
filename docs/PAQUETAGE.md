@@ -204,11 +204,24 @@ oconnect show|--show         réaffiche la fenêtre vivante
 oconnect logs|--logs         chemins et fin des logs (lecture seule)
 oconnect update|--update [args]  lance /opt/oconnect/bin/oconnect-update
                              (sans argument = install ; vérifie puis installe)
+oconnect autostart|--autostart [on|off|status]
+                             active/désactive le démarrage à l'ouverture de session
+                             (fichier ${XDG_CONFIG_HOME:-$HOME/.config}/autostart/oconnect.desktop,
+                             Exec=oconnect start ; sans argument = status)
 oconnect version|--version   affiche « O+ Connect Linux 16.0.33-1 »
 oconnect help|--help|-h      aide
 ```
 
 Une commande inconnue affiche l'aide et renvoie le code 2.
+
+Démarrage automatique : `autostart on` crée le dossier `autostart` et écrit
+l'entrée XDG `${XDG_CONFIG_HOME:-$HOME/.config}/autostart/oconnect.desktop`
+(`Type=Application`, `Name=O+ Connect`, `Comment=…`, `Exec=oconnect start`,
+`Icon=oconnect`, `Terminal=false`, `X-GNOME-Autostart-enabled=true`, mode 644) ;
+l'opération est idempotente et affiche le chemin. `autostart off` supprime le
+fichier s'il existe (idempotent). `autostart status` (ou `autostart` sans
+argument, ou `--autostart`) affiche `Démarrage automatique : activé|désactivé`
+et le chemin du fichier. Un argument inconnu renvoie le code 2.
 
 ## Configuration d'environnement
 
@@ -217,6 +230,10 @@ Ordre de chargement (fichiers shell `KEY=VALUE`, exportés via
 
 1. `/etc/oconnect/env` (administrateur, optionnel) ;
 2. `${XDG_CONFIG_HOME:-$HOME/.config}/oconnect/env` (utilisateur, optionnel).
+
+Le démarrage automatique à la session ne passe pas par ces fichiers : il est géré
+par `oconnect autostart on|off|status`
+(`${XDG_CONFIG_HOME:-$HOME/.config}/autostart/oconnect.desktop`).
 
 Variables usuelles : `OC_LAN_HOST_IP` (IP du PC sur la LAN), `OC_LAN_PHONE_IP`
 (IP du téléphone pour les annonces/probes legacy), `OC_LAN_LOG_DIR`,
@@ -247,6 +264,8 @@ bootstrap local.
   schéma 1, tailles/SHA-256, `SHA256SUMS`), `dpkg-deb -I`/`-c`, `rpm -qip`/`-qlp`,
   extraction du `.deb` dans un dossier temporaire, lanceur depuis le staging
   (`version`, `--version`, `help`/`--help`, commande inconnue → 2,
+  `autostart` : status désactivé, `on` + contenu/mode du fichier, status activé,
+  idempotence, `off` + suppression, status désactivé, argument inconnu → 2,
   `oconnect-update --help`), puis boot isolé de l'app extraite :
   `HARNESS_NO_DSP=1 HARNESS_EXIT_MS=5000`, `HARNESS_USER_DATA`, `HARNESS_LOG`,
   sockets DSP/CAST/RC/RCUI temporaires, `DISPLAY=${DISPLAY:-:0}`, Electron

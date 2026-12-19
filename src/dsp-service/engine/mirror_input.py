@@ -9,7 +9,8 @@ touches) et traduit les gestes en commandes `KmsInputServer` via le moteur
 Sans `DISPLAY` (tests headless, serveur) ou avec `DSP_MIRROR_INPUT=0`, la
 capture est un no-op silencieux. Titre surveillé surchargeable par
 `DSP_MIRROR_INPUT_TITLE` (expression régulière) ; cadence `DSP_MIRROR_INPUT_FPS`
-(défaut 60).
+(défaut 60). Répétition automatique : `DSP_MIRROR_REPEAT_DELAY` (défaut 0.5 s)
+et `DSP_MIRROR_REPEAT_INTERVAL` (défaut 0.05 s).
 """
 
 from __future__ import annotations
@@ -106,6 +107,95 @@ def keysym_event(keysym: int) -> Optional[tuple[str, Any]]:
     return None
 
 
+class KeyRepeater:
+    """Répétition automatique d'une touche tenue (pure, testable sans X11).
+
+    L'état est indexé par keycode X11 : un changement de Shift entre l'appui et
+    le relâchement ne casse pas l'arrêt de la répétition.
+    """
+
+    def __init__(self, delay: Optional[float] = None,
+                 interval: Optional[float] = None) -> None:
+        self.delay = (self._env_seconds("DSP_MIRROR_REPEAT_DELAY", 0.5)
+                      if delay is None else max(0.0, float(delay)))
+        self.interval = (self._env_seconds("DSP_MIRROR_REPEAT_INTERVAL", 0.05, 0.001)
+                         if interval is None else max(0.001, float(interval)))
+        self._keycode: Optional[int] = None
+        self._kind: Optional[str] = None
+        self._value: Optional[str] = None
+        self._shift = False
+        self._next: Optional[float] = None
+
+    @staticmethod
+    def _env_seconds(name: str, default: float, minimum: float = 0.0) -> float:
+        try:
+            return max(minimum, float(os.environ.get(name, default)))
+        except ValueError:
+            return default
+
+    def press(self, keycode: int, kind: str, value: str, now: float,
+              shift: bool = False) -> None:
+        if kind == "mod" or (kind == "key" and value in ("ctrl", "alt", "meta", "shift")):
+            return
+        if kind not in ("text", "key"):
+            return
+        self._keycode = int(keycode)
+        self._kind = kind
+        self._value = str(value)
+        self._shift = bool(shift)
+        self._next = float(now) + self.delay
+
+    def release(self, keycode: int) -> None:
+        if self._keycode == int(keycode):
+            self.reset()
+
+    def reset(self) -> None:
+        self._keycode = None
+        self._kind = None
+        self._value = None
+        self._shift = False
+        self._next = None
+
+    def due(self, now: float) -> Optional[dict]:
+        if self._keycode is None or self._next is None or float(now) < self._next:
+            return None
+        self._next = float(now) + self.interval
+        if self._kind == "text":
+            event = {"kind": "text", "text": self._value, "repeat": True}
+            if self._shift:
+                event["shift"] = True
+            return event
+        return {"kind": "key", "name": self._value, "pressed": True, "repeat": True}
+
+
+def press_held_modifier(held: dict[str, set[int]], name: str,
+                        keycode: int) -> dict:
+    """Mémorise le keycode du modificateur et renvoie l'événement d'appui."""
+    held.setdefault(name, set()).add(int(keycode))
+    return {"kind": "key", "name": name, "pressed": True}
+
+
+def release_held_modifier(held: dict[str, set[int]], name: str,
+                          keycode: int) -> Optional[dict]:
+    """Retire le keycode ; ne renvoie le relâchement qu'au dernier keycode tenu."""
+    codes = held.get(name)
+    if codes is None:
+        return None
+    codes.discard(int(keycode))
+    if codes:
+        return None
+    held.pop(name, None)
+    return {"kind": "key", "name": name, "pressed": False}
+
+
+def release_held_modifiers(held: dict[str, set[int]]) -> list[dict]:
+    """Vide `held` et renvoie les événements de relâchement des modificateurs."""
+    events = [{"kind": "key", "name": name, "pressed": False}
+              for name in sorted(held)]
+    held.clear()
+    return events
+
+
 class X11MirrorCapture:
     """Thread de capture X11 sur la fenêtre miroir, sans modifier cette fenêtre."""
 
@@ -131,6 +221,8 @@ class X11MirrorCapture:
         self._last_keymap = bytes(32)
         self._keymap_ready = False
         self._grab_window = 0
+        self._held_mods: dict[str, set[int]] = {}
+        self.repeater = KeyRepeater()
         raw_xid = os.environ.get("DSP_MIRROR_INPUT_XID", "").strip()
         try:
             self._forced_window = int(raw_xid, 0) if raw_xid else 0
@@ -301,7 +393,12 @@ class X11MirrorCapture:
                                   ctypes.byref(x), ctypes.byref(y), ctypes.byref(child))
         return (x.value, y.value, attrs.width, attrs.height)
 
+    def _emit_modifier_releases(self) -> None:
+        for event in release_held_modifiers(self._held_mods):
+            self.on_event(event)
+
     def _release_window(self) -> None:
+        self._emit_modifier_releases()
         if self._grab_window and self._lib is not None and self._dpy:
             for button in (4, 5):
                 try:
@@ -320,6 +417,7 @@ class X11MirrorCapture:
         self._last_buttons = (False, False, False)
         self._last_keymap = bytes(32)
         self._keymap_ready = False
+        self.repeater.reset()
 
     def _attach(self, window: int) -> None:
         if window == self._window:
@@ -448,6 +546,10 @@ class X11MirrorCapture:
                 self._last_buttons = (False, False, False)
             self._last_pos = None
             self._last_mask = mask
+            self._emit_modifier_releases()
+            self.repeater.reset()
+            self._keymap_ready = False
+            self._last_keymap = bytes(32)
             return
         fx, fy = self.mapper.fraction(lx, ly, ww, wh)
         moved = (lx, ly) != self._last_pos
@@ -466,6 +568,8 @@ class X11MirrorCapture:
         if not self._is_focused(self._window):
             self._keymap_ready = False
             self._last_keymap = bytes(32)
+            self._emit_modifier_releases()
+            self.repeater.reset()
             return
         current = (ctypes.c_char * 32)()
         self._lib.XQueryKeymap(self._dpy, ctypes.byref(current))
@@ -477,6 +581,7 @@ class X11MirrorCapture:
         edges = self.mapper.key_edges(self._last_keymap, current_bytes)
         self._last_keymap = current_bytes
         shift = bool(mask & X11_SHIFT_MASK)
+        now = time.monotonic()
         for keycode, pressed in edges:
             keysym = int(self._lib.XkbKeycodeToKeysym(self._dpy, keycode, 0,
                                                        1 if shift else 0))
@@ -486,10 +591,32 @@ class X11MirrorCapture:
             kind, value = mapped
             if kind == "text":
                 if pressed:
-                    self.on_event({"kind": "text", "text": value})
+                    self.on_event({"kind": "text", "text": value, "shift": shift})
+                    self.repeater.press(keycode, kind, value, now, shift)
+                else:
+                    self.repeater.release(keycode)
             elif kind == "key":
                 self.on_event({"kind": "key", "name": value, "pressed": pressed})
-            # modificateurs : géré par keysym (shift) ; Ctrl/Alt non synthétisés
+                if pressed:
+                    self.repeater.press(keycode, kind, value, now)
+                else:
+                    self.repeater.release(keycode)
+            elif kind == "mod" and value != "shift":
+                if pressed:
+                    self.on_event(press_held_modifier(self._held_mods, value,
+                                                      keycode))
+                else:
+                    released = release_held_modifier(self._held_mods, value,
+                                                     keycode)
+                    if released is not None:
+                        self.on_event(released)
+                if pressed:
+                    self.repeater.press(keycode, kind, value, now)
+                else:
+                    self.repeater.release(keycode)
+        repeated = self.repeater.due(now)
+        if repeated is not None:
+            self.on_event(repeated)
 
 
 class _XWindowAttributes(ctypes.Structure):

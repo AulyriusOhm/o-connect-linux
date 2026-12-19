@@ -390,7 +390,7 @@ Sources : `/home/user/Documents/perso/developpement/oconnect_emulator/apks17/`
 
 ## 8. Tests (`src/dsp-service/engine/selftest.py`, section « KMS (T28) »)
 
-Section KMS mise à jour T43 et étendue T46/T47 ; total moteur **253/253** (233 à T43, +6 T46, +13 T44/T37, +1 T47) :
+Section KMS mise à jour T43 et étendue T46/T47 ; total moteur **284/284** (255 à T46/T47, +18 T1, +9 T4, +2 T5) :
 
 * `dbs_msg_payload` sérialisé en chaîne JSON (format natif 17.x, T47) ;
 

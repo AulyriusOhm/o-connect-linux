@@ -262,6 +262,89 @@ launcher commande-inexistante >/dev/null 2>&1
 rc=$?
 [ "$rc" = 2 ] && ok "oconnect commande inconnue -> code 2" || ko "oconnect commande inconnue -> code 2 (rc=$rc)"
 
+AUTOSTART="$ISO_HOME/.config/autostart/oconnect.desktop"
+out=$(launcher autostart status 2>&1)
+rc=$?
+[ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qx 'Démarrage automatique : désactivé' \
+  && printf '%s\n' "$out" | grep -qxF "Fichier : $AUTOSTART" \
+  && ok "autostart status (désactivé + chemin)" \
+  || ko "autostart status désactivé (rc=$rc, sortie=$out)"
+out=$(launcher autostart 2>&1)
+rc=$?
+[ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qx 'Démarrage automatique : désactivé' \
+  && ok "autostart sans argument == status" \
+  || ko "autostart sans argument (rc=$rc, sortie=$out)"
+out=$(launcher autostart on 2>&1)
+rc=$?
+[ "$rc" = 0 ] && [ -f "$AUTOSTART" ] \
+  && ok "autostart on crée $AUTOSTART" \
+  || ko "autostart on (rc=$rc, sortie=$out)"
+for line in 'Type=Application' 'Name=O+ Connect' 'Exec=oconnect start' \
+            'Icon=oconnect' 'Terminal=false' 'X-GNOME-Autostart-enabled=true'; do
+  if [ -f "$AUTOSTART" ] && grep -qxF -- "$line" "$AUTOSTART"; then
+    ok "autostart contenu : $line"
+  else
+    ko "autostart contenu : $line"
+  fi
+done
+[ -f "$AUTOSTART" ] && grep -q '^Comment=.' "$AUTOSTART" \
+  && ok "autostart contenu : Comment" || ko "autostart contenu : Comment"
+APP_DESKTOP="$STAGE/usr/share/applications/oconnect.desktop"
+align_ok=0
+if [ -f "$AUTOSTART" ] && [ -f "$APP_DESKTOP" ]; then
+  align_ok=1
+  for key in Type Name Comment Icon Terminal; do
+    if [ "$(grep -m1 "^$key=" "$AUTOSTART" 2>/dev/null)" != \
+         "$(grep -m1 "^$key=" "$APP_DESKTOP" 2>/dev/null)" ]; then
+      align_ok=0
+    fi
+  done
+  [ "$(grep -m1 '^Exec=' "$AUTOSTART" 2>/dev/null)" = 'Exec=oconnect start' ] \
+    && [ "$(grep -m1 '^Exec=' "$APP_DESKTOP" 2>/dev/null)" = 'Exec=oconnect' ] \
+    || align_ok=0
+fi
+[ "$align_ok" = 1 ] \
+  && ok "autostart aligné sur l'entrée d'application (champs communs, Exec=oconnect start)" \
+  || ko "autostart alignement entrée application"
+[ "$(stat -c %a "$AUTOSTART" 2>/dev/null)" = 644 ] \
+  && ok "autostart fichier mode 644" || ko "autostart fichier mode 644"
+cp -f "$AUTOSTART" "$TMP/autostart-before" 2>/dev/null || true
+out=$(launcher autostart on 2>&1)
+rc=$?
+[ "$rc" = 0 ] && cmp -s "$TMP/autostart-before" "$AUTOSTART" \
+  && ok "autostart on idempotent" || ko "autostart on idempotent (rc=$rc, sortie=$out)"
+out=$(launcher autostart status 2>&1)
+rc=$?
+[ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qx 'Démarrage automatique : activé' \
+  && printf '%s\n' "$out" | grep -qxF "Fichier : $AUTOSTART" \
+  && ok "autostart status (activé + chemin)" \
+  || ko "autostart status activé (rc=$rc, sortie=$out)"
+out=$(launcher --autostart --status 2>&1)
+rc=$?
+[ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qx 'Démarrage automatique : activé' \
+  && ok "oconnect --autostart --status" \
+  || ko "oconnect --autostart --status (rc=$rc, sortie=$out)"
+out=$(launcher autostart off 2>&1)
+rc=$?
+[ "$rc" = 0 ] && [ ! -e "$AUTOSTART" ] \
+  && ok "autostart off supprime le fichier" \
+  || ko "autostart off (rc=$rc, sortie=$out)"
+out=$(launcher autostart off 2>&1)
+rc=$?
+[ "$rc" = 0 ] && [ ! -e "$AUTOSTART" ] \
+  && ok "autostart off idempotent" \
+  || ko "autostart off idempotent (rc=$rc, sortie=$out)"
+out=$(launcher autostart status 2>&1)
+rc=$?
+[ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qx 'Démarrage automatique : désactivé' \
+  && printf '%s\n' "$out" | grep -qxF "Fichier : $AUTOSTART" \
+  && ok "autostart status après off (désactivé)" \
+  || ko "autostart status après off (rc=$rc, sortie=$out)"
+launcher autostart argument-inconnu >/dev/null 2>&1
+rc=$?
+[ "$rc" = 2 ] && ok "oconnect autostart inconnu -> code 2" \
+  || ko "oconnect autostart inconnu -> code 2 (rc=$rc)"
+
 if head -n 3 "$STAGE/opt/oconnect/bin/oconnect-update" | grep -q 'PLACEHOLDER'; then
   printf '  info bin/oconnect-update factice (tâche T5 non fusionnée) : --help non testé\n'
 else
