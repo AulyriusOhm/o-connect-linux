@@ -389,7 +389,21 @@ def check_sdp_units() -> bool:
                if sdp_tools.is_useful_ice_candidate(c) is not attendu]
     print(f"  {'OK   ' if not mauvais else 'ÉCHEC '} filtre ICE : IPv4 UDP host/srflx "
           f"({len(cas)} cas, {len(mauvais)} écart(s))")
-    return ok and not mauvais
+    ok = ok and not mauvais
+    cas_distants = [
+        ("candidate:1 1 UDP 2121801471 192.168.1.18 42783 typ host", "192.168.1.29", True),
+        ("candidate:1 1 UDP 2121801471 192.168.1.18 42783 typ host", "", True),
+        ("candidate:591733734 1 udp 2121932543 172.30.193.167 58135 typ host", "192.168.1.29", False),
+        ("candidate:3669529849 1 udp 2121539327 127.0.0.1 52989 typ host", "192.168.1.29", False),
+        ("candidate:9 1 TCP 1010828031 192.168.1.18 42783 typ host", "192.168.1.29", False),
+        ("candidate:1 1 UDP 2015363327 2a01::1 48539 typ host", "192.168.1.29", False),
+        ("", "192.168.1.29", False),
+    ]
+    mauvais_distants = [c for c, ip, attendu in cas_distants
+                        if sdp_tools.is_useful_remote_candidate(c, ip) is not attendu]
+    print(f"  {'OK   ' if not mauvais_distants else 'ÉCHEC '} filtre ICE distant : "
+          f"IPv4 LAN UDP seulement ({len(cas_distants)} cas, {len(mauvais_distants)} écart(s))")
+    return ok and not mauvais_distants
 
 
 def sink_checks() -> bool:

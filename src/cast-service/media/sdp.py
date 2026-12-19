@@ -158,6 +158,44 @@ def is_useful_ice_candidate(candidate: str) -> bool:
     return fields[typ_index + 1].lower() in ("host", "srflx")
 
 
+def _same_ipv4_subnet(address: str, local_ip: str) -> bool:
+    if "." not in local_ip:
+        return True
+    return address.rsplit(".", 1)[0] == local_ip.rsplit(".", 1)[0]
+
+
+def is_useful_remote_candidate(candidate: str, local_ip: str | None = None) -> bool:
+    """Candidat ICE distant à retenir pour le lien LAN PC <-> téléphone.
+
+    Le téléphone 17.x annonce aussi ses interfaces virtuelles (172.30.x, 172.18.x),
+    son loopback et ses adresses IPv6 : autant de paires ICE que le PC (controlling)
+    teste en vain (timeouts) -> bascules `connected <-> completed/failed`. On ne
+    garde que l'IPv4 UDP host/srflx, et le même /24 que l'IP LAN du PC si connue.
+    """
+    if not isinstance(candidate, str) or not candidate.strip():
+        return False
+    fields = candidate.split()
+    if fields and fields[0].lower().startswith("a="):
+        fields[0] = fields[0][2:]
+    if len(fields) < 8 or fields[0].split(":", 1)[0].lower() != "candidate":
+        return False
+    if fields[2].lower() != "udp":
+        return False
+    address = fields[4]
+    if ":" in address or "." not in address:
+        return False
+    if address.startswith(("127.", "169.254.", "0.0.0.")):
+        return False
+    if "typ" not in fields:
+        return False
+    typ_index = fields.index("typ")
+    if typ_index + 1 >= len(fields) or fields[typ_index + 1].lower() not in ("host", "srflx"):
+        return False
+    if local_ip and not _same_ipv4_subnet(address, local_ip):
+        return False
+    return True
+
+
 def media_kinds(sdp: str) -> list[str]:
     """Types de média dans l'ordre des sections (`audio`, `video`, `application`…)."""
     return [line.split(" ", 1)[0][2:] for line in _split_lines(sdp)[0] if line.startswith("m=")]

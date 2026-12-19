@@ -185,6 +185,7 @@ class GstMediaSession(MediaSession):
         self._rtt_ms = 0.0
         self._candidates_sent = 0
         self._candidates_filtered = 0
+        self._remote_candidates_filtered = 0
         self._ice_changes = 0
         self._ice_states: dict[int, int] = {}
         self._ice_current: int | None = None
@@ -253,7 +254,8 @@ class GstMediaSession(MediaSession):
     def candidate_stats(self) -> dict:
         with self._state_lock:
             return {"sent": self._candidates_sent,
-                    "filtered": self._candidates_filtered}
+                    "filtered": self._candidates_filtered,
+                    "remote_filtered": self._remote_candidates_filtered}
 
     def close(self) -> None:
         if self._closing:
@@ -402,6 +404,13 @@ class GstMediaSession(MediaSession):
 
     def _add_remote_candidate(self, candidate: IceCandidate) -> None:
         if self._webrtc is None:
+            return
+        local_ip = os.environ.get("CAST_SERVER_IP") or os.environ.get("DSP_LOCAL_IP") or ""
+        if not sdp_tools.is_useful_remote_candidate(candidate.candidate, local_ip):
+            with self._state_lock:
+                self._remote_candidates_filtered += 1
+            log.info("CANDIDATE distant filtré (IPv4 LAN UDP seulement): %s",
+                     candidate.candidate or "<vide>")
             return
         self._webrtc.emit("add-ice-candidate", int(candidate.index), candidate.candidate)
 
