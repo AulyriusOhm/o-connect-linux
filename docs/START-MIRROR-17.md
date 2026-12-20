@@ -290,6 +290,7 @@ AUTH/PAIR, offre WebRTC H265, première trame → `onCastSuccess` (T27/T32).
 | Variable | Effet |
 |---|---|
 | `DSP_PC_START_MIRROR` | `0/false/off/no` : sur `/start_mirror`, ne déclenche le databus `Oplus_Cast` que si un client WS canal B a reçu `start_mirror` (ancien comportement) ; défaut `1` : déclenche aussi sans client WS. |
+| `DSP_CAST_AUTOSTART` | `1/true/yes/on` : lance `cast_sequence` dès la première trame DBR de la session (ouvre le miroir à la connexion) ; défaut `0` : le miroir ne démarre que sur `phone_start_mirror` (tél) ou `/start_mirror` (PC). |
 | `CAST_EXTRA` / `CAST_EXTRA_KEY` | extras `cast_ability_sync` (défaut `resolution=12722772,screen_record_authorize=1`). |
 | `CAST_PORT`, `CAST_SERVER_IP`, `CAST_MIRAGE_COMPONENT` | `CastParams`/miroir (port 7236, IP serveur, `component_name`). |
 

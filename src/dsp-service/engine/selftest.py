@@ -3292,6 +3292,45 @@ async def run() -> int:
     writer4.close()
     await engine3.stop()
     await check_synergy_wss(tmpdir)
+
+    section("epi cast_autostart : désactivé par défaut, opt-in DSP_CAST_AUTOSTART=1")
+    from engine import epi as epi_mod
+    prev_autostart = os.environ.pop("DSP_CAST_AUTOSTART", None)
+
+    class _FakeEpiWriter:
+        def get_extra_info(self, name):
+            return (("192.0.2.10", 40000) if name == "peername"
+                    else ("192.0.2.1", 46888))
+
+    def _autostart_probe():
+        hits: list[str] = []
+        srv = epi_mod.EpiServer(device_id=ENGINE_ID, device_name="PC",
+                                device_type=8, local_ip="127.0.0.1",
+                                ksc=b"k" * 32, alias=b"PC",
+                                log=lambda _msg: None,
+                                on_cast_trigger=lambda _s, why: hits.append(why))
+        sess = epi_mod.EpiSession(srv, None, _FakeEpiWriter())
+        sess.dbs_synced = True
+        srv._on_tl_frame(sess, {"src": PHONE_ID.lower(), "msgType": 82,
+                                "payload": b"{}"})
+        return srv.cast_autostart, hits, sess.autostart_done
+
+    try:
+        default_auto, default_hits, default_done = _autostart_probe()
+        os.environ["DSP_CAST_AUTOSTART"] = "1"
+        optin_auto, optin_hits, optin_done = _autostart_probe()
+    finally:
+        if prev_autostart is None:
+            os.environ.pop("DSP_CAST_AUTOSTART", None)
+        else:
+            os.environ["DSP_CAST_AUTOSTART"] = prev_autostart
+    check(default_auto is False and default_hits == [] and default_done is False
+          and optin_auto is True and optin_hits == ["session"]
+          and optin_done is True,
+          "epi cast_autostart : défaut 0 (la connexion n'ouvre pas le miroir), "
+          "DSP_CAST_AUTOSTART=1 opt-in",
+          f"défaut={default_auto}/{default_hits}/{default_done} "
+          f"opt-in={optin_auto}/{optin_hits}/{optin_done}")
     return report()
 
 

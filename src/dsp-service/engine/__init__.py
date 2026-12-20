@@ -46,7 +46,8 @@ Points tranchés pour le portage Linux (à connaître du socle `dsp-ipc`) :
      legacy). Le heartbeat 16005 (`SYNERGY_HB_SECS`, 2 s) et la réponse
      `action.tv.synergy.heartbeat.response` sont conservés.
   8. **Séquence cast** : déclenchée (a) à la première trame DBR de données de la
-     session (`DSP_CAST_AUTOSTART=1`, équivalent legacy `EPI_CAST=1`), (b) à la
+     session **si** `DSP_CAST_AUTOSTART=1` (opt-in, désactivé par défaut : une
+     simple connexion n'ouvre pas le miroir), (b) à la
      réception de `phone_start_mirror` du téléphone (`Oplus_MacConnect` ou
      `cast_ability_sync`), (c) par `publish()` sur `Oplus_MacConnect`/`Oplus_Cast`
      avec `key="phone_start_mirror"`, (d) par le trigger `/start_mirror` de

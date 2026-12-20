@@ -272,7 +272,9 @@ class EpiServer:
         self.capex_resp = os.environ.get("EPI_CAPEX_RESP", "1") != "0"
         self.query_reply_mode = os.environ.get("EPI_QUERY_REPLY", "echo")
         self.synergy_hb_secs = float(os.environ.get("SYNERGY_HB_SECS", "2"))
-        self.cast_autostart = os.environ.get("DSP_CAST_AUTOSTART", "1") != "0"
+        self.cast_autostart = (os.environ.get("DSP_CAST_AUTOSTART", "0")
+                               .strip().lower()
+                               not in ("", "0", "false", "off", "no"))
         self.sessions: set[EpiSession] = set()
         self._servers: list[asyncio.AbstractServer] = []
         self._channel_servers: dict[int, asyncio.AbstractServer] = {}

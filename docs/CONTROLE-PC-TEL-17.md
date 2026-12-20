@@ -208,8 +208,8 @@ est sérialisé en chaîne JSON (format natif) depuis T47.
 
 ## 5. Tests
 
-* `python3 src/dsp-service/engine/selftest.py` : **284/284 OK** (dont +18 T1
-  saisie miroir, +9 T4 revue et +2 T5 AZERTY/sans shift) — `kms_click` bouton 2 down/up, `kms_long_press`,
+* `python3 src/dsp-service/engine/selftest.py` : **285/285 OK** (dont +18 T1
+  saisie miroir, +9 T4 revue, +2 T5 AZERTY/sans shift et +1 autostart cast off) — `kms_click` bouton 2 down/up, `kms_long_press`,
   `kms_drag` (type 1/2/1), `kms_move` relatif type 0 vs `drag=True` type 2,
   `kms_input_text("café")` → `key_events` commitText, `dbs_msg_payload` en
   chaîne JSON (T47), `mirror_input` pur (fractions/pixels, masque boutons X11,
