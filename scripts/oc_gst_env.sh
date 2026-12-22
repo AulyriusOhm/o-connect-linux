@@ -18,7 +18,18 @@ _oc_gst_girepo="$OC_GST_PREFIX/usr/lib/$_oc_gst_multiarch/girepository-1.0"
 _oc_gst_plugins="$OC_GST_PREFIX/usr/lib/$_oc_gst_multiarch/gstreamer-1.0"
 
 if [ ! -f "$_oc_gst_girepo/GstWebRTC-1.0.typelib" ]; then
-  bash "$_oc_gst_root/tools/oc_gst_bootstrap.sh"
+  if [ -f "$_oc_gst_root/tools/oc_gst_bootstrap.sh" ]; then
+    bash "$_oc_gst_root/tools/oc_gst_bootstrap.sh"
+  else
+    # Arborescence sans sources du bootstrap (paquet / /opt incomplet) :
+    # on utilise les typelibs/plugins GStreamer installés par le système.
+    OC_GST_SYSTEM=1
+  fi
+fi
+
+if [ "${OC_GST_SYSTEM:-0}" = 1 ]; then
+  unset _oc_gst_here _oc_gst_root _oc_gst_multiarch _oc_gst_girepo _oc_gst_plugins
+  return 0 2>/dev/null || exit 0
 fi
 
 export GI_TYPELIB_PATH="$_oc_gst_girepo${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"

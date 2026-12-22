@@ -4,7 +4,9 @@ Le plugin `opsynergy_plugin_pcconnection` du téléphone (`PcCastEngineService` 
 `WebSocketScene` / `PCSynergyConnection`) ouvre `wss://<IP PC>:<port>` après avoir lu
 le port Synergy dans la découverte/SYNC SCP (`SYNERGY_WSS_PORT`, défaut 8080). Le TLS
 est validé contre le certificat patché côté téléphone (`SYNERGY_CERT` /
-`SYNERGY_KEY`, défaut `/tmp/synergy_cert.pem` + `/tmp/synergy_key.pem`).
+`SYNERGY_KEY`, défaut `${XDG_STATE_HOME:-~/.local/state}/oconnect/synergy_cert.pem` +
+`synergy_key.pem`, paire auto-signée générée si absente ; l'ancien
+`/tmp/synergy_cert.pem` reste utilisé s'il est présent).
 
 Enveloppe des messages (JSON texte, `SynergyMessage` + `SynergyCmd`/`SynergyInfo`) :
     {"category":"synergy","msg_type":"cmd"|"info",
@@ -31,12 +33,18 @@ import json
 import os
 import ssl
 import struct
+import subprocess
 import time
 from typing import Callable, Optional
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-DEFAULT_CERT = "/tmp/synergy_cert.pem"
-DEFAULT_KEY = "/tmp/synergy_key.pem"
+# Emplacement persistant (un /tmp, volatile, perdait le certificat à chaque redémarrage
+# et le serveur ne démarrait plus) ; l'ancien /tmp reste utilisé s'il est présent.
+_STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+DEFAULT_CERT = os.path.join(_STATE_HOME, "oconnect", "synergy_cert.pem")
+DEFAULT_KEY = os.path.join(_STATE_HOME, "oconnect", "synergy_key.pem")
+LEGACY_CERT = "/tmp/synergy_cert.pem"
+LEGACY_KEY = "/tmp/synergy_key.pem"
 RSPKSC_BODY = "0" * 32
 LOG_BODY_MAX = 120
 
@@ -260,6 +268,55 @@ def summarize(obj: dict) -> str:
     return text + (f" {json.dumps(extra, ensure_ascii=False)}" if extra else "")
 
 
+def generate_self_signed(cert: str, key: str) -> bool:
+    """Paire auto-signée (EC P-256, 10 ans) aux emplacements donnés.
+
+    Un téléphone stock refuse ce TLS (il faut la clé d'OPPO) : le certificat sert
+    aux téléphones patchés, auxquel il faut l'installer (tools/phone-usb).
+    """
+    try:
+        os.makedirs(os.path.dirname(cert) or ".", exist_ok=True)
+        os.makedirs(os.path.dirname(key) or ".", exist_ok=True)
+        try:
+            import datetime
+
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            pkey = ec.generate_private_key(ec.SECP256R1())
+            subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "oconnect")])
+            now = datetime.datetime.now(datetime.timezone.utc)
+            cert_obj = (
+                x509.CertificateBuilder()
+                .subject_name(subject).issuer_name(subject)
+                .public_key(pkey.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=3650))
+                .sign(pkey, hashes.SHA256())
+            )
+            with open(cert, "wb") as handle:
+                handle.write(cert_obj.public_bytes(serialization.Encoding.PEM))
+            os.chmod(cert, 0o644)
+            with open(key, "wb") as handle:
+                handle.write(pkey.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption()))
+            os.chmod(key, 0o600)
+            return True
+        except ImportError:
+            made = subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-nodes", "-keyout", key, "-out", cert, "-days", "3650", "-subj", "/CN=oconnect"],
+                capture_output=True, timeout=30)
+            if made.returncode != 0 or not os.path.exists(cert) or not os.path.exists(key):
+                return False
+            os.chmod(key, 0o600)
+            return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 class SynergyServer:
     def __init__(self, *, host: str, port: int, cert: str, key: str,
                  log: Callable[[str], None],
@@ -290,11 +347,22 @@ class SynergyServer:
         return [client["tag"] for client in self._clients.values()]
 
     async def start(self) -> Optional[int]:
-        if not self.cert or not self.key or not (
-                os.path.exists(self.cert) and os.path.exists(self.key)):
-            self.log(f"wss Synergy non démarré : certificat absent "
-                     f"({self.cert} / {self.key})")
+        if (self.cert, self.key) == (DEFAULT_CERT, DEFAULT_KEY) and (
+                os.path.exists(LEGACY_CERT) and os.path.exists(LEGACY_KEY)):
+            self.cert, self.key = LEGACY_CERT, LEGACY_KEY
+            self.log(f"wss Synergy : certificat legacy {LEGACY_CERT} utilisé")
+        if not self.cert or not self.key:
+            self.log("wss Synergy non démarré : certificat non configuré")
             return None
+        if not (os.path.exists(self.cert) and os.path.exists(self.key)):
+            self.log(f"wss Synergy : certificat absent ({self.cert}) -> "
+                     f"génération d'une paire auto-signée")
+            if not generate_self_signed(self.cert, self.key):
+                self.log("wss Synergy non démarré : certificat absent et génération "
+                         f"impossible ({self.cert} / {self.key})")
+                return None
+            self.log(f"wss Synergy : paire auto-signée créée ({self.cert}) — un tél stock "
+                     f"refuse ce TLS ; tél patché : installer ce certificat")
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(self.cert, self.key)
         try:

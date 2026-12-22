@@ -291,8 +291,18 @@ réponses `{status, data, msg}`. Routes paramétrables :
 - `oshareRegisterReceive(progress, result)` : abonnement à l'événement dsp
   `synergy_file_transfer_callback` ; `cmd 1004` entrant → `progress(fileName, 100)` +
   `result(fileName, 'TASK_SUCCESS', '')` ; `1003`/`1005` → `TASK_FAILED`.
-- `oshareDownload` (tél→PC 1004/ICDF) : pas de route dsp dédiée → `TASK_FAILED` typé
-  documenté, en attendant la réception 1004.
+- `oshareDownload` (tél→PC 1004/ICDF) : la demande est mise en attente ; `TASK_SUCCESS`
+  si un événement dsp `1004` portant le même `fileName` arrive, `TASK_FAILED`
+  sur `oshareCancelTask`/`1003`/`1005` ou timeout (`NEON_BRIDGE_DOWNLOAD_TIMEOUT_MS`,
+  défaut 30 s : « aucun 1004 tél→PC reçu (ICDF gRPC non implémenté pour le 17.x) »).
+- `sendMsg` (CrossFile) : implémenté en local par le shim — `file.root`,
+  `file.path.list`/`file.select.path`, `file.category.query`/`album.*`,
+  `file.recently.list`, `app.permissions`, `init.capability.sync`,
+  `file.list.search`, `file.info.search`, `file.monitor`, `sync.file.state`,
+  `video.request`, `push.cross.switch` ; réponse `onMsg` `{api, sessionId,
+  deviceId, statusCode:0, result}`. Arborescence exposée = fichiers **locaux du
+  PC** (`NEON_BRIDGE_CROSSFILE_ROOT`, défaut `$HOME`, chemin virtuel
+  `/storage/emulated/0`) ; les fichiers du téléphone restent tributaires d'ICDF.
 - Miniatures locales : `oshareGetThumbnail` (data URL), `fileSearchGetThumbnails`,
   `searchThumbnails`, `searchBigthumbnails`.
 - Presse-papiers fichiers : `copyFilesToClipboard*` écrit `text/uri-list` (xclip/wl-copy
@@ -306,7 +316,7 @@ réponses `{status, data, msg}`. Routes paramétrables :
 
 ### Tests
 
-`node harness/shims/neon-bridge/selftest.js` → **215/215** (dont faux serveur dsp IPC
+`node harness/shims/neon-bridge/selftest.js` → **226/226** (dont faux serveur dsp IPC
 unix, serveur miniatures HTTP réel sur port éphémère, payload `sendprot`, agent
 connecté/déconnecté selon la sonde dsp).
 

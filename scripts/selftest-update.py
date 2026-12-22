@@ -403,6 +403,31 @@ def test_urls(_sb):
     except MOD.UpdateError:
         raised = True
     H.check(raised, "schéma ftp rejeté")
+    raised = False
+    try:
+        r("https://host/update.json", "http://evil.example/oconnect.deb")
+    except MOD.UpdateError:
+        raised = True
+    H.check(raised, "URL de paquet http:// non locale rejetée (MITM)")
+    H.eq(r("https://host/update.json", "http://127.0.0.1:8080/oconnect.deb"),
+         "http://127.0.0.1:8080/oconnect.deb", "URL de paquet http:// boucle locale acceptée")
+    raised = False
+    try:
+        MOD.check_source_supported("http://updates.example/update.json")
+    except MOD.UpdateError:
+        raised = True
+    H.check(raised, "manifeste http:// non local refusé")
+    MOD.check_source_supported("http://localhost/update.json")
+    MOD.check_source_supported("https://updates.example/update.json")
+    saved = os.environ.get("OC_UPDATE_ALLOW_HTTP")
+    try:
+        os.environ["OC_UPDATE_ALLOW_HTTP"] = "1"
+        MOD.check_source_supported("http://updates.example/update.json")
+    finally:
+        if saved is None:
+            os.environ.pop("OC_UPDATE_ALLOW_HTTP", None)
+        else:
+            os.environ["OC_UPDATE_ALLOW_HTTP"] = saved
     H.eq(
         MOD.package_filename("https://host/path/oconnect_16.0.34-1_amd64.deb?token=x"),
         "oconnect_16.0.34-1_amd64.deb",
@@ -649,11 +674,10 @@ def test_file_check_available(sb):
     r = run_cli(["install"], env)
     H.eq(r.returncode, 0, "install dry-run : code 0")
     expected_path = sb.cache / pkgs["deb_name"]
-    expected_cmd = (
-        "DRY-RUN install: pkexec env DEBIAN_FRONTEND=noninteractive apt-get install -y "
-        f"{expected_path}"
-    )
-    H.contains(r.stdout, expected_cmd, "install dry-run : commande apt-get attendue")
+    expected_cmd = "DRY-RUN install: " + shlex.join(
+        MOD.install_argv("debian", str(expected_path), pkgs["deb_sha"]))
+    H.contains(r.stdout, expected_cmd,
+               "install dry-run : pkexec sh -c (copie root + sha256sum -c + apt-get) attendu")
     H.check(expected_path.is_file(), "install dry-run : paquet téléchargé dans le cache")
     H.eq(
         hashlib.sha256(expected_path.read_bytes()).hexdigest(),
@@ -740,8 +764,8 @@ def test_http_with_token(sb):
         expected_cache = sb.cache / pkgs["deb_name"]
         H.contains(
             r.stdout,
-            "DRY-RUN install: pkexec env DEBIAN_FRONTEND=noninteractive apt-get install -y "
-            f"{expected_cache}",
+            "DRY-RUN install: " + shlex.join(
+                MOD.install_argv("debian", str(expected_cache), pkgs["deb_sha"])),
             "install HTTP : commande dry-run attendue",
         )
         H.check(expected_cache.is_file(), "install HTTP : paquet téléchargé")
@@ -882,20 +906,18 @@ def test_distro_commands(sb):
     deb_cache = sb.cache / pkgs["deb_name"]
     rpm_cache = sb.cache / pkgs["rpm_name"]
     expectations = [
-        (
-            "debian",
-            f"DRY-RUN install: pkexec env DEBIAN_FRONTEND=noninteractive apt-get install -y {deb_cache}",
-        ),
-        ("fedora", f"DRY-RUN install: pkexec dnf install -y {rpm_cache}"),
-        (
-            "suse",
-            f"DRY-RUN install: pkexec zypper --non-interactive install --force-resolution {rpm_cache}",
-        ),
+        ("debian", deb_cache, pkgs["deb_sha"], "apt-get install -y"),
+        ("fedora", rpm_cache, pkgs["rpm_sha"], "dnf install -y"),
+        ("suse", rpm_cache, pkgs["rpm_sha"],
+         "zypper --non-interactive install --force-resolution"),
     ]
-    for distro, expected in expectations:
+    for distro, cache_path, sha, manager in expectations:
         r = run_cli(["install"], sb.env({"OC_UPDATE_DISTRO": distro}))
         H.eq(r.returncode, 0, f"install dry-run distro {distro} : code 0")
+        expected = "DRY-RUN install: " + shlex.join(MOD.install_argv(distro, str(cache_path), sha))
         H.contains(r.stdout, expected, f"install dry-run distro {distro} : commande attendue")
+        H.contains(r.stdout, manager, f"install dry-run distro {distro} : gestionnaire {distro}")
+        H.contains(r.stdout, sha, f"install dry-run distro {distro} : sha256 transmis à pkexec")
         H.check(pkexec_lines(sb) == [], f"install dry-run distro {distro} : pkexec non exécuté")
 
     os_release = Path("/etc/os-release")
@@ -928,7 +950,8 @@ def test_local_path_manifest(sb):
     H.eq(r.returncode, 0, "install chemin local dry-run : code 0")
     H.contains(
         r.stdout,
-        f"DRY-RUN install: pkexec env DEBIAN_FRONTEND=noninteractive apt-get install -y {sb.cache / pkgs['deb_name']}",
+        "DRY-RUN install: " + shlex.join(
+            MOD.install_argv("debian", str(sb.cache / pkgs["deb_name"]), pkgs["deb_sha"])),
         "install chemin local : commande attendue",
     )
     H.check((sb.cache / pkgs["deb_name"]).is_file(), "install chemin local : paquet en cache")
@@ -942,13 +965,12 @@ def test_install_real_success(sb):
     H.eq(r.returncode, 0, "install réel (faux pkexec code 0) : code 0")
     H.contains(r.stdout, "Mise à jour 16.0.34-1 installée", "install réel : message installé")
     H.contains(r.stdout, "Relancez O+ Connect", "install réel : invite à relancer")
-    expected_args = (
-        f"env DEBIAN_FRONTEND=noninteractive apt-get install -y {sb.cache / pkgs['deb_name']}"
-    )
+    expected_args = " ".join(MOD.install_argv(
+        "debian", str(sb.cache / pkgs["deb_name"]), pkgs["deb_sha"])[1:])
     H.eq(
         [line.strip() for line in pkexec_lines(sb)],
         [expected_args],
-        "install réel : arguments transmis à pkexec",
+        "install réel : arguments transmis à pkexec (sh -c + chemin + nom + sha256)",
     )
     state = read_state(sb) or {}
     H.eq(state.get("current"), "16.0.34-1", "install réel : état current = latest")
@@ -1051,8 +1073,12 @@ def test_config_errors_cli(sb):
     H.contains(r.stderr, "UPDATE_NOTIFY", "OC_UPDATE_NOTIFY invalide (CLI) : message")
     sb.write_config(url="file://" + str(sb.dist / "update.json"))
     r = run_cli(["check"], sb.env({"OC_UPDATE_VERSION": ""}))
-    H.eq(r.returncode, 1, "version installée introuvable : code 1")
-    H.contains(r.stderr, "version installée introuvable", "version installée introuvable : message")
+    if MOD._query_package_version():
+        H.check(r.returncode in (0, 1),
+                "version installée : paquet présent sur cette machine, contrôle neutralisé")
+    else:
+        H.eq(r.returncode, 1, "version installée introuvable : code 1")
+        H.contains(r.stderr, "version installée introuvable", "version installée introuvable : message")
 
 
 def test_publish_dry_run(sb):

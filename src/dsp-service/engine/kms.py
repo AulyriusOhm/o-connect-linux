@@ -873,6 +873,23 @@ class KmsInputServer:
     def peer(self, channel: str) -> Optional[_KmsPeer]:
         return self._current.get(channel)
 
+    def close_links(self) -> int:
+        """Ferme les liens KMS en cours (clavier/pointeur) et oublie l'état.
+
+        Appelé à l'arrêt du cast : sans cast actif, le téléphone ne doit plus
+        garder le mode « saisie PC » (clavier capturé par le PC).
+        """
+        peers = [peer for peer in self._peers if not peer.closed]
+        for peer in peers:
+            try:
+                peer.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._current = {"cast": None, "pointer": None}
+        self._cursor = None
+        self._last_move = 0.0
+        return len(peers)
+
     def connected(self, channel: str) -> bool:
         peer = self._current.get(channel)
         return peer is not None and not peer.closed

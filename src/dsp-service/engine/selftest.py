@@ -48,7 +48,7 @@ if ROOT not in sys.path:
 os.environ["DSP_MIRROR_INPUT"] = "0"
 
 from engine import CastConfigError, DspEngine                      # noqa: E402
-from engine import cast as cast_mod, scp as scp_mod, tl as tl_mod  # noqa: E402
+from engine import cast as cast_mod, epi as epi_mod, scp as scp_mod, tl as tl_mod  # noqa: E402
 from engine import sdp as sdp_mod                                # noqa: E402
 from engine.filetransfer import FileTransferError                # noqa: E402
 
@@ -351,9 +351,33 @@ class FakePhone:
         self.reader, self.writer = await asyncio.open_connection("127.0.0.1", port)
         mt, body = await self._epi_read()
         info["offer_type"] = mt
-        info["offer_ok"] = (mt == 1 and body[0] == 0x01
-                            and body[3:39].startswith(b"OAFP_" + ENGINE_ID.encode())
+        info["offer_protocol"] = int.from_bytes(body[:2], "big")
+        info["offer_ok"] = (mt == 1 and body[:2] == b"\x00\x0a"
+                            and body[2:38].startswith(b"OAFP_" + ENGINE_ID.encode())
                             and b"DeepPurple" in body)
+        params = {}
+        if len(body) > 40:
+            pos = 40
+            for _ in range(body[39]):
+                key = body[pos]
+                pos += 1
+                if key == 1:
+                    val, pos = body[pos:pos + 4], pos + 4
+                elif key in (2, 3, 4, 5):
+                    val, pos = body[pos:pos + 2], pos + 2
+                elif key in (6, 7, 8):
+                    size = body[pos]
+                    pos += 1
+                    val, pos = body[pos:pos + size], pos + size
+                elif key in (10, 11, 12, 13):
+                    val, pos = body[pos:pos + 1], pos + 1
+                elif key == 14:
+                    val, pos = body[pos:pos + 6], pos + 6
+                else:
+                    break
+                params[key] = val
+        info["offer_dev_category"] = params.get(10, b"\x00")[0]
+        info["offer_friendly"] = params.get(8, b"").decode("utf-8", "replace")
         self._epi_write(2, b"\x00\x00")
         qc = os.urandom(8)
         tc = int(time.time() * 1000) & 0xFFFFFFFF
@@ -932,9 +956,9 @@ async def check_kms(engine, phone, events) -> None:
           f"{dr_down['json']} {dr_move['json']} {dr_up['json']}")
 
     mv_rel = await engine.kms_move(dx=20, dy=0)
-    mr = await kms_client_expect(ptr_reader, 3)
+    await kms_client_expect(ptr_reader, 3)
     mv_drag = await engine.kms_move(dx=20, dy=0, drag=True)
-    md = await kms_client_expect(ptr_reader, 3)
+    await kms_client_expect(ptr_reader, 3)
     check(mv_rel["delta"]["type"] == 0 and mv_rel["delta"]["deltaX"] == 10
           and mv_drag["delta"]["type"] == 2 and mv_drag["delta"]["deltaX"] == 10,
           "kms_move relatif type 0 (fond) et type 2 (drag=True)",
@@ -1557,11 +1581,115 @@ async def check_kms(engine, phone, events) -> None:
     await enc_server.stop()
 
 
+async def check_battery_and_cast_stop(engine, phone, events) -> None:
+    section("batterie par DataSync 15001 + arrêt du cast : clavier rendu au téléphone")
+    sync = {
+        "data_sync_msg_encrypt": False,
+        "data_sync_msg_id": "",
+        "data_sync_msg_module": 15001,
+        "data_sync_msg_payload": json.dumps(
+            {"device_screen_status": True, "device_screen_locked_status": False,
+             "batteryInfo": {"batteryLevel": 71, "batteryCharging": 1}},
+            separators=(",", ":")),
+        "data_sync_msg_priority": -1,
+        "data_sync_msg_type": "15001",
+    }
+    phone.send_tl(81, json.dumps(sync, separators=(",", ":")).encode())
+
+    def _battery_event() -> dict | None:
+        match = None
+        for name, body in events:
+            if name != "databus" or body.get("topic") != "Oplus_MacConnect":
+                continue
+            try:
+                outer = json.loads(body.get("msg") or "{}")
+                value = json.loads(outer.get("value") or "{}")
+            except ValueError:
+                continue
+            if outer.get("key") == "batteryInfo" and value.get("batteryLevel") == 71:
+                match = value
+        return match
+
+    ok_bat = await wait_for(lambda: _battery_event() is not None, 2)
+    bat = _battery_event() or {}
+    check(ok_bat and bat.get("batteryLevel") == 71
+          and bat.get("batteryCharging") == 1
+          and str(bat.get("deviceId", "")).upper() == phone.device_id.upper()
+          and bat.get("type_from") == 100,
+          "DataSync module 15001 (batteryInfo) -> databus Oplus_MacConnect "
+          "clé batteryInfo (type_from/batteryLevel/batteryCharging/deviceId)",
+          json.dumps(bat))
+    dev = next((d for d in engine.remote_devices()
+                if str(d.get("deviceId", "")).upper() == phone.device_id.upper()),
+               {})
+    check(isinstance(dev.get("batteryInfo"), dict)
+          and dev["batteryInfo"].get("batteryLevel") == 71,
+          "modèle device : batteryInfo conservée (peer_info / onPeerDeviceInfoChanged)",
+          str(dev.get("batteryInfo")))
+    check(any(n == "peer_info" and isinstance(b.get("batteryInfo"), dict)
+              and b["batteryInfo"].get("batteryLevel") == 71
+              for n, b in events),
+          "on_event('peer_info') émis avec batteryInfo (mise à jour de l'UI)")
+
+    session = next((s for s in engine._epi.sessions if not s.closed), None)
+    check(session is not None and session.cast.cast_active,
+          "cast actif avant le déclencheur d'arrêt")
+    reader, writer = await asyncio.open_connection("127.0.0.1", engine.ports["kms"])
+    await kms_client_send(writer, 6,
+                          {"deviceid": "android_cast_phone", "supportEncrypt": 0},
+                          sequence=1)
+    await kms_client_expect(reader, 1)
+    await kms_client_expect(reader, 6)
+    check(engine._kms.connected("cast"), "client KMS cast connecté avant l'arrêt")
+    n_before = sum(1 for topic, payload, _ in phone.databus
+                   if topic == "Oplus_Cast" and payload.get("key") == "input_service")
+    trigger_file = os.environ.get("SYNERGY_TRIGGER_FILE", "")
+    with open(trigger_file, "w", encoding="utf-8") as handle:
+        json.dump({"event": "stop_mirror", "source": "cast-service", "params": {}},
+                  handle)
+    ok_stop = await wait_for(lambda: session is not None
+                             and not session.cast.cast_active
+                             and not engine._kms.connected("cast"), 2)
+    check(ok_stop, "trigger stop_mirror : cast inactif + lien KMS fermé "
+          "(clavier rendu au téléphone)")
+    await asyncio.sleep(1.2)
+    n_after = sum(1 for topic, payload, _ in phone.databus
+                  if topic == "Oplus_Cast" and payload.get("key") == "input_service")
+    check(n_after == n_before,
+          "arrêt du cast : aucun ré-armement input_service (pas de clavier "
+          "capturé hors cast)", f"{n_before} -> {n_after}")
+    writer.close()
+    if session is not None:
+        engine._trigger_cast(session, "reprise après test")
+        ok_rearm = await wait_for(lambda: session.cast.cast_active, 2)
+        check(ok_rearm, "nouveau cast : armement KMS relancé")
+
+
 async def check_synergy_wss(tmpdir: str) -> None:
     from engine import synergy
     section("wss Synergy (8080) : handshake, reqksc -> rspksc, ping/pong")
     check(synergy.accept_key("dGhlIHNhbXBsZSBub25jZQ==")
           == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "Sec-WebSocket-Accept RFC 6455")
+    # certificat absent (défaut persistant, /tmp volatile) : paire auto-signée générée
+    gen_cert = os.path.join(tmpdir, "gen", "synergy_cert.pem")
+    gen_key = os.path.join(tmpdir, "gen", "synergy_key.pem")
+    gen_logs: list[str] = []
+    gen_srv = synergy.SynergyServer(host="127.0.0.1", port=0, cert=gen_cert, key=gen_key,
+                                    log=gen_logs.append)
+    gen_port = await gen_srv.start()
+    check(bool(gen_port) and os.path.exists(gen_cert) and os.path.exists(gen_key),
+          "wss sans certificat : paire auto-signée générée et serveur à l'écoute")
+    check(os.path.exists(gen_key) and (os.stat(gen_key).st_mode & 0o777) == 0o600,
+          "clé privée générée en 0600")
+    check(any("auto-signée créée" in line for line in gen_logs),
+          "journal : paire auto-signée signalée")
+    if gen_port:
+        await gen_srv.stop()
+    gen_logs2: list[str] = []
+    gen_srv2 = synergy.SynergyServer(host="127.0.0.1", port=0, cert=gen_cert, key=gen_key,
+                                     log=gen_logs2.append)
+    check(bool(await gen_srv2.start()), "wss : certificat généré réutilisé au démarrage suivant")
+    await gen_srv2.stop()
     cert = os.path.join(tmpdir, "wss-cert.pem")
     key = os.path.join(tmpdir, "wss-key.pem")
     made = subprocess.run(
@@ -2591,9 +2719,27 @@ async def run() -> int:
     # ------------------------------------------------------------------- EPI
     section("EPI : OFFER, auth ksc, type 0 / Capex")
     epi_info = await phone.epi_connect(engine.ports["epi"][0])
-    check(epi_info.get("offer_type") == 1 and epi_info.get("offer_ok"),
-          "EPI OFFER (PeerId OAFP_…, FriendlyName DeepPurple)")
+    check(epi_info.get("offer_type") == 1 and epi_info.get("offer_ok")
+          and epi_info.get("offer_protocol") == 10
+          and epi_info.get("offer_dev_category") == 6
+          and epi_info.get("offer_friendly") == "DeepPurple",
+          "EPI OFFER (ProtocolVersion 10, PeerId OAFP_…, FriendlyName DeepPurple, DevCategory 6)",
+          f"proto={epi_info.get('offer_protocol')} dev={epi_info.get('offer_dev_category')} "
+          f"name={epi_info.get('offer_friendly')!r}")
     check(epi_info.get("auth_ok"), "AUTH_REQUEST -> AUTH_RESPONSE (rc/Rs sur ksc)")
+    class _AfStub:
+        def log(self, *args, **kwargs):
+            return None
+    sc_req = bytes.fromhex(
+        "04011003f8346170703a636c6970626f617264736572766963653b"
+        "00020285032f0068006e050104010000")
+    sc_expected = bytes.fromhex(
+        "0402f83410036170703a636c6970626f617264736572766963653b"
+        "0000020285032f")
+    sc_resp = engine._epi._af_accept_service_conn(_AfStub(), sc_req)
+    check(sc_resp == sc_expected,
+          "AF SC-REQUEST -> SC-RESPONSE accept (rôles inversés, status 0, sessionIds)",
+          f"reçu={sc_resp.hex() if sc_resp else None}")
     t0101 = b"\x10\x01\x02\x02streaming;\x00filetransfer;"
     phone.send_epi(0, t0101)
     ok_echo = await wait_for(lambda: (0, t0101) in phone.epi_frames, 2)
@@ -2621,6 +2767,45 @@ async def run() -> int:
         lambda: sum(1 for mt, b in phone.epi_frames
                     if mt == 0 and b == b"\x08\x04\x00\x01\x00") >= 2, 2)
     check(ok_late, "CONFIRM différé (0,4 s) après la query")
+
+    dec_q = epi_mod.capex_decode(
+        bytes.fromhex("0801030000000001636f6d2e6f706c75733b"))
+    check(bool(dec_q) and dec_q["msg_type"] == 1
+          and dec_q["query_type"] == 3 and dec_q["checksum"] == 0
+          and dec_q["records"] == ["com.oplus"],
+          "Capex decode query filtrée (`com.oplus;`)")
+    many = b"".join(b"p%03d;" % i for i in range(73))
+    dec_many = epi_mod.capex_decode(b"\x08\x01\x03\x00\x00\x00\x00" + bytes([73]) + many)
+    check(bool(dec_many) and len(dec_many["records"]) == 73
+          and dec_many["records"][72] == "p072",
+          "Capex decode query 73 records (compteur 0x49 non masqué)",
+          f"lus={len(dec_many['records']) if dec_many else None}")
+    rec73 = [f"wear:service{i}" for i in range(73)]
+    rec73[60] = "app:clipboardservice"
+    dec_f = epi_mod.capex_decode(
+        b"\x08\x01\x03\x00\x00\x00\x00" + bytes([73])
+        + b"".join(r.encode() + b";" for r in rec73))
+    check(bool(dec_f) and dec_f["records"][60] == "app:clipboardservice",
+          "Capex decode query : filtre au-delà du 63e record conservé")
+    prof = [{"app": "com.oplus.pc", "friendly": "O+ Connect", "agents": [
+        {"agent_id": 1, "profile_id": "app:fileservice",
+         "version": 0x0100, "role": 0, "timeout": 10},
+        {"agent_id": 2, "profile_id": "app:clipboardservice",
+         "version": 0x0100, "role": 1, "timeout": 5}]}]
+    resp = epi_mod.capex_response(prof, query_type=3)
+    dec_r = epi_mod.capex_decode(resp)
+    ag = dec_r["groups"][0]["agents"] if dec_r and dec_r["groups"] else []
+    check(bool(dec_r) and dec_r["msg_type"] == 2
+          and len(dec_r["groups"]) == 1
+          and dec_r["groups"][0]["app"] == "com.oplus.pc"
+          and dec_r["groups"][0]["friendly"] == "O+ Connect"
+          and [(a["agent_id"], a["profile_id"], a["version"],
+               a["role"], a["timeout"]) for a in ag]
+          == [(1, "app:fileservice", 0x0100, 0, 10),
+              (2, "app:clipboardservice", 0x0100, 1, 5)],
+          "Capex response<->decode round-trip (2 agents)")
+    check(epi_mod.capex_decode(bytes.fromhex("080203000000000000"))["groups"] == [],
+          "Capex decode réponse 0 service du PC")
 
     # ------------------------------------------------------------------- TL
     section("TL : HELLO, topic sync, databus")
@@ -2739,6 +2924,41 @@ async def run() -> int:
                              device_id="DEADBEEF0000")
     check(n == 0, "publish filtré sur device_id inconnu -> 0", str(n))
 
+    section("presse-papiers tél → PC : clipboard_state_* sans IcdfStatus Init")
+    clipboard_state = {"crossdeviceClipboardVersion": "1000",
+                       "source": "windows", "state": 1}
+
+    def clipboard_states() -> list[tuple[str, dict]]:
+        out = []
+        for topic, payload, _ in phone.databus:
+            if topic != "Oplus_MacConnect":
+                continue
+            if payload.get("key") not in ("clipboard_state_first_time",
+                                          "clipboard_state_active"):
+                continue
+            try:
+                val = json.loads(payload.get("value") or "{}")
+            except (TypeError, ValueError):
+                val = {}
+            out.append((payload.get("key"), val))
+        return out
+
+    states = clipboard_states()
+    check(all(any(k == ck and v == clipboard_state for k, v in states)
+              for ck in ("clipboard_state_first_time",
+                         "clipboard_state_active")),
+          "clipboard_state_first_time/active publiés dès la connexion "
+          "(base téléphone vierge, sans IcdfStatus Init)",
+          str(states[:4]))
+    before_clip = len(states)
+    phone.send_dbs("Oplus_MacConnect", {"key": "IcdfStatus", "value": "Init"})
+    ok_clip_init = await wait_for(
+        lambda: len(clipboard_states()) >= before_clip + 2, 2)
+    check(ok_clip_init
+          and clipboard_states()[-1][1] == clipboard_state,
+          "IcdfStatus Init (1re copie) -> republication des deux clés",
+          f"avant={before_clip} après={len(clipboard_states())}")
+
     phone.send_dbs("Oplus_MacConnect", {"key": "batteryInfo",
                                         "value": json.dumps({"batteryLevel": 77})})
     ok = await wait_for(lambda: any(
@@ -2852,6 +3072,7 @@ async def run() -> int:
               "Resolution/PhoneModel", json.dumps(val))
 
     await check_kms(engine, phone, events)
+    await check_battery_and_cast_stop(engine, phone, events)
 
     # ---------------------------------------------------- recast phone_start_mirror
     section("recast : phone_start_mirror reçu du téléphone")
@@ -3294,7 +3515,6 @@ async def run() -> int:
     await check_synergy_wss(tmpdir)
 
     section("epi cast_autostart : désactivé par défaut, opt-in DSP_CAST_AUTOSTART=1")
-    from engine import epi as epi_mod
     prev_autostart = os.environ.pop("DSP_CAST_AUTOSTART", None)
 
     class _FakeEpiWriter:

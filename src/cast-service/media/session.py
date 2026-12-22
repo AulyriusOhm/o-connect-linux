@@ -53,6 +53,10 @@ if os.environ.get("DISPLAY") and not os.environ.get("GST_GL_WINDOW"):
 log = logging.getLogger(__name__)
 
 STATS_INTERVAL_MS = 1000
+try:
+    FAILURE_CONFIRM_S = float(os.environ.get("CAST_FAILURE_CONFIRM_S", "5"))
+except ValueError:
+    FAILURE_CONFIRM_S = 5.0
 
 _SDP_TYPES = {
     "offer": GstWebRTC.WebRTCSDPType.OFFER,
@@ -190,6 +194,11 @@ class GstMediaSession(MediaSession):
         self._ice_states: dict[int, int] = {}
         self._ice_current: int | None = None
         self._connection_changes = 0
+        # webrtcbin passe en FAILED dès qu'UN flux ICE échoue (flux audio jamais
+        # négocié : ~28 s) alors que la vidéo circule : l'échec n'est déclaré que si
+        # aucune trame n'est décodée pendant FAILURE_CONFIRM_S.
+        self._failure_source: GLib.Source | None = None
+        self._frames_at_failure = 0
 
         self._pipeline: Gst.Pipeline | None = None
         self._webrtc: Gst.Element | None = None
@@ -290,9 +299,10 @@ class GstMediaSession(MediaSession):
         self._bus = self._pipeline.get_bus()
         self._stats_source = self._runner.add_timeout(STATS_INTERVAL_MS, self._tick)
         self._pipeline.set_state(Gst.State.PLAYING)
-        log.info("pipeline prêt (stun=%s, sink=%s)", self._stun_server, self._sink)
+        log.info("pipeline prêt (stun=%s, sink=%s)", self._stun_server or "aucun", self._sink)
 
     def _shutdown(self) -> None:
+        self._cancel_failure_check()
         if self._stats_source is not None:
             self._stats_source.destroy()
             self._stats_source = None
@@ -547,9 +557,40 @@ class GstMediaSession(MediaSession):
         etat = webrtc.get_property("connection-state")
         with self._state_lock:
             self._connection_changes += 1
+            pending = self._failure_source is not None
+            frames = self._frames
         log.info("connection-state: %s (changement #%d)", etat, self._connection_changes)
-        if etat == GstWebRTC.WebRTCPeerConnectionState.FAILED:
-            self._fail("connexion WebRTC en échec")
+        if etat != GstWebRTC.WebRTCPeerConnectionState.FAILED:
+            if pending:
+                log.info("connection-state rétabli (%s) : contrôle d'échec annulé", etat)
+                self._cancel_failure_check()
+            return
+        if pending:
+            return
+        self._frames_at_failure = frames
+        self._failure_source = self._runner.add_timeout(
+            int(FAILURE_CONFIRM_S * 1000), self._confirm_failure)
+        log.warning("connection-state FAILED : contrôle dans %gs (frames=%d)",
+                    FAILURE_CONFIRM_S, frames)
+
+    def _cancel_failure_check(self) -> None:
+        source, self._failure_source = self._failure_source, None
+        if source is not None:
+            source.destroy()
+
+    def _confirm_failure(self) -> bool:
+        self._failure_source = None
+        if self._closing or self._pipeline is None:
+            return False
+        with self._state_lock:
+            frames = self._frames
+        if frames > self._frames_at_failure:
+            log.warning("échec de connexion ignoré : %d trame(s) décodée(s) depuis FAILED",
+                        frames - self._frames_at_failure)
+            return False
+        self._fail(f"connexion WebRTC en échec (aucune trame décodée pendant "
+                   f"{FAILURE_CONFIRM_S:g} s)")
+        return False
 
     def _on_ice_connection_state(self, webrtc: Gst.Element, *args) -> None:
         etat = webrtc.get_property("ice-connection-state")

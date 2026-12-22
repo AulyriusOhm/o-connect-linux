@@ -71,7 +71,46 @@ def publish_identity(identity: Identity) -> None:
                     exc)
 
 
+_GUPNP_NOISE = ("Error creating GUPnP context", "Failed to find IP of interface")
+_GLIB_LEVEL_NAMES = {4: "ERROR", 8: "CRITICAL", 16: "WARNING", 32: "MESSAGE",
+                     64: "INFO", 128: "DEBUG"}
+
+
+def _glib_log_filter(domain, level, message, _user_data=None):
+    text = message or ""
+    if any(pat in text for pat in _GUPNP_NOISE):
+        return
+    prefix = f"{domain}-" if domain else ""
+    name = _GLIB_LEVEL_NAMES.get(int(level), "LOG")
+    try:
+        sys.stderr.write(f"{prefix}{name}: {text}\n")
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def silence_gupnp_noise() -> None:
+    """Filtre le bruit `GUPnP / libnice` (m17).
+
+    libnice crée un contexte GUPnP sur chaque interface locale (dont le TUN
+    `pc_principal` en /32) et logue « Error creating GUPnP context: Failed to
+    find IP of interface … » une dizaine de fois par session. On garde toutes
+    les autres messages GLib.
+    """
+    try:
+        from gi.repository import GLib
+    except Exception:  # noqa: BLE001
+        return
+    for domain in (None, "GUPnP", "libgupnp", "GSSDP", "libnice"):
+        try:
+            GLib.log_set_handler(domain, GLib.LogLevelFlags.LEVEL_MASK,
+                                 _glib_log_filter, None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def setup_logging(level: Optional[str] = None) -> None:
+    silence_gupnp_noise()
     logging.basicConfig(
         level=getattr(logging, (level or config.LOG_LEVEL).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -101,6 +140,8 @@ async def serve(argv=None) -> None:
     server = SignalingServer(factory=config.make_media_session, cfg=cfg,
                              identity=identity, events=events, log=LOG.info,
                              on_restart=lambda params: synergy_trigger.notify_start_mirror(
+                                 params, log=LOG.info),
+                             on_cast_end=lambda params: synergy_trigger.notify_stop_mirror(
                                  params, log=LOG.info))
     http = UnixHttpServer(config.IPC_SOCKET, CastRoutes(server, log=LOG.info),
                           log=LOG.info)

@@ -73,6 +73,11 @@ EXIT_MS="${HARNESS_EXIT_MS:-0}"
 LOOP="${OC_LAN_LOOP:-1}"
 ANNOUNCE_INTERVAL="${OC_LAN_ANNOUNCE_INTERVAL:-10}"
 
+# Profils OAF/Capex annoncés au téléphone 17.x (sans eux : « CAPEX-RESPONSE (0 service) »
+# et aucun service découvert). Surchargeable par DSP_CAPEX_PROFILES (env ou ~/.config/oconnect/env).
+OC_CAPEX_PROFILES_DEFAULT='[{"app":"com.oplus.pc","friendly":"0689A6EC3591BB5BFA21CD4B7FF8106E","agents":[{"agent_id":4097,"profile_id":"app:fileservice","version":256,"role":4,"timeout":10},{"agent_id":4098,"profile_id":"app:fileservice","version":256,"role":5,"timeout":10},{"agent_id":4099,"profile_id":"app:clipboardservice","version":256,"role":4,"timeout":10},{"agent_id":4100,"profile_id":"app:clipboardservice","version":256,"role":5,"timeout":10},{"agent_id":4101,"profile_id":"app:clipboardfileservice","version":256,"role":4,"timeout":10},{"agent_id":4102,"profile_id":"app:clipboardfileservice","version":256,"role":5,"timeout":10},{"agent_id":4103,"profile_id":"app:inputservice","version":256,"role":4,"timeout":10},{"agent_id":4104,"profile_id":"com.oplus.pantaconnect.globaldevice.discovery","version":256,"role":4,"timeout":10}]}]'
+export DSP_CAPEX_PROFILES="${DSP_CAPEX_PROFILES:-$OC_CAPEX_PROFILES_DEFAULT}"
+
 # --- env LAN hérité par dsp-service, cast-service et l'UI -------------------
 export DSP_LOCAL_IP="$HOST_IP"
 export DSP_HOST="0.0.0.0"
@@ -96,7 +101,22 @@ export RC_HISTORY_PATH="${RC_HISTORY_PATH:-$HOME/.local/state/oplus-connect/rc-h
 export RC_FILE_QUEUE_PATH="${RC_FILE_QUEUE_PATH:-$HOME/.local/state/oplus-connect/rc-file-queue.json}"
 export CAST_OWNER_LOCK="${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}"
 IDENTITY_JSON="${CAST_IDENTITY_PUBLISH:-/tmp/oplus-cast-identity.json}"
-export DISPLAY="${DISPLAY:-:0}"
+# DISPLAY : ne pas forcer :0 sur une session Wayland sans X11/XWayland (m12).
+if [ -z "${DISPLAY:-}" ]; then
+  for _oc_x in 0 1 2 3; do
+    if [ -S "/tmp/.X11-unix/X$_oc_x" ]; then
+      export DISPLAY=":$_oc_x"
+      break
+    fi
+  done
+  unset _oc_x
+fi
+if [ -z "${DISPLAY:-}" ] && [ "${XDG_SESSION_TYPE:-}" != "wayland" ]; then
+  export DISPLAY=":0"
+fi
+if [ -z "${DISPLAY:-}" ]; then
+  printf '[run-lan] AVERTISSEMENT : aucun DISPLAY ni socket X11 (session Wayland ?) — UI Electron possiblement invisible\n' >&2
+fi
 # GStreamer GL : fenêtre X11 réelle pour glimagesink (sinon backend Wayland/EGL invisible pour xwininfo)
 export GST_GL_WINDOW="${GST_GL_WINDOW:-x11}"
 # Miroir 14.x embarqué dans un conteneur X11 sans décoration calé sur l'app « O+ Connect »
@@ -126,14 +146,35 @@ stop_pidfile() {
 }
 
 kill_scoped_electrons() {
-  local pid cwd cmdline
+  local pid cwd cmdline pids="" i
   for pid in $(pgrep -f "[n]ode_modules/electron/dist/electron|[e]lectron/electron" 2>/dev/null); do
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
     cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
     case "$cmdline" in
-      *"$ROOT/harness/app"*) kill -9 "$pid" 2>/dev/null ;;
-      *) [ "$cwd" = "$ROOT" ] && kill -9 "$pid" 2>/dev/null ;;
+      *"$ROOT/harness/app"*) pids="$pids $pid" ;;
+      *) [ "$cwd" = "$ROOT" ] && pids="$pids $pid" ;;
     esac
+  done
+  [ -n "$pids" ] || return 0
+  # SIGTERM d'abord (l'application quitte proprement et tue ses enfants), SIGKILL ensuite (m11).
+  for pid in $pids; do kill -TERM "$pid" 2>/dev/null; done
+  for i in $(seq 1 20); do
+    local alive=0
+    for pid in $pids; do pid_alive "$pid" && alive=1; done
+    [ "$alive" = 0 ] && break
+    sleep 0.1
+  done
+  for pid in $pids; do pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null; done
+  kill_orphan_keepalives
+}
+
+kill_orphan_keepalives() {  # /bin/sleep 2147483647 orphelins (parent pid 1) lancés par le harnais
+  local pid ppid cwd
+  for pid in $(pgrep -f '^/bin/sleep 2147483647$' 2>/dev/null); do
+    ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null)
+    [ "$ppid" = 1 ] || continue
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+    case "$cwd" in "$ROOT"|"$ROOT"/*) kill -KILL "$pid" 2>/dev/null ;; esac
   done
 }
 
@@ -161,6 +202,13 @@ stop_all() {
   stop_pidfile "$LOG_DIR/auto-accept.pid"
   kill_worktree_services
   rm -f "$LOG_DIR/run-lan.pid" "$QUIT_MARKER"
+}
+
+stop_all_if_owner() {  # le trap EXIT/TERM n'agit que si ce processus possède run-lan.pid
+  local owner
+  owner=$(cat "$LOG_DIR/run-lan.pid" 2>/dev/null || true)
+  [ "$owner" = "$$" ] || return 0
+  stop_all
 }
 
 wait_file() {  # wait_file <chemin> <secondes>
@@ -306,6 +354,7 @@ if [ "$MODE" = stop ]; then
     if [ -n "$pid" ] && [ "$pid" != "$$" ] && pid_alive "$pid"; then
       kill -TERM "$pid" 2>/dev/null
       for i in $(seq 1 50); do pid_alive "$pid" || break; sleep 0.1; done
+      pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null
     fi
   fi
   stop_all
@@ -323,23 +372,43 @@ if [ "$MODE" = daemon ]; then
     say "déjà en cours (pid $(cat "$LOG_DIR/run-lan.pid")) — ./scripts/run-lan.sh --stop d'abord"
     exit 1
   fi
+  rm -f "$LOG_DIR/run-lan.pid"
   : >> "$LOG_DIR/run-lan.log"
   setsid bash "$0" < /dev/null >> "$LOG_DIR/run-lan.log" 2>&1 &
-  sleep 3
-  if [ -f "$LOG_DIR/run-lan.pid" ] && pid_alive "$(cat "$LOG_DIR/run-lan.pid" 2>/dev/null)"; then
-    say "pile lancée en arrière-plan (pid $(cat "$LOG_DIR/run-lan.pid"), logs $LOG_DIR/)"
-    exit 0
-  fi
+  child=$!
+  for _ in $(seq 1 300); do
+    if [ -f "$LOG_DIR/run-lan.pid" ]; then
+      pid=$(cat "$LOG_DIR/run-lan.pid" 2>/dev/null || true)
+      if [ -n "$pid" ] && pid_alive "$pid"; then
+        say "pile lancée en arrière-plan (pid $pid, logs $LOG_DIR/)"
+        exit 0
+      fi
+    fi
+    pid_alive "$child" || break
+    sleep 0.1
+  done
   say "ÉCHEC du lancement en arrière-plan, voir $LOG_DIR/run-lan.log"
   tail -n 15 "$LOG_DIR/run-lan.log"
   exit 1
 fi
 
+rotate_logs() {  # au-delà de OC_LAN_LOG_MAX_MB (défaut 20) : une seule archive (.1)
+  local max_mb="${OC_LAN_LOG_MAX_MB:-20}" f
+  case "$max_mb" in ''|*[!0-9]*) max_mb=20 ;; esac
+  for f in harness.log harness-internal.log cast-service.log dsp-service.log rc-service.log auto-accept.log; do
+    [ -f "$LOG_DIR/$f" ] || continue
+    if [ "$(stat -c %s "$LOG_DIR/$f" 2>/dev/null || echo 0)" -gt $((max_mb * 1048576)) ]; then
+      mv -f "$LOG_DIR/$f" "$LOG_DIR/$f.1" && say "journal $f > ${max_mb} Mo : archivé en $f.1"
+    fi
+  done
+}
+
 # ---------------------------------------------------------------- démarrage
 stop_all
+rotate_logs
 echo $$ > "$LOG_DIR/run-lan.pid"
-trap 'say "signal reçu, arrêt groupé"; stop_all; exit 0' INT TERM
-trap 'stop_all' EXIT
+trap 'say "signal reçu, arrêt groupé"; stop_all_if_owner; exit 0' INT TERM
+trap 'stop_all_if_owner' EXIT
 
 for argv in "$ROOT/harness/app/resources/app/harness-main.js" \
             "$ROOT/harness/app/app_process/cast_service/phoneCast.exe" \
@@ -422,7 +491,7 @@ if ! wait_file "$DSP_EVENT_SOCKET" 20 || ! wait_file "$DSP_IPC_SOCKET" 20; then
   tail -n 30 "$LOG_DIR/dsp-service.log" >&2
   exit 1
 fi
-for p in 10150 10152 46888 47888 48888; do
+for p in 10150 10152 46888 47888 48888 8080; do
   if wait_tcp "$p" 15; then
     say "dsp-service : port $p en écoute ($(ss -tln | grep -E "[:.]$p[[:space:]]" | awk '{print $4}' | paste -sd, -))"
   else
@@ -431,6 +500,9 @@ for p in 10150 10152 46888 47888 48888; do
     exit 1
   fi
 done
+if ! wait_tcp 8080 15; then
+  say "AVERTISSEMENT : port 8080 (canal B wss Synergy) fermé — transferts de fichiers et key_events du canal B indisponibles"
+fi
 if wait_log "$LOG_DIR/dsp-service.log" "SDP ANNOUNCE envoyé à $PHONE_IP:10150" 15; then
   say "ANNOUNCE SDP parti vers $PHONE_IP:10150 (toutes les ${ANNOUNCE_INTERVAL}s)"
 else

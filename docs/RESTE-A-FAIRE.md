@@ -1,0 +1,117 @@
+# Reste à faire — état au 22/12/2026 (soir)
+
+Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = téléphone).
+
+## 1. Validé (pour mémoire)
+
+- [x] EPI v10 / Capex : découverte, `AF ServiceConnection` accepté, canal ICDF établi
+- [x] PTC `BLOCK-ACK` (frameType 1) : le téléphone passe `WAITING_FOR_BLOCK_ACK` → `IDLE`
+- [x] Presse-papiers texte **tél → PC** et **PC → tél** (databus `Oplus_MacConnect` +
+  `clipboard_state_first_time` / `clipboard_state_active` publiés sur `IcdfStatus Init`)
+- [x] Connexion LAN 17.x de bout en bout (WLAN/SCP)
+- [x] `engine.selftest` 305/305 après les correctifs
+
+## 2. Déploiement / robustesse
+
+- [x] **`DSP_CAPEX_PROFILES` par défaut dans le lanceur et le paquet** :
+  `scripts/run-lan.sh` exporte `OC_CAPEX_PROFILES_DEFAULT` si la variable est absente
+  (8 agents OAF : fileservice, clipboardservice, clipboardfileservice, inputservice,
+  discovery) et `packaging/env` est installé en `/etc/oconnect/env`
+  (conffile DEB / `%config(noreplace)` RPM). Plus besoin de `/tmp/oc_env.sh`.
+- [x] **Correctifs reportés sous `/opt/oconnect`** (patch temporaire) : scripts, src,
+  harness + shims, bin/oconnect-update, `/etc/oconnect/env`,
+  `tools/oc_gst_bootstrap.sh` (désormais livré par le paquet) et
+  `harness/app/cast-service/output/` (m13). `scripts/oc_gst_env.sh` retombe sur
+  GStreamer système si le bootstrap est absent. Pile relancée avec les correctifs
+  (0 traceback, 7236/8080 en écoute, sockets recréées).
+- [x] **RPM reconstruit** : base 16.0.33 restaurée (`official/asar` reconstruit depuis
+  l'app 16.0.33 de `/opt` par inversion des patches — `verify.js` OK ; base 17.100.10
+  conservée dans `official/asar-17.100.10` ; `harness/app` 16.0.33). Bug du chemin
+  avec espace corrigé dans le spec (`cp -a "%{oc_root}/."`).
+  `bash packaging/build.sh --no-deb` → `dist/oconnect-16.0.33-1.x86_64.rpm`.
+  DEB non reconstruit : `dpkg-deb` absent de cette machine (build `--no-deb`).
+- [x] **Commiter** : fichiers modifiés (`src/**`, `scripts/**`, `packaging/**`,
+  `harness/**`) + `docs/REVISION-BOGUES.md`, `docs/ghidra-17/`, ce fichier.
+- [x] **Cas « base téléphone vierge »** : `clipboard_state_first_time` et
+  `clipboard_state_active` sont publiés dès la connexion (`_on_session_ready`), à
+  l'abonnement databus du téléphone (`on_topic_sync`) et sur `IcdfStatus Init`
+  (`DspEngine._publish_clipboard_state`). Selftest engine +2 (305/305).
+  → reste une revalidation sur téléphone réel avec DB vierge.
+- [ ] **Test multi-device** (autre téléphone / autre IP) : non fait (matériel).
+
+## 3. Fonctionnalités 17.x non implémentées
+
+- [ ] **Fichiers tél → PC / PC → tél** : transport **ICDF gRPC** (canal OAF 104 :
+  en-tête session / chiffrement / décompression / HTTP/2) + provider `FileService`
+  (readFile/writeFile) et `ClipboardFileService` (presse-papiers fichiers). Toujours
+  bloqué : le 17.x n'émet pas de `1004` canal B (transfert via ICDF). Voir
+  `docs/FILE-TRANSFER.md`, `docs/livrables-2026-12-18/icdf_proto.md`.
+- [x] **Explorateur de fichiers de l'UI** : `sendMsg` du shim n'est plus un no-op
+  (`file.root`, `file.path.list`/`file.select.path`, `file.category.query`,
+  `file.recently.list`, `app.permissions`, `init.capability.sync`, `file.list.search`
+  → réponse `onMsg` au format CrossFile attendu par le main 16.0.33). Il expose
+  l'arborescence locale du PC (`$HOME` par défaut, `NEON_BRIDGE_CROSSFILE_ROOT`),
+  pas les fichiers du téléphone (ICDF requis). 8 vérifications shim (226/226).
+  → rendu dans l'UI réelle à confirmer.
+- [ ] `file_transfer` via canal B `wss://<PC>:8080` (le 17.x ne l'ouvre pas :
+  découverte ONet/OAF/TLS) — ou basculer sur ICDF.
+- [ ] **`oshareDownload` (1004)** : plus d'échec immédiat — le shim attend un `1004`
+  entrant (résolution `TASK_SUCCESS`), annulable (`oshareCancelTask`) ou timeout typé
+  (`TASK_FAILED`). Aucun flux 1004 réel tant qu'ICDF n'est pas implémenté.
+- [ ] **Miroir / cast** : revalider en réel le C2 (« échec WebRTC » pendant que la
+  vidéo circule + reprise) et C2.2 (chaîne d'erreur instrumentée, à reproduire) ;
+  M7 (cert wss) et C1 (`/stop_all_cast`) corrigés à retester avec l'UI.
+- [ ] **KMS / clavier** : revalider frappe PC → tél, relâchement du clavier à l'arrêt
+  du cast, ré-armement plafonné (backoff).
+- [ ] **Batterie** : valider en réel le correctif `DataSyncMessage` 15001 (batterie à jour).
+- [ ] `incallui_info` 17.x (dépend du canal B), notifications `SYNERGY_NOTIFICATION_ADD`
+  (aucun service 17.x ne l'émet), `VerificationCode` à vérifier sur flux réel.
+
+## 4. Bogues mineurs (revue du 20/12, `docs/REVISION-BOGUES.md`)
+
+- [x] **m1** `uncaughtException` : journalise puis sortie propre (`app.exit(1)` + filet
+  `process.exit(1)` 200 ms), marqueur `ui-quit` écrit.
+- [x] **m2** `HARNESS_REAL_NATIVE=1` : charge le vrai `.node` sans repli shim ;
+  échec/absence → erreur explicite. Résolution `*.node` absent → shim JS
+  (`Module._resolveFilename`) pour les paquets sans addon Windows.
+- [x] **m3** `webRequest.onBeforeRequest` : chaînage des écouteurs (le blocage cloud
+  n'est plus écrasé par un enregistrement ultérieur de l'app).
+- [x] **m4** captures PNG : opt-in `OC_SHOTS=1` uniquement (plus de capture en
+  production).
+- [x] **m10** `run-lan.sh` : `--stop` avec `kill -KILL` après 5 s ; `--daemon` attend
+  le pidfile réel (plus de course sur 3 s) ; trap `EXIT`/`TERM` limité au
+  propriétaire du pidfile (l'ancien daemon ne tue plus la nouvelle pile).
+- [x] **m11** `kill_scoped_electrons` : `SIGTERM` puis `SIGKILL` + nettoyage des
+  keepalives orphelins `/bin/sleep 2147483647` ; keepalive harnais = boucle `sh`
+  qui s'arrête avec Electron ; `phoneCast.exe` (shim) idem.
+- [x] **m12** `DISPLAY` : plus de `:0` forcé sur session Wayland ; socket X11
+  existante détectée, sinon avertissement si aucun DISPLAY.
+- [x] **m13** dossier `harness/app/cast-service/output` créé (paquet, reset.sh,
+  best-effort au démarrage du harnais).
+- [x] **m15** `blockedRequest` : émet `'error'` (si écouteur) et respecte
+  `opts.signal` / `abort()` / `destroy()`.
+- [x] **m16** `uiCleanupInPage` : debounce 250 ms (au lieu de 80 ms), intervalle 5 s
+  (au lieu de 1,2 s), pause si fenêtre cachée (`document.hidden`).
+- [x] **m17** bruit `GUPnP / libnice` : filtre GLib dans cast-service
+  (`silence_gupnp_noise`) qui retire les messages « Error creating GUPnP context /
+  Failed to find IP of interface » et relaie les autres.
+- [x] **M6 auto-accept** : décision = comportement conservé par défaut (nécessaire
+  au flux 17.x `onConnectRequested`) mais plus silencieux : notification
+  `notify-send` (+ journal nom/adresse) à chaque acceptation ; désactivable par
+  `OC_LAN_AUTO_ACCEPT=0`, notification par `OC_AUTO_ACCEPT_NOTIFY=0`.
+
+## 5. Hygiène / vérifications
+
+- [x] Selftests rejoués (22/12) : engine 305/305, dsp 156/156, filetransfer 96/96,
+  rc 68/68, odmf 118/118, cast ipc 54/54, media OK, e2e 58/58, trigger 35/35,
+  update 297/297, shim 226/226, ui-cleanup 22/22, `verify.js` OK.
+  `lifecycle-selftest.sh` non exécutable ici (`wmctrl` absent).
+- [x] Selftest presse-papiers ajouté : publication `clipboard_state_first_time` /
+  `clipboard_state_active` dès la connexion (sans `IcdfStatus Init`) puis
+  republication sur `IcdfStatus Init` (`engine/selftest.py`, +2).
+- [x] `/tmp` nettoyé : `oaf_clip_test*`, `oaf_auto*`, `ui_link*.xml`, `pcclip.txt`,
+  `linker.apk`, `AF17.apk`, `OPSynergy17.apk`, `apk_scan/`, `af17_jadx/`,
+  `opsyn_jadx/`, `main_connect4.log`, `oc_env.sh`, sockets/identités morts,
+  dossiers `dsp-engine-selftest-*`.
+- [ ] Remettre le presse-papiers du téléphone/PC en état (textes de test laissés dans Keep) :
+  non fait (téléphone non sollicité).

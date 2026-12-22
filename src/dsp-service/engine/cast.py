@@ -63,6 +63,7 @@ class CastState:
         self.record_authorized_reply = False
         self.cast_sent = False
         self.cast_task: Optional[asyncio.Task] = None
+        self.cast_active = False
         self.last_error: Optional[str] = None
 
 

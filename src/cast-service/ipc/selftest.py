@@ -387,6 +387,10 @@ def check_helpers() -> None:
         b"{\"a\":1}").decode().replace("=", "")) == {"a": 1},
         "padding base64 absent -> complété")
     check(decode_params("") == {}, "params vide -> {}")
+    check(decode_params("IiI=") == {},
+          "UI 16.0.33 /stop_all_cast : base64(\"\") -> {} (pas de 400)")
+    check(decode_params(base64.b64encode(b"[1]").decode()) == {},
+          "JSON non objet -> {}")
     check(decode_params(base64.b64encode(
         b"%7B%22a%22%3A1%7D").decode()) == {"a": 1},
         "scope=5 : base64(encodeURIComponent(JSON)) accepté")

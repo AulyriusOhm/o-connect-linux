@@ -94,7 +94,7 @@ $ source scripts/oc_gst_env.sh && python3 src/cast-service/odmf/selftest.py   # 
 $ source scripts/oc_gst_env.sh && python3 src/cast-service/ipc/selftest.py    # castipc
 $ bash tools/phone-usb/selftest.sh            # outils téléphone (adb/uiautomator)
 
-$ python3 scripts/selftest-update.py          # gestionnaire de mises à jour (289 vérifications)
+$ python3 scripts/selftest-update.py          # gestionnaire de mises à jour (297 vérifications)
 $ bash packaging/build.sh                     # construit dist/*.deb et dist/*.rpm
 $ bash packaging/selftest.sh                  # vérifie la structure des paquets
 ```

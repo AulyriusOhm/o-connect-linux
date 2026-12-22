@@ -129,6 +129,27 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
+def _parse_json(raw):
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
 def _filehttp_public_ip(local_ip: str, override: str) -> str:
     text = (override or "").strip()
     if text:
@@ -139,6 +160,39 @@ def _filehttp_public_ip(local_ip: str, override: str) -> str:
     return "127.0.0.1"
 
 
+_PREFIX_CACHE: dict[str, int] = {}
+
+
+def _local_prefix_len(local_ip: str) -> int:
+    """Longueur de préfixe réelle de l'interface portant `local_ip` (`ip -j addr`).
+
+    Repli /24 (IPv4) ou /64 (IPv6) si iproute2 est absent ou l'IP introuvable.
+    """
+    ip = (local_ip or "").strip()
+    if ip in _PREFIX_CACHE:
+        return _PREFIX_CACHE[ip]
+    prefix: Optional[int] = None
+    try:
+        out = subprocess.run(["ip", "-j", "addr"], capture_output=True, text=True,
+                             timeout=2, check=False).stdout
+        for interface in json.loads(out or "[]"):
+            for info in interface.get("addr_info") or []:
+                if info.get("local") == ip and info.get("prefixlen") is not None:
+                    prefix = int(info["prefixlen"])
+                    break
+            if prefix is not None:
+                break
+    except (OSError, ValueError, subprocess.SubprocessError):
+        prefix = None
+    if prefix is None:
+        try:
+            prefix = 24 if ipaddress.ip_address(ip).version == 4 else 64
+        except ValueError:
+            prefix = 24
+    _PREFIX_CACHE[ip] = prefix
+    return prefix
+
+
 def _same_local_subnet(ip: str, local_ip: str) -> bool:
     try:
         target = ipaddress.ip_address((ip or "").strip())
@@ -147,7 +201,7 @@ def _same_local_subnet(ip: str, local_ip: str) -> bool:
         return False
     if target.version != local.version:
         return False
-    prefix = 24 if target.version == 4 else 64
+    prefix = _local_prefix_len(str(local))
     try:
         return target in ipaddress.ip_network(f"{local}/{prefix}", strict=False)
     except ValueError:
@@ -220,6 +274,7 @@ class DspEngine:
         self._kms_tasks: set[asyncio.Task] = set()
         self._kms_rearm: Optional[asyncio.Task] = None
         self._kms_rearm_tries = 0
+        self._kms_rearm_max = _env_int("DSP_KMS_REARM_MAX", 5)
         self._mirror_input = None
         self._mirror_queue: Optional[asyncio.Queue] = None
         self._mirror_worker: Optional[asyncio.Task] = None
@@ -285,6 +340,7 @@ class DspEngine:
             on_kms_trigger=self._on_kms_sub_retrigger,
             on_session_closed=self._on_session_closed,
             on_session_ready=self._on_session_ready,
+            on_topic_sync=self._on_phone_topic_sync,
             on_peer=self._on_peer)
         self._wss = synergy.synergy_from_env(
             log=lambda text: self.log(f"[wss] {text}"), host=self.host,
@@ -328,14 +384,23 @@ class DspEngine:
     async def start(self) -> None:
         if self._started:
             return
-        scp_port = await self._scp.start(self.host, self._scp_port)
-        self._sdp.csp_port = scp_port
-        sdp_port = await self._sdp.start(self.host, self._sdp_port)
-        epi_ports = await self._epi.start(self.host, self._epi_ports)
-        wss_port = await self._wss.start()
-        file_http_port = (await self._filehttp.start()
-                          if self._filehttp_enabled else None)
-        kms_ports = await self._kms.start()
+        try:
+            scp_port = await self._scp.start(self.host, self._scp_port)
+            self._sdp.csp_port = scp_port
+            sdp_port = await self._sdp.start(self.host, self._sdp_port)
+            epi_ports = await self._epi.start(self.host, self._epi_ports)
+            wss_port = await self._wss.start()
+            file_http_port = (await self._filehttp.start()
+                              if self._filehttp_enabled else None)
+            kms_ports = await self._kms.start()
+        except Exception:
+            # Un port déjà pris (8080, 10152…) ne doit pas laisser SCP/SDP/EPI liés
+            # avec _started=False : on défait tout avant de remonter l'échec.
+            try:
+                await self.stop()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"démarrage : défaite partielle impossible : {exc!r}")
+            raise
         self.ports = {"sdp": sdp_port, "scp": scp_port, "epi": epi_ports,
                       "wss": wss_port, "kms": kms_ports.get("cast"),
                       "kms_pointer": kms_ports.get("pointer"),
@@ -457,7 +522,10 @@ class DspEngine:
                 pass
             else:
                 queue.task_done()
-            queue.put_nowait(event)
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
 
     async def _mirror_event_worker(self) -> None:
         queue = self._mirror_queue
@@ -501,9 +569,14 @@ class DspEngine:
                 shift = (bool(event.get("shift"))
                          and any("A" <= char <= "Z" for char in text))
                 if self._mirror_mods:
+                    if not self._kms.connected("cast"):
+                        await self.kms_input_text(text, mode="commit")
+                        return
                     try:
                         codes = kms.text_vk(text)
-                    except kms.KmsDialectError:
+                    except kms.KmsDialectError as exc:
+                        self.log(f"[mirror-input] texte ignoré (modificateur maintenu, "
+                                 f"sans touche VK) : {exc!r}")
                         return
                     if shift:
                         await self.kms_key("shift", pressed=True)
@@ -523,7 +596,7 @@ class DspEngine:
                 if shift:
                     await self.kms_key("shift", pressed=True)
                 try:
-                    await self.kms_input_text(text, mode="keys")
+                    await self.kms_input_text(text, mode="auto")
                 finally:
                     if shift:
                         await self.kms_key("shift", pressed=False)
@@ -869,7 +942,12 @@ class DspEngine:
                 await asyncio.sleep(0.05)
                 payload = self._consume_synergy_trigger()
                 if payload is not None:
+                    event = str(payload.get("event") or "start_mirror")
                     params = payload.get("params") or {}
+                    if event == "stop_mirror":
+                        self.log("[kms] trigger /stop_mirror reçu de cast-service")
+                        self._on_cast_stop(params)
+                        continue
                     self.log("[wss] trigger /start_mirror reçu de cast-service "
                              f"{params}")
                     sent = self.start_mirror_from_pc(params)
@@ -978,7 +1056,7 @@ class DspEngine:
             self.log("SDP 17.x : ANNOUNCE TCP non sollicité ignoré")
             return
         port = self._announce_port()
-        interval = float(os.environ.get("DSP_ANNOUNCE_INTERVAL", "20"))
+        interval = _env_float("DSP_ANNOUNCE_INTERVAL", 20.0)
         try:
             while True:
                 for target in targets:
@@ -1129,7 +1207,7 @@ class DspEngine:
             "device_type": self.phone_device_type,
             "device_address": ip,
             "is_same_account": os.environ.get("DSP_SAME_ACCOUNT", "0") != "0",
-            "connect_type": int(os.environ.get("DSP_CONNECT_TYPE", "8")),
+            "connect_type": _env_int("DSP_CONNECT_TYPE", 8),
             "lan_ip": ip,
         }
         self._pending_connections[session] = {"session": session, "data": data}
@@ -1213,8 +1291,7 @@ class DspEngine:
             "device_type": int(device.get("deviceType") or self.phone_device_type),
             "device_address": address,
             "is_same_account": bool(device.get("isSameAccount", False)),
-            "connect_type": int(device.get("connect_type") or
-                                os.environ.get("DSP_CONNECT_TYPE", "8")),
+            "connect_type": int(device.get("connect_type") or _env_int("DSP_CONNECT_TYPE", 8)),
             "lan_ip": str(device.get("lan_ip") or address),
         }
 
@@ -1265,6 +1342,9 @@ class DspEngine:
                 self._emit("peer_info", self._copy_device(offline))
                 self._emit("agent_lost", {"deviceId": did})
                 closed = max(closed, 1)
+        if not any(not other.closed for other in self._epi.sessions):
+            self._cancel_kms_rearm()
+            self._kms.close_links()
         self.log(f"disconnect device={target or 'tous'} : {closed} session(s)/device(s)")
         return closed
 
@@ -1336,6 +1416,7 @@ class DspEngine:
     def _touch_device(self, ip: Optional[str], *, device_id: Optional[str] = None,
                       name: Optional[str] = None, model: Optional[str] = None,
                       resolution: Optional[str] = None,
+                      battery: Optional[dict] = None,
                       connected: Optional[bool] = None,
                       announce: bool = True) -> Optional[dict]:
         did = (device_id or "").strip().upper()
@@ -1386,6 +1467,8 @@ class DspEngine:
             existing["abilityInfo"]["PhoneModel"] = model
         if resolution:
             existing["abilityInfo"]["Resolution"] = resolution
+        if battery is not None:
+            existing["batteryInfo"] = dict(battery)
         if connected is not None:
             existing["connected"] = bool(connected)
         existing["online"] = True
@@ -1534,6 +1617,13 @@ class DspEngine:
         self._emit("databus", {"topic": topic, "msg": msg_text, "device_id": did})
         key = payload.get("key") if isinstance(payload, dict) else None
         value = payload.get("value") if isinstance(payload, dict) else None
+        if key == "IcdfStatus" and value == "Init":
+            self._publish_clipboard_state(session, did, "IcdfStatus Init reçu")
+        if did and key == "batteryInfo":
+            parsed_battery = _parse_json(value)
+            if isinstance(parsed_battery, dict):
+                self._touch_device(session.peer_ip, device_id=did,
+                                   connected=True, battery=parsed_battery)
         try:
             trigger = cast_mod.handle_phone_message(
                 session, topic, key, value, log=session.log,
@@ -1576,7 +1666,7 @@ class DspEngine:
         if not port:
             session.log("KMS : aucun port cast lié, input_service non publié")
             return
-        display_id = int(os.environ.get("DSP_KMS_DISPLAY_ID", "-1"))
+        display_id = _env_int("DSP_KMS_DISPLAY_ID", -1)
         try:
             if session.closed or not self._started:
                 return
@@ -1591,6 +1681,9 @@ class DspEngine:
                                "pointer_port": pointer_port,
                                "device_id": (session.device_id or "").upper(),
                                "display_id": display_id})
+            if (not self._kms.connected("cast")
+                    and session.cast.cast_active):
+                self._schedule_kms_rearm(2.0)
         except (OSError, kms.KmsCryptoError) as exc:
             session.log(f"KMS armement échoué : {exc!r}")
 
@@ -1599,7 +1692,7 @@ class DspEngine:
         port = self._kms.port
         if not port:
             return False
-        display_id = int(os.environ.get("DSP_KMS_DISPLAY_ID", "-1"))
+        display_id = _env_int("DSP_KMS_DISPLAY_ID", -1)
         random_pwd = ""
         test_data = ""
         if getattr(self._kms.codec, "validated", False):
@@ -1615,13 +1708,53 @@ class DspEngine:
     def _on_kms_event(self, event: str, body: dict) -> None:
         name = body.get("event") if isinstance(body, dict) else None
         if name == "disconnected" and body.get("channel") == "cast":
-            self._schedule_kms_rearm()
+            if self._any_cast_active():
+                self._schedule_kms_rearm()
         elif name == "connected" and body.get("channel") == "cast":
             self._kms_rearm_tries = 0
         self._emit(event, body)
 
+    def _any_cast_active(self) -> bool:
+        return any((not s.closed) and s.cast.cast_active
+                   for s in self._epi.sessions)
+
+    def _cancel_kms_rearm(self) -> None:
+        task, self._kms_rearm = self._kms_rearm, None
+        if task is not None and not task.done():
+            task.cancel()
+        self._kms_rearm_tries = 0
+
+    def _on_cast_stop(self, params: Optional[dict] = None) -> int:
+        """`/stop_mirror` (cast-service) : rend le clavier au téléphone.
+
+        Sans cast actif, le téléphone ne doit plus garder le mode ``input PC``
+        (`input_service` 61) ni le socket KMS : on ferme les liens et on
+        annule toute reprise en cours.
+        """
+        params = dict(params or {})
+        wanted = str(params.get("deviceId") or params.get("device_id")
+                     or "").upper()
+        stopped = 0
+        for session in list(self._epi.sessions):
+            if session.closed:
+                continue
+            did = (session.device_id or session.peer_id or "").upper()
+            if wanted and did != wanted and (session.peer_id or "").upper() != wanted:
+                continue
+            session.cast.cast_active = False
+            stopped += 1
+        self._cancel_kms_rearm()
+        closed = self._kms.close_links()
+        self.log(f"[kms] cast arrêté ({stopped} session(s)) : {closed} lien(s) "
+                 f"clavier/pointeur fermé(s), clavier rendu au téléphone")
+        return stopped
+
     def _schedule_kms_rearm(self, delay: float = 1.0) -> None:
         if not self._kms.enabled or not self._started:
+            return
+        if not self._any_cast_active():
+            return
+        if self._kms_rearm_tries >= self._kms_rearm_max:
             return
         if self._kms_rearm is not None and not self._kms_rearm.done():
             return
@@ -1633,7 +1766,8 @@ class DspEngine:
         if (not self._started or self._kms.connected("cast")
                 or not self._kms.port):
             return
-        sessions = [s for s in self._epi.sessions if not s.closed]
+        sessions = [s for s in self._epi.sessions
+                    if not s.closed and s.cast.cast_active]
         for session in sessions:
             try:
                 if self._send_kms_cast(session):
@@ -1641,7 +1775,7 @@ class DspEngine:
             except (OSError, kms.KmsCryptoError) as exc:
                 session.log(f"KMS ré-armement échoué : {exc!r}")
         if sessions and not self._kms.connected("cast"):
-            self._schedule_kms_rearm(min(10.0, delay * 2.0) if delay >= 5.0 else 5.0)
+            self._schedule_kms_rearm(min(10.0, max(1.0, delay * 2.0)))
 
     def _send_kms_pointer(self, session: epi.EpiSession) -> None:
         pointer_port = self._kms.pointer_port
@@ -1667,15 +1801,49 @@ class DspEngine:
 
     def _on_kms_sub_retrigger(self, session: epi.EpiSession, reason: str) -> None:
         """Abonnement `Oplus_KeyMouseLink` annoncé : ré-émettre `kms_ability_sync`
-        si le socket pointeur n'est pas connecté (l'armement peut précéder
+        si le socket pointeur n'est pas connecté, et `input_service` si le cast
+        est actif et le socket clavier absent (l'armement peut précéder
         l'abonnement du téléphone et être perdu)."""
-        if not self._kms.enabled or session.closed or self._kms.connected("pointer"):
+        if not self._kms.enabled or session.closed:
+            return
+        if not self._kms.connected("cast") and session.cast.cast_active:
+            session.log(f"KMS cast non connecté ({reason}) : renvoi input_service")
+            try:
+                self._send_kms_cast(session)
+            except (OSError, kms.KmsCryptoError) as exc:
+                session.log(f"KMS cast renvoi échoué : {exc!r}")
+        if self._kms.connected("pointer"):
             return
         session.log(f"KMS pointer non connecté ({reason}) : renvoi kms_ability_sync")
         try:
             self._send_kms_pointer(session)
         except (OSError, kms.KmsCryptoError) as exc:
             session.log(f"KMS pointer renvoi échoué : {exc!r}")
+
+    def _publish_clipboard_state(self, session: epi.EpiSession, did: str,
+                                 why: str) -> None:
+        """État presse-papiers PC sur `Oplus_MacConnect` (sens tél -> PC).
+
+        Sans `clipboard_state_first_time`/`clipboard_state_active`, le tél 17.x ne
+        publie jamais `clipboard_data`. Sur une base téléphone vierge, `IcdfStatus Init`
+        n'arrive qu'à la première copie : on publie donc aussi à la connexion et à
+        l'abonnement databus du téléphone.
+        """
+        session.log(f"{why} → état presse-papiers PC publié")
+        state = json.dumps({"crossdeviceClipboardVersion": "1000",
+                            "source": "windows", "state": 1},
+                           separators=(",", ":"))
+        for ck in ("clipboard_state_first_time", "clipboard_state_active"):
+            asyncio.ensure_future(self.publish(
+                "Oplus_MacConnect", {"key": ck, "value": state},
+                device_id=did or None))
+
+    def _on_phone_topic_sync(self, session: epi.EpiSession) -> None:
+        if session.clipboard_state_topic_sent:
+            return
+        session.clipboard_state_topic_sent = True
+        did = (session.device_id or session.peer_id or "").upper()
+        self._publish_clipboard_state(session, did, "abonnement databus tél")
 
     def _on_session_ready(self, session: epi.EpiSession) -> None:
         """Session TL/databus prête : `connect_callback` `onConnected` pour l'UI 16.0.33.
@@ -1691,7 +1859,7 @@ class DspEngine:
                                     connected=True) or {}
         device_type = self.phone_device_type
         is_same_account = os.environ.get("DSP_SAME_ACCOUNT", "0") != "0"
-        connect_type = int(os.environ.get("DSP_CONNECT_TYPE", "8"))
+        connect_type = _env_int("DSP_CONNECT_TYPE", 8)
         data = {
             "device_id": did,
             "device_name": session.device_name or device.get("deviceName") or "",
@@ -1718,7 +1886,7 @@ class DspEngine:
         session.connect_data = data
         self._emit("connect", {"event": "onConnected", "data": data})
         self._emit_switch_status(session)
-        self._schedule_kms_arm(session)
+        self._publish_clipboard_state(session, did, "connexion")
 
     def _emit_switch_status(self, session: epi.EpiSession) -> None:
         """Databus `switchStatus` sur `Oplus_MacConnect` (chemin `on_event("databus")`).
@@ -1749,6 +1917,10 @@ class DspEngine:
         if state.cast_task is not None and not state.cast_task.done():
             session.log(f"CAST déjà en cours ({why} ignoré)")
             return
+        if not state.cast_active:
+            state.cast_active = True
+            self._kms_rearm_tries = 0
+            self._schedule_kms_arm(session)
         state.cast_task = asyncio.ensure_future(self._run_cast(session, why))
 
     async def _run_cast(self, session: epi.EpiSession, why: str) -> None:
@@ -1773,6 +1945,10 @@ class DspEngine:
                     for other in self._epi.sessions)
         if alive:
             return
+        session.cast.cast_active = False
+        if not any(not other.closed for other in self._epi.sessions):
+            self._cancel_kms_rearm()
+            self._kms.close_links()
         device = self._devices.pop(did, None)
         if device is None:
             return

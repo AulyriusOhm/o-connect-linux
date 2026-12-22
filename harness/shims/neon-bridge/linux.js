@@ -1427,13 +1427,254 @@ function reSetAgent() {
   return true;
 }
 
-function sendMsg(payload) {
-  let api = '';
+const CROSSFILE_VIRTUAL_ROOT = '/storage/emulated/0';
+const CROSSFILE_KINDS = {
+  image: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'wbmp', 'heic', 'tif', 'tiff',
+    'ico', 'svg', 'svgz', 'dng', 'cr2', 'nef', 'arw', 'orf', 'raf', 'gltf', 'glb'],
+  video: ['mp4', 'mpg', 'mpe', 'mpeg', 'qt', 'mov', 'avi', 'm4v', 'wmv', 'webm', 'fiv',
+    '3gp', 'mkv', 'asf', 'flv', 'rmvb', 'rm', 'ts', 'vob', '3g2'],
+  audio: ['mp3', 'mpga', 'm4a', 'wav', 'amr', 'awb', 'wma', 'ogg', 'oga', 'aac',
+    'mka', 'flac', 'mid', 'midi', 'ape', 'mp2', 'dsf', 'opus'],
+  document: ['txt', 'html', 'htm', 'doc', 'docx', 'dotx', 'docm', 'wps', 'xls',
+    'xlsx', 'ppt', 'pptx', 'pdf', 'csv', 'md', 'rtf', 'odt', 'ods', 'json', 'xml',
+    'xdw', 'dwg', 'dxf', 'psd', 'ai', 'key', 'pages', 'numbers', 'epub', 'mobi'],
+  zipPackage: ['zip', 'ozip', 'rar', 'jar', '7z', 'gz', 'tgz', 'bz2', 'tar', 'xz'],
+  InstallPackage: ['apk', 'exe', 'dmg', 'msi', 'pkg'],
+};
+const CROSSFILE_EXT_KIND = (() => {
+  const map = new Map();
+  for (const [kind, exts] of Object.entries(CROSSFILE_KINDS)) {
+    for (const ext of exts) map.set(ext, kind);
+  }
+  return map;
+})();
+const CROSSFILE_CATEGORY_KIND = {
+  1: 'image',
+  4: 'video',
+  2: 'audio',
+  3: 'document',
+  32: 'zipPackage',
+  16: 'InstallPackage',
+};
+
+function crossFileRoot() {
+  const forced = process.env.NEON_BRIDGE_CROSSFILE_ROOT;
+  return forced && forced.trim() ? path.resolve(forced.trim()) : os.homedir();
+}
+
+function crossFileLocalPath(remotePath) {
+  const root = crossFileRoot();
+  let rel = String(remotePath == null ? '' : remotePath).trim();
+  if (rel === CROSSFILE_VIRTUAL_ROOT || !rel) rel = '';
+  else if (rel.startsWith(CROSSFILE_VIRTUAL_ROOT + '/')) rel = rel.slice(CROSSFILE_VIRTUAL_ROOT.length + 1);
+  else rel = rel.replace(/^\/+/, '');
+  const abs = path.resolve(root, rel);
+  if (abs !== root && !abs.startsWith(root + path.sep)) return root;
+  return abs;
+}
+
+function crossFileRemotePath(abs) {
+  const root = crossFileRoot();
+  const rel = path.relative(root, abs);
+  if (!rel) return CROSSFILE_VIRTUAL_ROOT;
+  return CROSSFILE_VIRTUAL_ROOT + '/' + rel.split(path.sep).join('/');
+}
+
+function crossFileEntry(abs, name, stat) {
+  const isDir = stat.isDirectory();
+  const ext = isDir ? '' : path.extname(name).replace(/^\./, '').toLowerCase();
+  const base = isDir ? name : (ext ? name.slice(0, -(ext.length + 1)) : name);
+  const remote = crossFileRemotePath(abs);
+  return {
+    fileId: remote,
+    fileName: base,
+    fileSize: isDir ? 0 : stat.size,
+    filePath: remote,
+    fileFormat: ext,
+    fileType: isDir ? 'files' : (CROSSFILE_EXT_KIND.get(ext) || 'unknown'),
+    dataModified: Math.round(stat.mtimeMs || 0),
+    uptStamp: Math.round(stat.mtimeMs || 0),
+    fileSource: '',
+  };
+}
+
+function crossFileListDir(absDir, pageNo, pageSize) {
+  const entries = [];
+  let names = [];
+  try { names = fs.readdirSync(absDir); } catch (_) { names = []; }
+  for (const name of names) {
+    if (!name || name.startsWith('.')) continue;
+    const abs = path.join(absDir, name);
+    let stat;
+    try { stat = fs.statSync(abs); } catch (_) { continue; }
+    if (!stat.isDirectory() && !stat.isFile()) continue;
+    entries.push(crossFileEntry(abs, name, stat));
+  }
+  entries.sort((a, b) => {
+    if (a.fileType === 'files' && b.fileType !== 'files') return -1;
+    if (a.fileType !== 'files' && b.fileType === 'files') return 1;
+    return a.fileName.localeCompare(b.fileName, undefined, { sensitivity: 'base' });
+  });
+  return crossFilePaginate(entries, pageNo, pageSize);
+}
+
+function crossFilePaginate(entries, pageNo, pageSize) {
+  const total = entries.length;
+  const no = Math.max(parseInt(pageNo, 10) || 1, 1);
+  const size = Math.max(parseInt(pageSize, 10) || 0, 0);
+  const slice = size > 0 ? entries.slice((no - 1) * size, no * size) : entries;
+  return { result: slice, total };
+}
+
+function crossFileScan() {
+  const root = crossFileRoot();
+  const out = [];
+  const MAX_DEPTH = 5;
+  const MAX_FILES = 20000;
+  const walk = (dir, depth) => {
+    if (depth > MAX_DEPTH || out.length >= MAX_FILES) return;
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (_) { return; }
+    for (const name of names) {
+      if (out.length >= MAX_FILES) return;
+      if (!name || name.startsWith('.')) continue;
+      const abs = path.join(dir, name);
+      let stat;
+      try { stat = fs.statSync(abs); } catch (_) { continue; }
+      if (stat.isDirectory()) walk(abs, depth + 1);
+      else if (stat.isFile()) out.push(crossFileEntry(abs, name, stat));
+    }
+  };
+  walk(root, 0);
+  return out;
+}
+
+function crossFileRootMenus() {
+  const menu = (id, name, index, icon, sort, extra) => Object.assign({
+    id, name, index, icon, sort, secondLevel: true, order: 9, state: true,
+  }, extra || {});
+  return [
+    {
+      groupName: '', key: 'top', collapse: true,
+      menus: [
+        menu(2048, 'Récents', 2048, 'label_2048', 0, { secondLevel: false, order: 9 }),
+        menu('sn', 'Stockage interne', 'sn', 'label_sn', 2, { secondLevel: false, order: 0 }),
+      ],
+    },
+    {
+      groupName: 'Type', key: 'center', collapse: true, icon: 'label_type',
+      menus: [
+        menu(1, 'Images', 1, 'label_1', 4),
+        menu(4, 'Vidéos', 4, 'label_4', 6),
+        menu(2, 'Audio', 2, 'label_2', 8),
+        menu(3, 'Documents', 3, 'label_3', 10),
+        menu(32, 'Archives', 32, 'label_32', 12),
+        menu(16, 'Paquets', 16, 'label_16', 14),
+      ],
+    },
+  ];
+}
+
+function crossFileReply(req, result, extra) {
+  return JSON.stringify(Object.assign({
+    api: req.api || '',
+    sessionId: req.sessionId || '',
+    deviceId: req.deviceId || '',
+    statusCode: 0,
+    statusDesc: 'SUCCESS',
+    result,
+  }, extra || {}));
+}
+
+function crossFileHandle(req) {
+  const api = String(req.api || '');
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const pageNo = body.pageNo;
+  const pageSize = body.pageSize;
+  if (api === 'file.root') {
+    return crossFileReply(req, { code: 200, msg: 'success', data: crossFileRootMenus() });
+  }
+  if (api === 'file.path.list' || api === 'file.select.path') {
+    const abs = crossFileLocalPath(body.filePath || CROSSFILE_VIRTUAL_ROOT);
+    const page = crossFileListDir(abs, pageNo, pageSize);
+    return crossFileReply(req, { code: 200, msg: 'success', data: page });
+  }
+  if (api === 'file.category.query' || api === 'album.set' || api === 'album.list') {
+    const categoryId = Number(body.categoryId || 0);
+    let entries = crossFileScan();
+    if (categoryId === 2048 || categoryId === 2049) {
+      entries.sort((a, b) => (b.dataModified || 0) - (a.dataModified || 0));
+    } else if (CROSSFILE_CATEGORY_KIND[categoryId]) {
+      const kind = CROSSFILE_CATEGORY_KIND[categoryId];
+      entries = entries.filter((e) => e.fileType === kind);
+    } else if (categoryId === 512) {
+      entries = [];
+    }
+    const page = crossFilePaginate(entries, pageNo, pageSize);
+    return crossFileReply(req, { code: 200, msg: 'success', data: page });
+  }
+  if (api === 'app.permissions') {
+    return crossFileReply(req, { code: 200, msg: 'success', result: 1 });
+  }
+  if (api === 'file.recently.list') {
+    return crossFileReply(req, { notify: 0, file: { filePath: '' }, source: null, flag: 0 });
+  }
+  if (api === 'init.capability.sync' || api === 'init.connected') {
+    return crossFileReply(req, { code: 200, msg: 'success', data: { fileMgrVersion: 2000, crossLinkState: 1 } });
+  }
+  if (api === 'file.list.search' || api === 'file.info.search' || api === 'file.monitor' ||
+      api === 'sync.file.state' || api === 'video.request' || api === 'push.cross.switch') {
+    return crossFileReply(req, { code: 200, msg: 'success', data: { result: [], total: 0, fileMgrVersion: 2000 } });
+  }
+  const page = { result: [], total: 0 };
+  return crossFileReply(req, { code: 404, msg: 'api CrossFile non prise en charge: ' + api, data: page });
+}
+
+function parseSendMsgArgs(args) {
+  let deviceId = '';
+  let raw = null;
+  if (args.length >= 2 && typeof args[1] === 'string') {
+    deviceId = args[0] == null ? '' : String(args[0]);
+    raw = args[1];
+  } else if (typeof args[0] === 'string') {
+    raw = args[0];
+  } else if (args[0] && typeof args[0] === 'object') {
+    return { deviceId: String(args[0].deviceId || ''), obj: args[0] };
+  }
+  let obj = null;
+  try { obj = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (_) { obj = null; }
+  if (obj && typeof obj === 'object' && !deviceId && obj.deviceId) deviceId = String(obj.deviceId);
+  return { deviceId, obj: obj && typeof obj === 'object' ? obj : null };
+}
+
+function sendMsg(...args) {
+  const { deviceId, obj } = parseSendMsgArgs(args);
+  const api = obj && obj.api ? String(obj.api) : '';
+  if (!obj || !api) {
+    safeLog('sendMsg sans api: ignoré');
+    return true;
+  }
+  const req = {
+    api,
+    header: obj.header && typeof obj.header === 'object' ? obj.header : {},
+    body: obj.body && typeof obj.body === 'object' ? obj.body : {},
+    sessionId: obj.sessionId == null ? '' : String(obj.sessionId),
+    deviceId: String(obj.deviceId || deviceId || ''),
+    traceId: obj.traceId == null ? '' : String(obj.traceId),
+  };
+  let reply;
   try {
-    const obj = typeof payload === 'string' ? JSON.parse(payload) : payload;
-    if (obj && typeof obj === 'object') api = String(obj.api || '');
-  } catch (_) {}
-  safeLog('sendMsg (transport agent T30 non implémenté): api=' + (api || '?'));
+    reply = crossFileHandle(req);
+  } catch (err) {
+    safeLog(`sendMsg ${api} erreur locale: ${(err && err.message) || err}`);
+    reply = crossFileReply(req, { code: 500, msg: String((err && err.message) || err), data: { result: [], total: 0 } });
+  }
+  safeLog(`sendMsg api=${api} device=${req.deviceId || '?'} session=${req.sessionId || '?'}`);
+  if (typeof agentCbs.onMsg === 'function') {
+    schedule(agentCbs.onMsg, reply);
+  } else {
+    safeLog(`sendMsg ${api}: aucun callback onMsg enregistré (réponse ignorée)`);
+  }
   return true;
 }
 
@@ -2011,6 +2252,7 @@ const oshare = {
   socketInit: false,
   receive: { progress: null, result: null },
   receiveSubscribed: false,
+  pendingDownloads: new Map(),
   hub: null,
 };
 
@@ -2032,12 +2274,14 @@ function onDspFileTransfer(raw) {
       const id = String((f && (f.fileName || f.fileId)) || body.sessionCode || '');
       if (typeof oshare.receive.progress === 'function') schedule(oshare.receive.progress, id, 100);
       if (typeof oshare.receive.result === 'function') schedule(oshare.receive.result, id, 'TASK_SUCCESS', '');
+      resolvePendingDownload(id, 'TASK_SUCCESS', '');
     }
   } else if (cmd === 1003 || cmd === 1005) {
     const id = String(body.sessionCode || entry.sessionCode || '');
     if (typeof oshare.receive.result === 'function') {
       schedule(oshare.receive.result, id, 'TASK_FAILED', String(body.reason || entry.reason || ''));
     }
+    failPendingDownload(id, String(body.reason || entry.reason || 'annulé'));
   }
 }
 
@@ -2151,13 +2395,59 @@ function oshareUpload(taskId, transferParams, progressCb, resultCb) {
   return true;
 }
 
-function oshareDownload(taskId, _transferParams, progressCb, resultCb, _downloadPath) {
-  const id = String(taskId == null ? '' : taskId);
-  if (typeof progressCb === 'function') schedule(progressCb, id, 0, '');
-  if (typeof resultCb === 'function') {
-    schedule(resultCb, id, 'TASK_FAILED', 'téléchargement tél→PC (1004/ICDF) non câblé côté dsp-service');
+function finishPendingDownload(entry, status, message) {
+  if (!entry || entry.done) return;
+  entry.done = true;
+  if (entry.timer) { try { clearTimeout(entry.timer); } catch (_) {} }
+  for (const [key, value] of oshare.pendingDownloads.entries()) {
+    if (value === entry) oshare.pendingDownloads.delete(key);
   }
-  safeLog('oshareDownload: demande tél→PC non câblée (en attente des événements 1004 du canal B)');
+  if (typeof entry.result === 'function') {
+    schedule(entry.result, entry.id, status, message || '');
+  }
+}
+
+function resolvePendingDownload(nameOrId, status, message) {
+  const key = String(nameOrId || '');
+  if (!key) return false;
+  let matched = false;
+  for (const [pendingKey, entry] of [...oshare.pendingDownloads.entries()]) {
+    if (pendingKey === key || entry.names.includes(key)) {
+      finishPendingDownload(entry, status, message);
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+function failPendingDownload(nameOrId, message) {
+  return resolvePendingDownload(nameOrId, 'TASK_FAILED', message);
+}
+
+function oshareDownload(taskId, transferParams, progressCb, resultCb, downloadPath) {
+  const id = String(taskId == null ? '' : taskId);
+  const entries = parseTransferParams(transferParams);
+  const progress = typeof progressCb === 'function' ? progressCb : null;
+  const result = typeof resultCb === 'function' ? resultCb : null;
+  const names = entries.map((e) => String(e.fileName || e.name || path.basename(String(e.url || e.path || '')) || '')).filter(Boolean);
+  if (!names.length) {
+    if (progress) schedule(progress, id, 0, '');
+    if (result) schedule(result, id, 'TASK_FAILED', 'transfer_params vide');
+    return true;
+  }
+  if (progress) schedule(progress, id, 0, '');
+  const timeoutMs = Math.max(parseInt(process.env.NEON_BRIDGE_DOWNLOAD_TIMEOUT_MS || '30000', 10) || 30000, 100);
+  const entry = { id, names, result, progress, done: false, downloadPath: String(downloadPath || '') };
+  entry.timer = setTimeout(() => {
+    finishPendingDownload(entry, 'TASK_FAILED',
+      'aucun 1004 tél→PC reçu (ICDF gRPC non implémenté pour le 17.x)');
+  }, timeoutMs);
+  if (typeof entry.timer.unref === 'function') entry.timer.unref();
+  oshare.pendingDownloads.set(id, entry);
+  for (const name of names) {
+    if (!oshare.pendingDownloads.has(name)) oshare.pendingDownloads.set(name, entry);
+  }
+  safeLog(`oshareDownload task=${id} en attente de 1004 (${names.join(', ')})`);
   return true;
 }
 
@@ -2169,6 +2459,7 @@ function oshareCancelTask(params) {
     if (id && typeof oshare.receive.result === 'function') {
       schedule(oshare.receive.result, id, 'TASK_FAILED', 'cancelled');
     }
+    if (id) failPendingDownload(id, 'cancelled');
   }
   return true;
 }
@@ -2179,6 +2470,7 @@ function oshareCancelFileTask(params) {
   if (id && typeof oshare.receive.result === 'function') {
     schedule(oshare.receive.result, id, 'TASK_FAILED', 'cancelled');
   }
+  if (id) failPendingDownload(id, 'cancelled');
   return true;
 }
 
@@ -2467,6 +2759,9 @@ module.exports = {
   _thumbnails: thumbnails,
   _onDspFileTransfer: onDspFileTransfer,
   _uriListForFiles: uriListForFiles,
+  _crossFileHandle: crossFileHandle,
+  _crossFileRoot: crossFileRoot,
+  _crossFileLocalPath: crossFileLocalPath,
 };
 
 initElectronThumbnailRuntime();

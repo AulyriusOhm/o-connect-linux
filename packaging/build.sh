@@ -76,7 +76,7 @@ echo "[build] verify.js OK"
 rm -rf build/root build/deb build/rpm
 mkdir -p build/root/opt/oconnect/bin build/root/opt/oconnect/share build/root/opt/oconnect/electron \
          build/root/opt/oconnect/harness/shims build/root/opt/oconnect/harness/app \
-         build/root/opt/oconnect/src build/root/opt/oconnect/scripts \
+         build/root/opt/oconnect/src build/root/opt/oconnect/scripts build/root/opt/oconnect/tools \
          build/root/usr/bin build/root/usr/share/applications \
          build/root/usr/share/icons/hicolor/256x256/apps build/root/usr/share/doc/oconnect \
          build/root/usr/lib/systemd/user build/root/etc/oconnect
@@ -96,6 +96,8 @@ find "$STAGE/harness/shims" -type f -name 'selftest*.js' -delete
 cp -a harness/app/. "$STAGE/harness/app/"
 find "$STAGE/harness/app" -type d -name logs -prune -exec rm -rf {} +
 find "$STAGE/harness/app" -type f -name '*.log' -delete
+# L'app officielle liste ce dossier au démarrage (enregistrements) : sans lui, ENOENT dans les logs (m13).
+mkdir -p "$STAGE/harness/app/cast-service/output"
 
 for d in cast-service dsp-service rc-service; do
   tar -C src -cf - --exclude='__pycache__' --exclude='*.pyc' --exclude='selftest*.py' "$d" \
@@ -105,6 +107,7 @@ done
 install -m 755 scripts/run-lan.sh "$STAGE/scripts/run-lan.sh"
 install -m 755 scripts/auto-accept.py "$STAGE/scripts/auto-accept.py"
 install -m 644 scripts/oc_gst_env.sh "$STAGE/scripts/oc_gst_env.sh"
+install -m 755 tools/oc_gst_bootstrap.sh "$STAGE/tools/oc_gst_bootstrap.sh"
 
 ln -sfn /opt/oconnect/bin/oconnect build/root/usr/bin/oconnect
 ln -sfn /opt/oconnect/bin/oconnect-update build/root/usr/bin/oconnect-update
@@ -112,6 +115,7 @@ install -m 644 packaging/oconnect.desktop build/root/usr/share/applications/ocon
 install -m 644 packaging/systemd/oconnect-update.service build/root/usr/lib/systemd/user/oconnect-update.service
 install -m 644 packaging/systemd/oconnect-update.timer build/root/usr/lib/systemd/user/oconnect-update.timer
 install -m 644 packaging/update.conf build/root/etc/oconnect/update.conf
+install -m 644 packaging/env build/root/etc/oconnect/env
 install -m 644 packaging/copyright build/root/usr/share/doc/oconnect/copyright
 
 python3 - "$ROOT/harness/app/resources/assets/icon/icon.ico" \
@@ -169,7 +173,7 @@ Description: $SUMMARY
  et contrôle du PC depuis le téléphone. Interface officielle exécutée sous
  Electron 26 embarqué (aucun Node.js requis), services Python cast/dsp/rc.
 EOF
-  printf '/etc/oconnect/update.conf\n' > build/deb/DEBIAN/conffiles
+  printf '/etc/oconnect/update.conf\n/etc/oconnect/env\n' > build/deb/DEBIAN/conffiles
 
   cat > build/deb/DEBIAN/postinst <<'EOF'
 #!/bin/sh
@@ -204,7 +208,7 @@ EOF
   chmod 0644 build/deb/DEBIAN/control build/deb/DEBIAN/conffiles
   chmod 0755 build/deb/DEBIAN/postinst build/deb/DEBIAN/prerm build/deb/DEBIAN/postrm
 
-  (cd build/deb && find . -type f ! -path './DEBIAN/*' ! -path './etc/oconnect/update.conf' -printf '%P\0' \
+  (cd build/deb && find . -type f ! -path './DEBIAN/*' ! -path './etc/oconnect/update.conf' ! -path './etc/oconnect/env' -printf '%P\0' \
     | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
   chmod 0644 build/deb/DEBIAN/md5sums
 
@@ -276,7 +280,7 @@ Electron 26 embarqué (aucun Node.js requis), services Python cast/dsp/rc.
 %install
 rm -rf %{buildroot}
 mkdir -p %{buildroot}
-cp -a %{oc_root}/. %{buildroot}/
+cp -a "%{oc_root}/." "%{buildroot}/"
 
 %post
 systemctl --global enable oconnect-update.timer >/dev/null 2>&1 || true
@@ -298,6 +302,7 @@ fi
 /opt/oconnect/harness
 /opt/oconnect/src
 /opt/oconnect/scripts
+/opt/oconnect/tools/oc_gst_bootstrap.sh
 /usr/bin/oconnect
 /usr/bin/oconnect-update
 /usr/share/applications/oconnect.desktop
@@ -306,6 +311,7 @@ fi
 /usr/lib/systemd/user/oconnect-update.service
 /usr/lib/systemd/user/oconnect-update.timer
 %config(noreplace) /etc/oconnect/update.conf
+%config(noreplace) /etc/oconnect/env
 
 %changelog
 * $CHANGELOG_DATE $MAINTAINER - $FULL_VERSION

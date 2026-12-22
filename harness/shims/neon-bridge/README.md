@@ -130,7 +130,12 @@ Le shim adapte pour que chaque callback officiel reçoive **ce qu'il parse** :
   `reSetAgent` le repasse à `"disconnected"` ; `registerAgentCallback`
   enregistre `onConnect(deviceId)`/`onDisconnect(deviceId)`/`onMsg`, rejoue
   `onConnect` si déjà connecté et est rappelé à chaque transition.
-  `sendMsg` journalise seulement (transport agent de T33/T30 non implémenté ici).
+  `sendMsg(json)` / `sendMsg(deviceId, json)` implémente le CrossFile local
+  (`file.root`, `file.path.list`/`file.select.path`, `file.category.query`,
+  `file.recently.list`, `app.permissions`, `init.capability.sync`, `file.list.search`…)
+  et répond via `onMsg` au format `{api, sessionId, deviceId, statusCode:0, result}` ;
+  racine locale `NEON_BRIDGE_CROSSFILE_ROOT` ou `$HOME` (chemin virtuel
+  `/storage/emulated/0`).
 - **Nettoyage** : `__shutdown()` (et `process.once('exit')`) ferme le moniteur
   D-Bus et le processus d'écoute presse-papiers ; plus de processus orphelin.
 - Le reste des méthodes connues (drag & drop, File Provider, oshare, recherche
@@ -185,7 +190,7 @@ défaut `/tmp/oplus-dsp-ipc`), corps JSON en POST, réponses `{status, data, msg
 |---|---|
 | `searchRemoteFiles`/`searchRemoteFolders`/`searchRemoteRecentFiles`/`searchRecentDirectoris`/`searchFilesByName`/`fileSearch` | `POST $NEON_BRIDGE_FILE_LIST_ROUTE` (défaut `/file_transfer_list`, T33) avec `{x, y, cast_width, cast_height, file_type, session_code, left_num, timeout}` → `files[]` mappés `{id, fileId, name, path, filePath, fileUri, size, fileSize, md5, isDirectory:false, …}` ; `keyWord`/`keyword`/`searchValue` filtre le nom ; callback `cb(JSON.stringify(list))` si fourni, sinon Promise |
 | `oshareUpload(taskId, transferParamsJson, progressCb, resultCb)` | `POST $NEON_BRIDGE_FILE_SEND_ROUTE` (défaut `/file_transfer_send`, 2001) avec `files[]` `TransferFileInfo` (stat local pour `fileSize`), `file_server_ip`/`file_server_port` (`NEON_BRIDGE_FILE_SERVER_IP/PORT`), `file_type`, `session_code` ; `progressCb(taskId, 100)` + `resultCb(taskId, 'TASK_SUCCESS'|'TASK_FAILED', msg)` |
-| `oshareDownload(taskId, …)` | tél→PC (1004/ICDF) non câblé côté dsp-service : `progressCb(taskId, 0)` puis `resultCb(taskId, 'TASK_FAILED', 'téléchargement tél→PC (1004/ICDF) non câblé côté dsp-service')` |
+| `oshareDownload(taskId, …)` | attente d'un `1004` entrant : `progressCb(taskId, 0)` puis `resultCb(taskId, 'TASK_SUCCESS', '')` si un événement dsp 1004 correspondant arrive, sinon `TASK_FAILED` (annulation, `1003`/`1005`, ou timeout `NEON_BRIDGE_DOWNLOAD_TIMEOUT_MS` défaut 30 s) |
 | `oshareRegisterReceive(onProgress, onResult)` | mémorise les callbacks et s'abonne à l'événement dsp `synergy_file_transfer_callback` : `cmd 1004` → `onProgress(<fileName>, 100)` + `onResult(<fileName>, 'TASK_SUCCESS', '')` par fichier ; `1003`/`1005` → `onResult(sessionCode, 'TASK_FAILED', reason)` |
 | `oshareCancelTask`/`oshareCancelFileTask` | `onResult(taskId, 'TASK_FAILED', 'cancelled')` si callback enregistré, `true` |
 | `oshareConfig`/`oshareSetDebugLog`/`oshareInitSocket` | mémorisés (config, niveau, drapeau), `true` |
@@ -235,11 +240,13 @@ de la sonde dsp appelle `onConnect('dsp-service')` / `onDisconnect('dsp-service'
 | `NEON_BRIDGE_THUMBNAIL_DIR` | cache des vignettes JPEG (défaut `os.tmpdir()/neon-bridge-thumbs`) |
 | `NEON_BRIDGE_LOCALPORT_STORE` | `0` pour ne pas écrire `localPort` dans `<userData>/config.json` |
 | `NEON_BRIDGE_CONVERT_BIN` / `NEON_BRIDGE_FFMPEG_BIN` / `NEON_BRIDGE_FFTHUMBNAILER_BIN` / `NEON_BRIDGE_GST_BIN` | binaires de vignettes forcés |
+| `NEON_BRIDGE_CROSSFILE_ROOT` | racine locale exposée par `sendMsg` (défaut `$HOME`) |
+| `NEON_BRIDGE_DOWNLOAD_TIMEOUT_MS` | délai d'attente de `oshareDownload` avant `TASK_FAILED` (défaut 30000) |
 
 ## Vérification
 
 ```console
-node harness/shims/neon-bridge/selftest.js   # SELFTEST OK (215 vérifications, 215 ok)
+node harness/shims/neon-bridge/selftest.js   # SELFTEST OK (226 vérifications, 226 ok)
 ```
 
 Le selftest s'exécute en `NEON_BRIDGE_DRY_RUN=1` (aucun serveur X/Wayland/D-Bus

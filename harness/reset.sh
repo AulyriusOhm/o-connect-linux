@@ -15,7 +15,7 @@ fi
 
 APP=harness/app
 rm -rf "$APP"
-mkdir -p "$APP/resources/app" "$APP/resources/assets" "$APP/app_process/cast_service"
+mkdir -p "$APP/resources/app" "$APP/resources/assets" "$APP/app_process/cast_service" "$APP/cast-service/output"
 
 cp -a official/asar/. "$APP/resources/app/"
 
@@ -61,7 +61,9 @@ if ! flock -n 9; then
     say "ERREUR: verrou $LOCK tenu mais socket $IPC absente"
     exit 3
   fi
-  exec sleep 2147483647
+  _oc_ppid=$PPID
+  while kill -0 "$_oc_ppid" 2>/dev/null; do sleep 2; done
+  exit 0
 fi
 say "verrou acquis ($LOCK) -> démarrage cast-service (argv: $*)"
 cd "$ROOT/src/cast-service" || { say "src/cast-service introuvable"; exit 1; }

@@ -11,7 +11,28 @@ const RES = path.join(INSTALL, 'resources');                  // harness/app/res
 const HARNESS_ROOT = path.resolve(INSTALL, '..');             // harness
 const SHIMS = path.join(HARNESS_ROOT, 'shims');               // harness/shims
 const REPO = path.resolve(HARNESS_ROOT, '..');                // repo root
-const LOG = process.env.HARNESS_LOG || path.resolve(HARNESS_ROOT, 'logs', 'harness-internal.log');
+
+// L'app officielle liste <app>/cast-service/output au démarrage (m13) : dossier
+// absent du paquet Linux -> ENOENT dans les logs. Création best-effort (silencieuse
+// si l'installation est en lecture seule ; le paquet le fournit déjà).
+try { fs.mkdirSync(path.join(INSTALL, 'cast-service', 'output'), { recursive: true }); } catch (_) {}
+
+// Paquet installé : /opt/oconnect/harness/logs appartient à root (non inscriptible).
+// On retombe sur ${XDG_STATE_HOME:-~/.local/state}/oconnect/logs si le dossier
+// préféré n'est pas accessible en écriture.
+function writableLogDir(preferred) {
+  try {
+    fs.mkdirSync(preferred, { recursive: true });
+    fs.accessSync(preferred, fs.constants.W_OK);
+    return preferred;
+  } catch (_) {}
+  const state = process.env.XDG_STATE_HOME || path.join(process.env.HOME || '/', '.local', 'state');
+  const dir = path.join(state, 'oconnect', 'logs');
+  try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
+  return dir;
+}
+const LOG_DIR = writableLogDir(path.resolve(HARNESS_ROOT, 'logs'));
+const LOG = process.env.HARNESS_LOG || path.join(LOG_DIR, 'harness-internal.log');
 
 function log(...a) {
   const line = a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ');
@@ -107,20 +128,40 @@ function fallbackStubFor(filename) {
   return genericStub(base.replace(/\.node$/, ''));
 }
 
+// Le paquet Linux n'embarque pas les addons Windows : si l'app appelle require()
+// sur un `*.node` absent (ex. resources/neon-bridge/index.node), on résout vers le
+// shim JS au lieu de laisser Node lever MODULE_NOT_FOUND avant l'interception.
+const origResolveFilename = Module._resolveFilename;
+Module._resolveFilename = function (request, parent, isMain, options) {
+  try {
+    return origResolveFilename.call(this, request, parent, isMain, options);
+  } catch (e) {
+    if (typeof request === 'string' && request.endsWith('.node')) {
+      const shim = resolveNodeShim(request);
+      if (shim) {
+        log('RESOLVE ' + request + ' absent -> shim ' + shim);
+        return shim;
+      }
+    }
+    throw e;
+  }
+};
+
 const realNodeLoader = Module._extensions['.node'];
 
 Module._extensions['.node'] = function (module, filename) {
   log('INTERCEPT require(*.node) ' + filename);
-  const shim = resolveNodeShim(filename);
-  if (process.env.HARNESS_REAL_NATIVE === '1' && fs.existsSync(filename)) {
-    try {
-      realNodeLoader(module, filename);
-      log('  -> real native load OK');
-      return;
-    } catch (e) {
-      log('  -> real native load FAILED: ' + e.code + ' | ' + e.message.split('\n')[0]);
+  if (process.env.HARNESS_REAL_NATIVE === '1') {
+    // Option de diagnostic : charger le vrai addon, sans repli shim (m2).
+    if (!fs.existsSync(filename)) {
+      log('  -> HARNESS_REAL_NATIVE=1 mais fichier absent: ' + filename);
+      throw new Error('HARNESS_REAL_NATIVE=1: ' + filename + ' introuvable');
     }
+    realNodeLoader(module, filename);
+    log('  -> real native load OK (shim ignoré: HARNESS_REAL_NATIVE=1)');
+    return;
   }
+  const shim = resolveNodeShim(filename);
   if (shim) {
     log('  -> shim ' + shim);
     module.exports = require(shim);
@@ -132,23 +173,23 @@ Module._extensions['.node'] = function (module, filename) {
 
 const realDlopen = process.dlopen;
 function dlopenIntercept(module, filename, ...rest) {
+  log('INTERCEPT process.dlopen ' + filename);
+  if (process.env.HARNESS_REAL_NATIVE === '1') {
+    if (!fs.existsSync(filename)) {
+      log('  -> HARNESS_REAL_NATIVE=1 mais fichier absent: ' + filename);
+      throw new Error('HARNESS_REAL_NATIVE=1: ' + filename + ' introuvable');
+    }
+    realDlopen.call(process, module, filename, ...rest);
+    log('  -> real native load OK (shim ignoré: HARNESS_REAL_NATIVE=1)');
+    return;
+  }
   const shim = resolveNodeShim(filename);
   if (shim) {
-    log('INTERCEPT process.dlopen ' + filename);
-    if (process.env.HARNESS_REAL_NATIVE === '1' && fs.existsSync(filename)) {
-      try {
-        realDlopen.call(process, module, filename, ...rest);
-        log('  -> real native load OK');
-        return;
-      } catch (e) {
-        log('  -> real native load FAILED: ' + e.code + ' | ' + e.message.split('\n')[0]);
-      }
-    }
     log('  -> shim ' + shim);
     module.exports = require(shim);
     return;
   }
-  log('INTERCEPT process.dlopen ' + filename + ' (aucun shim)');
+  log('  -> generic proxy stub (aucun shim dans harness/shims)');
   module.exports = fallbackStubFor(filename);
 }
 try {
@@ -220,7 +261,7 @@ for (const fn of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFil
         const lockHeld = castLockHeld();
         if (socketActive || lockHeld) {
           log('SPAWN phoneCast.exe court-circuité : propriétaire unique actif (socket ' + CAST_IPC + ' active=' + socketActive + ', verrou ' + CAST_LOCK + ' tenu=' + lockHeld + ') -> keepalive, réutilisation du socket existant (pas de 2e instance)');
-          const keep = orig.call(this, '/bin/sleep', ['2147483647'], opts);
+          const keep = orig.call(this, '/bin/sh', ['-c', 'while kill -0 ' + process.pid + ' 2>/dev/null; do sleep 2; done'], opts);
           trackChild(keep, cmd);
           return keep;
         }
@@ -242,7 +283,13 @@ process.on('unhandledRejection', (r) => {
 
 process.on('uncaughtException', (e) => {
   log('UNCAUGHT ' + (e && e.stack ? e.stack : String(e)));
-  process.exitCode = 1;
+  // État indéfini (IPC possiblement mort) : journaliser puis sortir proprement (m1).
+  try { if (quitRequested) return; } catch (_) {}
+  try { quitRequested = true; } catch (_) {}
+  try { writeQuitMarker(1); } catch (_) {}
+  try { killChildren(); } catch (_) {}
+  try { app.exit(1); } catch (_) {}
+  setTimeout(() => process.exit(1), 200).unref?.();
 });
 
 const http = require('http');
@@ -260,20 +307,21 @@ function isCloudHost(host) {
 function hostFromRequest(args) {
   const o = args[0];
   if (o && typeof o === 'object' && !(o instanceof URL)) {
-    if (o.socketPath) return { host: '', path: o.path || '', cb: undefined };
     const cb = args.find((a) => typeof a === 'function');
+    const signal = o.signal && typeof o.signal === 'object' ? o.signal : undefined;
+    if (o.socketPath) return { host: '', path: o.path || '', cb, signal };
     const raw = o.hostname || o.host || '';
-    return { host: String(raw), path: o.path || '', cb };
+    return { host: String(raw), path: o.path || '', cb, signal };
   }
   const cb = args.find((a) => typeof a === 'function');
   try {
     const u = o instanceof URL ? o : new URL(String(o));
-    return { host: u.hostname, path: (u.pathname || '/') + (u.search || ''), cb };
+    return { host: u.hostname, path: (u.pathname || '/') + (u.search || ''), cb, signal: undefined };
   } catch (_) {
-    return { host: '', path: '', cb };
+    return { host: '', path: '', cb, signal: undefined };
   }
 }
-function blockedRequest(host, urlPath, cb, mod, fn) {
+function blockedRequest(host, urlPath, cb, mod, fn, signal) {
   log('NET block cloud host=' + host + ' via=' + (mod === http ? 'http' : 'https') + '.' + fn + ' path=' + urlPath);
   const req = new EventEmitter();
   req.method = 'GET';
@@ -286,14 +334,37 @@ function blockedRequest(host, urlPath, cb, mod, fn) {
   req.setNoDelay = () => req;
   req.setSocketKeepAlive = () => req;
   req.flushHeaders = () => {};
-  req.abort = () => {};
-  req.destroy = () => req;
-  req.write = () => true;
   let ended = false;
+  let aborted = false;
+  const abortWith = (code, message) => {
+    if (aborted) return;
+    aborted = true;
+    process.nextTick(() => {
+      req.emit('abort');
+      if (req.listenerCount('error') > 0) {
+        const err = new Error(message);
+        err.code = code;
+        req.emit('error', err);
+      }
+    });
+  };
+  req.abort = () => abortWith('ECONNRESET', 'socket hang up');
+  req.destroy = (err) => {
+    abortWith((err && err.code) || 'ECONNRESET', (err && err.message) || 'socket hang up');
+    return req;
+  };
+  req.write = () => true;
+  if (signal) {
+    if (signal.aborted) process.nextTick(() => abortWith('ABORT_ERR', 'The operation was aborted'));
+    else if (typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', () => abortWith('ABORT_ERR', 'The operation was aborted'), { once: true });
+    }
+  }
   req.end = () => {
     if (ended) return req;
     ended = true;
     process.nextTick(() => {
+      if (aborted) return;
       const res = new Readable({ read() { this.push(null); } });
       res.statusCode = 403;
       res.statusMessage = 'Blocked';
@@ -328,7 +399,7 @@ for (const mod of [http, https]) {
         log('HTTP ' + (mod === http ? 'http' : 'https') + '.' + fn + ' ' + String(args[0]));
       }
       if (!o?.socketPath && isCloudHost(target.host)) {
-        const req = blockedRequest(target.host, target.path, target.cb, mod, fn);
+        const req = blockedRequest(target.host, target.path, target.cb, mod, fn, target.signal);
         if (fn === 'get') req.end();
         return req;
       }
@@ -341,14 +412,63 @@ function installWebRequestBlock(wc) {
     const ses = wc && wc.session;
     if (!ses || ses.__ocCloudBlockInstalled) return;
     ses.__ocCloudBlockInstalled = true;
-    const urls = [];
-    for (const d of CLOUD_SUFFIXES) urls.push('*://*.' + d + '/*');
-    ses.webRequest.onBeforeRequest({ urls }, (details, cb) => {
+    const wr = ses.webRequest;
+    if (!wr || wr.__ocCloudChainInstalled) return;
+    wr.__ocCloudChainInstalled = true;
+    const appListeners = [];
+    const ALL_URLS = ['*://*/*'];
+    const cloudResult = (details) => {
       let host = '';
-      try { host = new URL(details.url).hostname; } catch (_) {}
+      let scheme = '';
+      try { const u = new URL(details.url); host = u.hostname; scheme = u.protocol.replace(':', ''); } catch (_) {}
+      if (scheme && scheme !== 'http' && scheme !== 'https' && scheme !== 'ws' && scheme !== 'wss') return {};
+      if (!isCloudHost(host)) return {};
       log('NET block cloud host=' + host + ' via=webRequest url=' + details.url);
-      cb({ cancel: true });
-    });
+      return { cancel: true };
+    };
+    const dispatcher = (details, cb) => {
+      const results = [cloudResult(details)];
+      let i = 0;
+      const finish = () => {
+        const merged = {};
+        for (const r of results) {
+          if (!r) continue;
+          if (r.cancel) merged.cancel = true;
+          if (r.redirectURL) merged.redirectURL = r.redirectURL;
+        }
+        try { cb(merged); } catch (e) { log('NET webRequest cb threw: ' + e.message); }
+      };
+      const step = () => {
+        if (i >= appListeners.length) { finish(); return; }
+        const listener = appListeners[i++];
+        let called = false;
+        const once = (res) => {
+          if (called) return;
+          called = true;
+          results.push(res);
+          step();
+        };
+        try { listener(details, once); } catch (e) { log('NET webRequest listener threw: ' + e.message); step(); }
+      };
+      step();
+    };
+    const origOnBeforeRequest = wr.onBeforeRequest ? wr.onBeforeRequest.bind(wr) : null;
+    if (!origOnBeforeRequest) { log('NET webRequest indisponible'); return; }
+    origOnBeforeRequest({ urls: ALL_URLS }, dispatcher);
+    try {
+      Object.defineProperty(wr, 'onBeforeRequest', {
+        configurable: true,
+        writable: true,
+        value: (filter, listener) => {
+          if (typeof listener !== 'function') return;
+          appListeners.push(listener);
+          origOnBeforeRequest({ urls: ALL_URLS }, dispatcher);
+          log('NET webRequest cloud block chaîné (écouteurs applicatifs=' + appListeners.length + ')');
+        },
+      });
+    } catch (e) {
+      log('NET webRequest chaînage impossible: ' + e.message);
+    }
     log('NET webRequest cloud block installé (' + CLOUD_SUFFIXES.length + ' suffixes)');
   } catch (e) {
     log('NET webRequest cloud block impossible: ' + e.message);
@@ -364,7 +484,8 @@ net.connect = function (...args) {
 };
 
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain } = require('electron');
-const SHOTS = process.env.OC_SHOTS_DIR || (process.env.HARNESS_LOG ? path.join(path.dirname(process.env.HARNESS_LOG), 'shots') : path.join(HARNESS_ROOT, 'logs', 'shots'));
+const SHOTS = process.env.OC_SHOTS_DIR || (process.env.HARNESS_LOG ? path.join(path.dirname(process.env.HARNESS_LOG), 'shots') : path.join(LOG_DIR, 'shots'));
+const SHOTS_ENABLED = process.env.OC_SHOTS === '1';
 
 const TRAY_ENABLED = process.env.OC_TRAY !== '0';
 const QUIT_MARKER = process.env.OC_QUIT_MARKER || '';
@@ -602,8 +723,9 @@ function uiCleanupInPage() {
     window.__ocUiCleanupPending = true;
     setTimeout(() => {
       window.__ocUiCleanupPending = false;
+      if (document.hidden) return;
       try { sweep(); } catch (_) {}
-    }, 80);
+    }, 250);
   };
   try {
     const mo = new MutationObserver(schedule);
@@ -612,9 +734,11 @@ function uiCleanupInPage() {
   } catch (_) {}
   window.addEventListener('hashchange', schedule);
   window.addEventListener('popstate', schedule);
+  window.addEventListener('visibilitychange', schedule);
   window.__ocUiCleanupInterval = setInterval(() => {
+    if (document.hidden) return;
     try { sweep(); } catch (_) {}
-  }, 1200);
+  }, 5000);
   window.__ocUiCleanup = { sweep, stats: window.__ocUiCleanupStats };
   return Object.assign({}, window.__ocUiCleanupStats);
 }
@@ -699,6 +823,7 @@ function installUiCleanup(win, tag) {
       log('UI cleanup masqués=' + total + ' compte=' + (stats.compte || 0) + ' ia=' + (stats.ia || 0) +
         ' notes=' + (stats.notes || 0) + ' maj=' + (stats.maj || 0) + ' feedback=' + (stats.feedback || 0) +
         ' route_login=' + (stats.route_login || 0));
+      if (!SHOTS_ENABLED) return;
       setTimeout(() => {
         if (win.isDestroyed() || win.webContents.isDestroyed()) return;
         win.webContents.capturePage().then((img) => {
@@ -753,15 +878,17 @@ app.on('browser-window-created', (_e, win) => {
       installUiCleanup(win, tag);
       scheduleUiSelfTest(win);
     }
-    try {
-      fs.mkdirSync(SHOTS, { recursive: true });
-      win.webContents.capturePage().then((img) => {
-        const f = path.join(SHOTS, 'win-' + id + '.png');
-        fs.writeFileSync(f, img.toPNG());
-        log('WINDOW screenshot ' + f + ' size=' + JSON.stringify(img.getSize()));
-      }).catch((e) => log('WINDOW capturePage failed ' + tag + ': ' + e.message));
-    } catch (e) {
-      log('WINDOW screenshot failed ' + tag + ': ' + e.message);
+    if (SHOTS_ENABLED) {
+      try {
+        fs.mkdirSync(SHOTS, { recursive: true });
+        win.webContents.capturePage().then((img) => {
+          const f = path.join(SHOTS, 'win-' + id + '.png');
+          fs.writeFileSync(f, img.toPNG());
+          log('WINDOW screenshot ' + f + ' size=' + JSON.stringify(img.getSize()));
+        }).catch((e) => log('WINDOW capturePage failed ' + tag + ': ' + e.message));
+      } catch (e) {
+        log('WINDOW screenshot failed ' + tag + ': ' + e.message);
+      }
     }
   });
   win.webContents.on('did-fail-load', (_ev, code, desc, url) => log('WINDOW did-fail-load ' + tag + ' code=' + code + ' desc=' + desc + ' url=' + url));
@@ -918,7 +1045,7 @@ log('official background.js require() returned');
 
 if (process.env.HARNESS_NO_DSP !== '1') {
   const DSP_DIR = path.join(REPO, 'src', 'dsp-service');
-  const DSP_LOG = path.join(HARNESS_ROOT, 'logs', 'dsp-service.log');
+  const DSP_LOG = path.join(LOG_DIR, 'dsp-service.log');
   let dsp;
   if (fs.existsSync(path.join(DSP_DIR, 'main.py'))) {
     fs.mkdirSync(path.dirname(DSP_LOG), { recursive: true });

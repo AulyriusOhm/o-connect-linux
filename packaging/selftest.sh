@@ -169,6 +169,7 @@ opt/oconnect/harness/app/app_process/cast_service/phoneCast.exe
 opt/oconnect/share/VERSION
 opt/oconnect/scripts/run-lan.sh
 opt/oconnect/scripts/oc_gst_env.sh
+opt/oconnect/tools/oc_gst_bootstrap.sh
 opt/oconnect/scripts/auto-accept.py
 opt/oconnect/src/cast-service/main.py
 opt/oconnect/src/cast-service/heycast/wfd_sink.py
@@ -183,6 +184,8 @@ usr/share/icons/hicolor/256x256/apps/oconnect.png
 usr/lib/systemd/user/oconnect-update.service
 usr/lib/systemd/user/oconnect-update.timer
 etc/oconnect/update.conf
+etc/oconnect/env
+opt/oconnect/harness/app/cast-service/output
 EOF
 if grep -qE 'selftest[^/]*\.(py|js)|__pycache__|\.pyc' "$TMP/deb-list.txt"; then
   ko "deb sans selftest*.py/selftest*.js/__pycache__/*.pyc"
@@ -209,6 +212,7 @@ done <<'EOF'
 /opt/oconnect/harness/app/resources/app/harness-main.js
 /opt/oconnect/share/VERSION
 /opt/oconnect/scripts/run-lan.sh
+/opt/oconnect/tools/oc_gst_bootstrap.sh
 /opt/oconnect/src/cast-service/heycast/wfd_sink.py
 /opt/oconnect/src/dsp-service/main.py
 /usr/bin/oconnect
@@ -218,6 +222,7 @@ done <<'EOF'
 /usr/lib/systemd/user/oconnect-update.service
 /usr/lib/systemd/user/oconnect-update.timer
 /etc/oconnect/update.conf
+/etc/oconnect/env
 EOF
 if grep -qE 'selftest[^/]*\.(py|js)|__pycache__|\.pyc' "$TMP/rpm-list.txt"; then
   ko "rpm sans selftest*.py/selftest*.js/__pycache__/*.pyc"
@@ -396,6 +401,8 @@ grep -q '^OnBootSec=2min$' "$STAGE/usr/lib/systemd/user/oconnect-update.timer" \
 
 grep -q '^UPDATE_URL=https://git.lanro.eu/Roman/o-connect/releases/download/latest/update.json$' "$STAGE/etc/oconnect/update.conf" \
   && ok "update.conf UPDATE_URL" || ko "update.conf UPDATE_URL"
+grep -q '^DSP_CAPEX_PROFILES=' "$STAGE/etc/oconnect/env" \
+  && ok "env DSP_CAPEX_PROFILES par défaut" || ko "env DSP_CAPEX_PROFILES par défaut"
 
 echo "== 5. boot isolé de l'app extraite (Electron + harnais, sans services) =="
 RUN="$TMP/run"

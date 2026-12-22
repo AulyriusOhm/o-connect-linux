@@ -10,7 +10,9 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shutil
 import socket
+import subprocess
 import time
 
 EVENT = os.environ.get("DSP_EVENT_SOCKET", "/tmp/oplus-dsp-event")
@@ -55,11 +57,34 @@ def on_line(line: str) -> None:
     inner = payload.get("event") or payload.get("msg_cmd")
     if inner != "onConnectRequested":
         return
-    print(f"{time.strftime('%T')} onConnectRequested -> /accept_connection", flush=True)
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    device = str(data.get("device_name") or data.get("device_id") or "appareil")
+    address = str(data.get("device_address") or data.get("lan_ip") or "?")
+    print(f"{time.strftime('%T')} onConnectRequested {device} ({address}) "
+          f"-> /accept_connection", flush=True)
+    notify_accept(device, address)
     try:
         print(f"{time.strftime('%T')}   {accept()}", flush=True)
     except OSError as exc:
         print(f"{time.strftime('%T')}   accept échoué : {exc}", flush=True)
+
+
+def notify_accept(device: str, address: str) -> None:
+    """M6 : l'auto-accept reste actif par défaut mais n'est plus silencieux."""
+    if os.environ.get("OC_AUTO_ACCEPT_NOTIFY", "1").strip().lower() in (
+            "0", "false", "off", "no"):
+        return
+    exe = shutil.which("notify-send")
+    if not exe:
+        return
+    try:
+        subprocess.run(
+            [exe, "O+ Connect",
+             f"Connexion de {device} ({address}) acceptée automatiquement"],
+            timeout=2, check=False, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def main() -> None:

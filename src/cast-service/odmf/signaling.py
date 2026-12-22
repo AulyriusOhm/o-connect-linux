@@ -540,6 +540,8 @@ class CastSession:
 
     def _handle_error(self, message: str) -> None:
         if self.disconnected:
+            self.log(f"SESSION {self.peer_ip} erreur média ignorée (session déjà fermée) : "
+                     f"{message}")
             return
         self.log(f"SESSION {self.peer_ip} erreur média: {message}")
         self.server.emit("onCastFailed", {"error": message})
@@ -668,6 +670,7 @@ class CastSession:
             link.close()
         if notify:
             self.server.emit("onCastEnd", {})
+            self.server.notify_cast_end()
         self.server.drop_session(self)
 
 
@@ -678,6 +681,7 @@ class SignalingServer:
                  identity: Optional[Identity] = None, events=None,
                  log: Optional[Callable[[str], None]] = None,
                  on_restart: Optional[Callable[[dict], object]] = None,
+                 on_cast_end: Optional[Callable[[dict], object]] = None,
                  restart_delays: Optional[tuple[float, ...]] = None) -> None:
         self.factory = factory
         self.cfg = cfg or ControlConfig()
@@ -685,6 +689,7 @@ class SignalingServer:
         self.events = events
         self.log = log or logging.getLogger("cast.signaling").info
         self.on_restart = on_restart
+        self.on_cast_end = on_cast_end
         self.restart_delays = (_restart_delays_from_env() if restart_delays is None
                                else tuple(restart_delays))
         self.odmf_key = make_odmf_key()
@@ -1045,6 +1050,16 @@ class SignalingServer:
 
     def note_session_started(self) -> None:
         self.cancel_restart(reset=False)
+
+    def notify_cast_end(self) -> None:
+        """Fin de cast (arrêt UI, erreur, REMOTE_DISCONNECT) : dsp-service doit
+        libérer le clavier/tactile du téléphone (liens KMS fermés)."""
+        if self.on_cast_end is None:
+            return
+        try:
+            self.on_cast_end(dict(self.last_start_mirror or {}))
+        except Exception as exc:                              # noqa: BLE001
+            self.log(f"on_cast_end en échec : {exc!r}")
 
     def cancel_restart(self, reset: bool = True) -> None:
         if self._restart_handle is not None:

@@ -25,16 +25,8 @@ def trigger_path() -> str:
     return os.environ.get("SYNERGY_TRIGGER_FILE", DEFAULT_TRIGGER_FILE)
 
 
-def notify_start_mirror(params: Optional[dict] = None,
-                        log: Optional[Callable[[str], None]] = None) -> bool:
-    """Écrit (atomiquement) la demande `start_mirror` pour dsp-service ; ne lève jamais."""
+def _write_trigger(payload: dict, log: Optional[Callable[[str], None]] = None) -> bool:
     path = trigger_path()
-    payload = {
-        "event": "start_mirror",
-        "source": "cast-service",
-        "ts": int(time.time() * 1000),
-        "params": dict(params or {}),
-    }
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as handle:
@@ -47,5 +39,30 @@ def notify_start_mirror(params: Optional[dict] = None,
         except OSError:
             pass
         if log is not None:
-            log(f"trigger start_mirror non écrit ({path}) : {exc}")
+            log(f"trigger {payload.get('event')} non écrit ({path}) : {exc}")
         return False
+
+
+def notify_start_mirror(params: Optional[dict] = None,
+                        log: Optional[Callable[[str], None]] = None) -> bool:
+    """Écrit (atomiquement) la demande `start_mirror` pour dsp-service ; ne lève jamais."""
+    payload = {
+        "event": "start_mirror",
+        "source": "cast-service",
+        "ts": int(time.time() * 1000),
+        "params": dict(params or {}),
+    }
+    return _write_trigger(payload, log)
+
+
+def notify_stop_mirror(params: Optional[dict] = None,
+                       log: Optional[Callable[[str], None]] = None) -> bool:
+    """`/stop_mirror` : dsp-service ferme les liens KMS et rend le clavier au
+    téléphone (sans cast actif, le mode « saisie PC » ne doit pas rester)."""
+    payload = {
+        "event": "stop_mirror",
+        "source": "cast-service",
+        "ts": int(time.time() * 1000),
+        "params": dict(params or {}),
+    }
+    return _write_trigger(payload, log)

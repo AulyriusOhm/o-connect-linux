@@ -996,10 +996,66 @@ async function main() {
     check(failRes[0] === 'task-2' && failRes[1] === 'TASK_FAILED' && /serveur fichier/.test(failRes[2]),
       'oshareUpload sans NEON_BRIDGE_FILE_SERVER_* -> TASK_FAILED explicite', JSON.stringify(failRes));
     const downRes = await new Promise((resolve) => {
-      bridge.oshareDownload('task-3', JSON.stringify([{ url: '/x' }]), () => {}, (id, st, msg) => resolve([id, st, msg]));
+      bridge.oshareDownload('task-3', JSON.stringify([{ fileName: 'fromphone.jpg' }]), () => {},
+        (id, st, msg) => resolve([id, st, msg]));
+      dsp.broadcast({
+        event: 'synergy_file_transfer_callback',
+        msg: JSON.stringify({ event: 'filetransfer', direction: 'in', cmd: 1004,
+          files: [{ fileName: 'fromphone.jpg' }], body: { sessionCode: 's1' } }),
+      });
     });
-    check(downRes[0] === 'task-3' && downRes[1] === 'TASK_FAILED' && /non câblé/.test(downRes[2]),
-      'oshareDownload (tél→PC 1004) -> TASK_FAILED typé documenté', JSON.stringify(downRes));
+    check(downRes[0] === 'task-3' && downRes[1] === 'TASK_SUCCESS',
+      'oshareDownload (tél→PC 1004) -> en attente puis TASK_SUCCESS sur 1004', JSON.stringify(downRes));
+    const downCancel = await new Promise((resolve) => {
+      bridge.oshareDownload('task-4', JSON.stringify([{ fileName: 'never.bin' }]), () => {},
+        (id, st, msg) => resolve([id, st, msg]));
+      bridge.oshareCancelTask(JSON.stringify([{ taskId: 'task-4' }]));
+    });
+    check(downCancel[0] === 'task-4' && downCancel[1] === 'TASK_FAILED' && downCancel[2] === 'cancelled',
+      'oshareDownload annulé (oshareCancelTask) -> TASK_FAILED cancelled', JSON.stringify(downCancel));
+
+    const cfRoot = path.join(tmpBase, 'crossfile-root');
+    fs.mkdirSync(path.join(cfRoot, 'Pictures'), { recursive: true });
+    fs.writeFileSync(path.join(cfRoot, 'Pictures', 'chat.jpg'), Buffer.alloc(2048));
+    fs.writeFileSync(path.join(cfRoot, 'notes.txt'), 'bonjour');
+    process.env.NEON_BRIDGE_CROSSFILE_ROOT = cfRoot;
+    const cfReplies = [];
+    bridge.registerAgentCallback(null, null, (raw) => cfReplies.push(JSON.parse(raw)));
+    const cfSend = async (req, payload) => {
+      cfReplies.length = 0;
+      if (payload === undefined) check(bridge.sendMsg(JSON.stringify(req)) === true, `sendMsg ${req.api} -> true`);
+      else check(bridge.sendMsg('DEVICE1', JSON.stringify(req)) === true, `sendMsg(deviceId, ${req.api}) -> true`);
+      await waitFor(() => cfReplies.length >= 1, 2000, 'sendMsg réponse onMsg');
+      return cfReplies[0];
+    };
+    const rootReply = await cfSend({ api: 'file.root', sessionId: 's-root', deviceId: 'DEVICE1', body: {} });
+    const menuIds = (rootReply.result && rootReply.result.data || [])
+      .flatMap((g) => (g.menus || []).map((m) => m.id));
+    check(rootReply.api === 'file.root' && rootReply.sessionId === 's-root'
+      && rootReply.statusCode === 0 && menuIds.includes(2048) && menuIds.includes('sn'),
+      'sendMsg file.root -> menus (2048 Récents, sn Stockage)', JSON.stringify(menuIds));
+    const pathReply = await cfSend({ api: 'file.path.list', sessionId: 's-path', deviceId: 'DEVICE1',
+      body: { filePath: '/storage/emulated/0', pageNo: 1, pageSize: 50 } }, 'two');
+    const pathItems = (pathReply.result && pathReply.result.data && pathReply.result.data.result) || [];
+    check(pathItems.some((i) => i.fileName === 'Pictures' && i.fileType === 'files')
+      && pathItems.some((i) => i.fileName === 'notes' && i.fileFormat === 'txt')
+      && pathReply.result.data.total === 2,
+      'sendMsg file.path.list -> dossier + fichier locaux (fileType/fileFormat)', JSON.stringify(pathItems));
+    const catReply = await cfSend({ api: 'file.category.query', sessionId: 's-cat', deviceId: 'DEVICE1',
+      body: { categoryId: 1, pageNo: 1, pageSize: 50 } });
+    const catItems = (catReply.result && catReply.result.data && catReply.result.data.result) || [];
+    check(catItems.length === 1 && catItems[0].fileName === 'chat' && catItems[0].fileType === 'image',
+      'sendMsg file.category.query (images) -> chat.jpg', JSON.stringify(catItems));
+    const permReply = await cfSend({ api: 'app.permissions', sessionId: 's-perm', deviceId: 'DEVICE1',
+      body: { type: 4, permissions: 1 } });
+    check(permReply.result && permReply.result.result === 1,
+      'sendMsg app.permissions -> result.result=1 (activé)', JSON.stringify(permReply.result));
+    const recentReply = await cfSend({ api: 'file.recently.list', sessionId: 's-recent', deviceId: 'DEVICE1',
+      body: { type: 1 } });
+    check(recentReply.result && recentReply.result.notify === 0 && recentReply.result.file
+      && typeof recentReply.result.file.filePath === 'string',
+      'sendMsg file.recently.list -> {notify,file,source,flag} sans erreur', JSON.stringify(recentReply.result));
+    delete process.env.NEON_BRIDGE_CROSSFILE_ROOT;
 
     check(bridge.oshareConfig('DeepPurple', 'SID-1', '', '', '/tmp/store') === true
       && linuxShim._oshare().configured === true && linuxShim._oshare().config.deviceName === 'DeepPurple',

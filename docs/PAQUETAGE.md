@@ -86,7 +86,8 @@ Staging `build/root`, copié tel quel dans les deux paquets :
 /opt/oconnect/src/rc-service/**                   service remote control (runtime)
 /opt/oconnect/scripts/run-lan.sh                  orchestrateur de la pile LAN
 /opt/oconnect/scripts/auto-accept.py              acceptation automatique des connexions
-/opt/oconnect/scripts/oc_gst_env.sh               environnement GStreamer (mode système si OC_GST_SYSTEM=1)
+/opt/oconnect/scripts/oc_gst_env.sh               environnement GStreamer (mode système si OC_GST_SYSTEM=1, ou si le bootstrap est absent)
+/opt/oconnect/tools/oc_gst_bootstrap.sh           bootstrap GStreamer sans root (préfixe local en dev)
 /usr/bin/oconnect -> /opt/oconnect/bin/oconnect
 /usr/bin/oconnect-update -> /opt/oconnect/bin/oconnect-update
 /usr/share/applications/oconnect.desktop          entrée de menu (Exec=oconnect, Icon=oconnect)
@@ -95,6 +96,8 @@ Staging `build/root`, copié tel quel dans les deux paquets :
 /usr/lib/systemd/user/oconnect-update.service     vérification des mises à jour (oneshot)
 /usr/lib/systemd/user/oconnect-update.timer       OnBootSec=2min, OnUnitActiveSec=24h
 /etc/oconnect/update.conf                         configuration des mises à jour (conffile / %config(noreplace))
+/etc/oconnect/env                                environnement par défaut (DSP_CAPEX_PROFILES ; conffile / %config(noreplace))
+/opt/oconnect/harness/app/cast-service/output/    dossier d'enregistrements attendu par l'app officielle (m13)
 ```
 
 Sont exclus du staging : `__pycache__`, `*.pyc`, tous les `selftest*.py` et `harness/shims/**/selftest*.js`
@@ -228,14 +231,17 @@ et le chemin du fichier. Un argument inconnu renvoie le code 2.
 Ordre de chargement (fichiers shell `KEY=VALUE`, exportés via
 `set -a; . fichier; set +a`) :
 
-1. `/etc/oconnect/env` (administrateur, optionnel) ;
-2. `${XDG_CONFIG_HOME:-$HOME/.config}/oconnect/env` (utilisateur, optionnel).
+1. `/etc/oconnect/env` (administrateur, livré par le paquet : `DSP_CAPEX_PROFILES`
+   par défaut — remplace le fichier `/tmp/oc_env.sh` manuel) ;
+2. `${XDG_CONFIG_HOME:-$HOME/.config}/oconnect/env` (utilisateur, optionnel,
+   surcharge le précédent).
 
 Le démarrage automatique à la session ne passe pas par ces fichiers : il est géré
 par `oconnect autostart on|off|status`
 (`${XDG_CONFIG_HOME:-$HOME/.config}/autostart/oconnect.desktop`).
 
-Variables usuelles : `OC_LAN_HOST_IP` (IP du PC sur la LAN), `OC_LAN_PHONE_IP`
+Variables usuelles : `DSP_CAPEX_PROFILES` (profils OAF/Capex annoncés au 17.x,
+fourni par `/etc/oconnect/env`), `OC_LAN_HOST_IP` (IP du PC sur la LAN), `OC_LAN_PHONE_IP`
 (IP du téléphone pour les annonces/probes legacy), `OC_LAN_LOG_DIR`,
 `OC_GST_SYSTEM`, `OC_ELECTRON`, `OC_LAN_DEVICE_TYPE`, `OC_TRAY`,
 `OC_NATIVE_FRAME`. (Les réglages de mise à jour `UPDATE_URL`/`UPDATE_TOKEN`/
@@ -252,10 +258,10 @@ OC_LAN_PHONE_IP=192.168.42.10
 En mode installé, `scripts/oc_gst_env.sh` voit `OC_GST_SYSTEM=1` et ne lance
 jamais `tools/oc_gst_bootstrap.sh` ni ne force de préfixe local : les typelibs
 GI et plugins GStreamer viennent des paquets système (même chemin qu'en dev,
-où `OC_GST_SYSTEM` est absent). Dans le paquet, ne pas passer
-`OC_GST_SYSTEM=0` : `tools/oc_gst_bootstrap.sh` n'est pas livré et le préfixe
-local n'existe pas ; le mode développement (`OC_GST_SYSTEM` absent) garde le
-bootstrap local.
+où `OC_GST_SYSTEM` est absent). Le bootstrap est désormais livré dans
+`/opt/oconnect/tools/` et, s'il manque, `oc_gst_env.sh` retombe silencieusement
+sur le mode système ; le mode développement (`OC_GST_SYSTEM` absent) garde le
+bootstrap local dans `~/.local/share/oconnect/gst-sysroot`.
 
 ## Tests
 

@@ -58,11 +58,14 @@ class Request:
 
 
 def decode_params(raw: str) -> dict:
-    """`params=` -> objet JSON.
+    """`params=` -> objet JSON ({} pour toute autre valeur JSON).
 
     `base64(JSON.stringify(obj))` pour `scope=1|2|9|10`, `base64(encodeURIComponent(
     JSON.stringify(obj)))` pour `scope=5` (§2.1) : les deux formes sont acceptées.
     Les `}}` parasites de l'officiel sortent de l'alphabet base64 et sont ignorés.
+    L'UI 16.0.33 envoie `base64(JSON.stringify(""))` (= `IiI=`) pour les routes
+    sans paramètres (`/stop_all_cast`, `/stop_mirror`) : la chaîne vide est un
+    paramètre absent, pas une erreur 400.
     """
     if not raw:
         return {}
@@ -87,7 +90,9 @@ def decode_params(raw: str) -> dict:
             continue
         if isinstance(value, dict):
             return value
-    raise HttpError(400, f"params n'est pas un objet JSON: {blob[:64]!r}")
+        if value is None or isinstance(value, (str, int, float, bool, list)):
+            return {}
+    raise HttpError(400, f"params n'est pas du JSON: {blob[:64]!r}")
 
 
 def parse_query(query: str) -> dict:

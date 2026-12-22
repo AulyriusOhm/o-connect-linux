@@ -353,10 +353,34 @@ def source_scheme(source):
     return urllib.parse.urlsplit(str(source).strip()).scheme.lower()
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+ROOT_STAGE_DIR = "/root/.cache/oconnect"
+
+
+def plain_http_allowed(url) -> bool:
+    """`http://` en clair seulement vers la boucle locale (tests) ou sur
+    `OC_UPDATE_ALLOW_HTTP=1` : un manifeste falsifié par un MITM mènerait à une
+    installation root."""
+    if os.environ.get("OC_UPDATE_ALLOW_HTTP", "").strip() == "1":
+        return True
+    host = (urllib.parse.urlsplit(str(url).strip()).hostname or "").lower().strip("[]")
+    return host in LOOPBACK_HOSTS
+
+
 def check_source_supported(source):
     scheme = source_scheme(source)
     if scheme not in ("", "file", "http", "https"):
         raise UpdateError(f"schéma d'URL non pris en charge : {scheme}")
+    if scheme == "http" and not plain_http_allowed(source):
+        raise UpdateError("manifeste http:// refusé hors boucle locale "
+                          "(https:// requis, ou OC_UPDATE_ALLOW_HTTP=1)")
+
+
+def check_package_url(url) -> str:
+    if is_http_url(url) and source_scheme(url) == "http" and not plain_http_allowed(url):
+        raise UpdateError("URL de paquet http:// refusée hors boucle locale "
+                          "(https:// requis, ou OC_UPDATE_ALLOW_HTTP=1)")
+    return url
 
 
 def is_http_url(url):
@@ -388,12 +412,12 @@ def resolve_url(base, ref):
     if ref_scheme == "file" and is_http_url(base):
         raise UpdateError("URL de paquet file:// refusée depuis un manifeste http(s)")
     if ref_scheme in ("http", "https", "file"):
-        return ref
+        return check_package_url(ref)
     if ref_scheme:
         raise UpdateError(f"schéma d'URL non pris en charge : {ref_scheme}")
     base = str(base).strip()
     if is_http_url(base) or is_file_url(base):
-        return urllib.parse.urljoin(base, ref)
+        return check_package_url(urllib.parse.urljoin(base, ref))
     if os.path.isabs(ref):
         return ref
     return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(base)), ref))
@@ -643,14 +667,29 @@ def _unlink_quiet(path):
         pass
 
 
-def install_argv(distro, path):
-    if distro == "debian":
-        return ["pkexec", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", path]
-    if distro == "fedora":
-        return ["pkexec", "dnf", "install", "-y", path]
-    if distro == "suse":
-        return ["pkexec", "zypper", "--non-interactive", "install", "--force-resolution", path]
-    raise UpdateError(f"distribution non prise en charge : {distro}")
+def install_argv(distro, path, sha256=""):
+    """`pkexec sh -c …` : copie du paquet dans un dossier **root**, vérification du
+    SHA-256 **sur la copie** puis installation. Le cache utilisateur est
+    inscriptible par l'utilisateur : vérifier avant pkexec laissait une fenêtre
+    de remplacement du fichier (TOCTOU) avant lecture par root."""
+    digest = (sha256 or "").strip().lower()
+    if not digest:
+        raise UpdateError("manifeste sans sha256 : installation refusée")
+    managers = {
+        "debian": 'exec env DEBIAN_FRONTEND=noninteractive apt-get install -y "$STAGE/$2"',
+        "fedora": 'exec dnf install -y "$STAGE/$2"',
+        "suse": 'exec zypper --non-interactive install --force-resolution "$STAGE/$2"',
+    }
+    if distro not in managers:
+        raise UpdateError(f"distribution non prise en charge : {distro}")
+    script = (
+        f'set -eu; STAGE={ROOT_STAGE_DIR}; install -d -m 700 "$STAGE"; '
+        'install -m 644 "$1" "$STAGE/$2"; cd "$STAGE"; '
+        'printf \'%s  %s\\n\' "$3" "$2" | sha256sum -c - >/dev/null; '
+        + managers[distro]
+    )
+    return ["pkexec", "sh", "-c", script, "oconnect-update",
+            os.path.abspath(path), os.path.basename(path), digest]
 
 
 def notify(cfg, logger, title, body):
@@ -775,7 +814,7 @@ def cmd_install(cfg, logger):
     print(f"Mise à jour {manifest['version']} disponible (version installée : {current})")
     pkg_path = download_package(manifest["package"], cfg["cache_dir"], cfg["token"], cfg["timeout"], logger)
     abs_path = os.path.abspath(pkg_path)
-    argv = install_argv(distro, abs_path)
+    argv = install_argv(distro, abs_path, manifest["package"].get("sha256", ""))
 
     if cfg["dry_run"]:
         printable = shlex.join(argv)

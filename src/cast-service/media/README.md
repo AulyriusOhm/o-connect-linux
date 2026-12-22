@@ -131,7 +131,7 @@ attend son thread interne : le faire depuis la boucle GLib la bloque).
 ## Pipeline (`pipeline.py`)
 
 ```
-webrtcbin name=pc            STUN unique : stun://stun.l.google.com:19302 (aucun TURN)
+webrtcbin name=pc            STUN unique : aucun par défaut (LAN-only, `CAST_STUN_SERVER` pour en imposer un ; ex. stun://stun.l.google.com:19302), aucun TURN
  ├─ H265 : rtph265depay ! h265parse ! libde265dec
  ├─ H264 : rtph264depay ! h264parse ! openh264dec
  ├─ VP8  : rtpvp8depay  ! vp8dec

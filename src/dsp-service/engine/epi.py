@@ -24,6 +24,8 @@ import struct
 import time
 from typing import Callable, Optional
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from . import cast as cast_mod
 from . import tl
 
@@ -68,12 +70,126 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+CAPEX_TAG = 0x08
+CAPEX_QUERY, CAPEX_RESPONSE, CAPEX_UPDATE, CAPEX_CONFIRM = 1, 2, 3, 4
+CAPEX_CHECKSUM_QTYPES = (2, 3)
+
+
+def _capex_read_str(buf: bytes, pos: int) -> tuple[str, int]:
+    end = buf.find(b";", pos)
+    if end < 0:
+        return buf[pos:].decode("utf-8", "replace"), len(buf)
+    return buf[pos:end].decode("utf-8", "replace"), end + 1
+
+
+def _capex_parse_agents(buf: bytes, pos: int, count: int) -> tuple[list, int]:
+    agents = []
+    for _ in range(count):
+        if pos + 2 > len(buf):
+            raise ValueError("agentId tronqué")
+        agent_id = int.from_bytes(buf[pos:pos + 2], "big")
+        pos += 2
+        if pos < len(buf) and buf[pos] == 0x3D:
+            profile_id = buf[pos:pos + 17].decode("utf-8", "replace")
+            pos += 17
+            agents.append({"agent_id": agent_id, "profile_id": profile_id,
+                           "short_id": True})
+            continue
+        profile_id, pos = _capex_read_str(buf, pos)
+        if pos + 5 > len(buf):
+            raise ValueError("agent tronqué")
+        version = int.from_bytes(buf[pos:pos + 2], "big")
+        role = buf[pos + 2]
+        timeout = int.from_bytes(buf[pos + 3:pos + 5], "big")
+        pos += 5
+        agents.append({"agent_id": agent_id, "profile_id": profile_id,
+                       "version": version, "role": role, "timeout": timeout})
+    return agents, pos
+
+
+def capex_decode(body: bytes) -> Optional[dict]:
+    """Décode une trame Capex (EPI type 0, tag 0x08) du 17.x.
+
+    Format reversé dans `com/oplus/pantaconnect/datatrans/service/f.java`
+    (`ServiceExpFrameUtils`) et `security/d.java` :
+    `08 | msgType u8 | queryType u8 | [checksum u32 BE] | ...`.
+    QUERY : compteur 1 o. (0..255) puis chaînes `;`-terminées ;
+    RESPONSE/UPDATE : compteur u16 BE puis groupes (app, friendly, agents).
+    """
+    if len(body) < 3 or body[0] != CAPEX_TAG:
+        return None
+    p = body[1:]
+    out: dict = {"msg_type": p[0], "query_type": p[1], "checksum": None,
+                 "records": [], "groups": []}
+    pos = 2
+    try:
+        if p[1] in CAPEX_CHECKSUM_QTYPES:
+            if len(p) < pos + 4:
+                out["truncated"] = True
+                return out
+            out["checksum"] = int.from_bytes(p[pos:pos + 4], "big")
+            pos += 4
+        if p[0] == CAPEX_QUERY:
+            count = p[pos] if pos < len(p) else 0
+            pos += 1 if pos < len(p) else 0
+            for _ in range(count):
+                value, pos = _capex_read_str(p, pos)
+                out["records"].append(value)
+        elif p[0] in (CAPEX_RESPONSE, CAPEX_UPDATE):
+            if pos + 2 > len(p):
+                out["truncated"] = True
+                return out
+            count = int.from_bytes(p[pos:pos + 2], "big")
+            pos += 2
+            for _ in range(count):
+                app, pos = _capex_read_str(p, pos)
+                friendly, pos = _capex_read_str(p, pos)
+                if pos + 2 > len(p):
+                    raise ValueError("groupe tronqué")
+                n_agents = int.from_bytes(p[pos:pos + 2], "big")
+                pos += 2
+                agents, pos = _capex_parse_agents(p, pos, n_agents)
+                out["groups"].append({"app": app, "friendly": friendly,
+                                      "agents": agents})
+        else:
+            out["tail"] = p[pos:].hex()
+    except (IndexError, ValueError):
+        out["truncated"] = True
+    return out
+
+
+def capex_response(groups: list, query_type: int = 3, checksum: int = 0) -> bytes:
+    """Construit une réponse Capex (msgType=2) à partir de groupes de profils."""
+    qtype = query_type if query_type in CAPEX_CHECKSUM_QTYPES else 3
+    out = bytearray([CAPEX_TAG, CAPEX_RESPONSE, qtype])
+    if qtype in CAPEX_CHECKSUM_QTYPES:
+        out += int(checksum).to_bytes(4, "big")
+    out += len(groups).to_bytes(2, "big")
+    for group in groups:
+        out += str(group.get("app", "")).encode() + b";"
+        out += str(group.get("friendly", "")).encode() + b";"
+        agents = group.get("agents") or []
+        out += len(agents).to_bytes(2, "big")
+        for agent in agents:
+            out += int(agent.get("agent_id", 0)).to_bytes(2, "big")
+            out += str(agent["profile_id"]).encode() + b";"
+            out += int(agent.get("version", 0x0100)).to_bytes(2, "big")
+            out += bytes([int(agent.get("role", 0)) & 0xFF])
+            out += int(agent.get("timeout", 10)).to_bytes(2, "big")
+    return bytes(out)
+
+
 def build_offer(*, device_id: str, device_name: str, device_type: int,
                 product_id: str, mac_hex: str) -> bytes:
-    """EPI_OFFER (PD Offer) : gabarit de l'offre réelle du téléphone."""
+    """EPI_OFFER (PD Offer) : offre PC au format attendu par `rg.b.d`/`rg.i.b`.
+
+    Le champ MessageType est porté par l'entête `epi_frame`, le corps commence
+    donc par ProtocolVersion (u16 BE), PeerId (36 o.), SapLayerModes puis le
+    bloc de paramètres (`count` + `key|valeur`).
+    """
     peer_id = (b"OAFP_" + device_id.upper().encode() + b"0" * 19)[:36]
     body = bytearray()
-    body += b"\x01" + struct.pack(">H", 10)
+    body += struct.pack(">H", 10)
     body += peer_id
     body += b"\x20"
     params = []
@@ -94,7 +210,6 @@ def build_offer(*, device_id: str, device_name: str, device_type: int,
     body += bytes([len(params)])
     for param in params:
         body += param
-    body += b"\x22\x04"
     return tl.epi_frame(MSG_OFFER, bytes(body))
 
 
@@ -148,6 +263,7 @@ class EpiSession:
         self.connect_notified = False
         self.connect_data: Optional[dict] = None
         self.switch_status_sent: Optional[str] = None
+        self.clipboard_state_topic_sent = False
         self.hb_task: Optional[asyncio.Task] = None
         self.closed = False
 
@@ -247,6 +363,7 @@ class EpiServer:
                  on_kms_trigger: Optional[Callable] = None,
                  on_session_closed: Optional[Callable] = None,
                  on_session_ready: Optional[Callable] = None,
+                 on_topic_sync: Optional[Callable] = None,
                  on_peer: Optional[Callable] = None,
                  product_id: Optional[str] = None,
                  mac_hex: Optional[str] = None) -> None:
@@ -262,6 +379,7 @@ class EpiServer:
         self.on_kms_trigger = on_kms_trigger
         self.on_session_closed = on_session_closed
         self.on_session_ready = on_session_ready
+        self.on_topic_sync = on_topic_sync
         self.on_peer = on_peer
         self.product_id = product_id or os.environ.get("DSP_PRODUCT_ID", "B5339A")
         self.mac_hex = mac_hex or os.environ.get("DSP_MAC", "9c6b002fc7d7")
@@ -270,6 +388,7 @@ class EpiServer:
         self.capex_probe_body = os.environ.get("CAPEX_PROBE_BODY",
                                                "08010300000000").split(",")
         self.capex_resp = os.environ.get("EPI_CAPEX_RESP", "1") != "0"
+        self.capex_profiles = self._load_capex_profiles()
         self.query_reply_mode = os.environ.get("EPI_QUERY_REPLY", "echo")
         self.synergy_hb_secs = float(os.environ.get("SYNERGY_HB_SECS", "2"))
         self.cast_autostart = (os.environ.get("DSP_CAST_AUTOSTART", "0")
@@ -321,6 +440,46 @@ class EpiServer:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    def _load_capex_profiles(self) -> list:
+        raw = os.environ.get("DSP_CAPEX_PROFILES", "").strip()
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            self.log(f"DSP_CAPEX_PROFILES JSON invalide : {exc}")
+            return []
+        if isinstance(data, dict):
+            data = [data]
+        groups = []
+        for group in data if isinstance(data, list) else []:
+            if not isinstance(group, dict) or not group.get("app"):
+                continue
+            agents = [a for a in group.get("agents") or []
+                      if isinstance(a, dict) and a.get("profile_id")]
+            if not agents:
+                continue
+            groups.append({"app": str(group["app"]),
+                           "friendly": str(group.get("friendly", "")),
+                           "agents": agents})
+        return groups
+
+    def _capex_reply_groups(self, decoded: Optional[dict]) -> list:
+        if not self.capex_profiles:
+            return []
+        filters = [str(f).strip().lower()
+                   for f in (decoded or {}).get("records", []) if str(f).strip()]
+        if not filters:
+            return self.capex_profiles
+        groups = []
+        for group in self.capex_profiles:
+            agents = [a for a in group["agents"]
+                      if any(str(a["profile_id"]).lower().startswith(f)
+                             for f in filters)]
+            if agents:
+                groups.append({**group, "agents": agents})
+        return groups
 
     # ------------------------------------------------------------- connexion
     async def _handle(self, reader: asyncio.StreamReader,
@@ -418,13 +577,81 @@ class EpiServer:
             if (reply and body[:2] == b"\x08\x01" and self.capex_resp):
                 self._spawn(self._late_confirm(session))
             return reply
+        reply = self._ptc_handle(session, bytes([msg_type]) + body)
+        if reply is not None:
+            return reply
         session.log(f"type EPI inconnu {msg_type}")
+        return None
+
+    def _ptc_handle(self, session: EpiSession,
+                    payload: bytes) -> Optional[bytes]:
+        """Trame PTC datatrans (ProtocolHeader) transportée par l'EPI.
+
+        `[0]` b0 = (frameType<<4) | ((sessionId>>6)&0x0F) ; `[1]` b1 =
+        ((sessionId&0x3F)<<2) | frag. DATA (frameType 0) : seq u16 BE, flags
+        (0x04 = chiffré), puis soit clair, soit t u64 BE + AES-GCM (AppCipher,
+        clé/IV/AAD = HMAC-SHA512(ksc, qcqs || t_be8)). CONTROL (frameType 1) :
+        ackType u8 + seq u16 BE, en clair. On acquitte les DATA par un
+        BLOCK_ACK (frameType 1, ackType 1) sinon le téléphone retransmet.
+        """
+        if len(payload) < 2:
+            return None
+        b0, b1 = payload[0], payload[1]
+        version = (b0 >> 5) & 7
+        frame_type = (b0 >> 4) & 1
+        session_id = ((b0 & 0x0F) << 6) | ((b1 & 0xFC) >> 2)
+        frag = b1 & 3
+        if version != 0 or frag != 0:
+            return None
+        if frame_type == 1:
+            ack = payload[2] if len(payload) > 2 else -1
+            seq = int.from_bytes(payload[3:5], "big") if len(payload) >= 5 else -1
+            session.log(f"PTC CONTROL session={session_id} ackType={ack} "
+                        f"seq={seq} len={len(payload)}")
+            return None
+        if len(payload) < 4:
+            return None
+        seq = int.from_bytes(payload[2:4], "big")
+        flag = payload[4] if len(payload) > 4 else 0
+        plain: Optional[bytes] = None
+        if flag & 0x04:
+            if len(payload) >= 5 + 8 + 16 and session.ksc and session.qcqs:
+                t = int.from_bytes(payload[5:13], "big")
+                digest = hmac.new(session.ksc,
+                                  session.qcqs + t.to_bytes(8, "big"),
+                                  hashlib.sha512).digest()
+                key, iv, aad = digest[:16], digest[16:28], digest[28:48]
+                try:
+                    plain = AESGCM(key).decrypt(iv, payload[13:], aad)
+                except Exception as exc:  # noqa: BLE001
+                    session.log(f"PTC déchiffrement ÉCHEC session={session_id} "
+                                f"seq={seq} t={t}: {exc!r}")
+            else:
+                session.log("PTC chiffré sans ksc/qcqs — ignoré")
+        else:
+            plain = payload[5:] if len(payload) > 5 else b""
+        if plain is not None:
+            session.log(f"PTC DATA session={session_id} seq={seq} "
+                        f"flag={flag:#04x} len={len(payload)} "
+                        f"clair({len(plain)}o)={plain.hex()} "
+                        f"txt={plain!r}")
+        ack = bytes([0x10 | ((session_id >> 6) & 0x0F),
+                     ((session_id & 0x3F) << 2) & 0xFC, 1,
+                     (seq >> 8) & 0xFF, seq & 0xFF])
+        session.log(f"PTC BLOCK-ACK session={session_id} seq={seq} {ack.hex()}")
+        session.send_raw(tl.epi_frame(ack[0], ack[1:]))
         return None
 
     # ------------------------------------------------------- type 0 / Capex
     async def _on_query(self, session: EpiSession, body: bytes) -> Optional[bytes]:
         if body[:1] == b"\x20":
             await self._on_tl(session, body)
+            return None
+        if len(body) > 10 and body[0] == 0x04 and body[1] == 0x01:
+            resp = self._af_accept_service_conn(session, body)
+            if resp is not None:
+                return tl.epi_frame(MSG_QUERY, resp)
+            session.log(f"TYPE0 AF msg non traité len={len(body)} body={body[:160].hex()}")
             return None
         if len(body) > 1 and body[0] == 0x10 and body[1] in (0x01, 0x02):
             session.log(f"TYPE0 body={body[:120].hex()}"
@@ -439,21 +666,87 @@ class EpiServer:
                 session.capex_probed = True
                 self._spawn(self._capex_probe(session))
         elif len(body) > 2 and body[0] == 0x08:
-            session.log(f"CAPEX msgType={body[1]} queryType={body[2]} "
-                        f"head={body[:16].hex()}")
-            if body[1] == 1 and self.capex_resp:
-                resp = bytes.fromhex("080203000000000000")
-                session.log(f"CAPEX-RESPONSE (0 service) {resp.hex()}")
+            decoded = capex_decode(body)
+            detail = ""
+            if decoded:
+                if decoded["query_type"] in CAPEX_CHECKSUM_QTYPES:
+                    detail += f" checksum={decoded.get('checksum')}"
+                if decoded["msg_type"] == CAPEX_QUERY:
+                    detail += f" filters={decoded.get('records')}"
+                elif decoded.get("groups"):
+                    detail += (" groups=" + str([
+                        (g["app"], g["friendly"],
+                         [a["profile_id"] for a in g["agents"]])
+                        for g in decoded["groups"]]))
+                if decoded.get("truncated"):
+                    detail += " TRONQUE"
+            session.log(f"CAPEX msgType={body[1]} queryType={body[2]}"
+                        f" len={len(body)} body={body[:512].hex()}"
+                        f"{'…' if len(body) > 512 else ''}{detail}")
+            if body[1] == CAPEX_QUERY and self.capex_resp:
+                groups = self._capex_reply_groups(decoded)
+                if groups:
+                    resp = capex_response(groups, query_type=body[2])
+                    session.log(
+                        f"CAPEX-RESPONSE ({len(groups)} groupe(s), "
+                        f"{sum(len(g['agents']) for g in groups)} agent(s)) "
+                        f"{resp[:200].hex()}")
+                else:
+                    resp = bytes.fromhex("080203000000000000")
+                    session.log(f"CAPEX-RESPONSE (0 service) {resp.hex()}")
                 return tl.epi_frame(MSG_QUERY, resp)
-            if body[1] == 2 and self.capex_resp:
+            if body[1] == CAPEX_RESPONSE and self.capex_resp:
                 session.log(f"CAPEX-REPONSE du téléphone len={len(body)}")
                 return tl.epi_frame(MSG_QUERY,
                                     b"\x08\x04" + struct.pack(">H", 1) + b"\x00")
+        session.log(f"TYPE0 tag non traité {body[:1].hex() or '-'} len={len(body)} "
+                    f"body={body[:160].hex()}{'…' if len(body) > 160 else ''}")
         if self.query_reply_mode == "none":
             return None
         out = (body if self.query_reply_mode == "echo"
                else bytes.fromhex(self.query_reply_mode))
         return tl.epi_frame(MSG_QUERY, out)
+
+    def _af_accept_service_conn(self, session: EpiSession,
+                                body: bytes) -> Optional[bytes]:
+        """Accepte un ServiceConnectionRequest AF (EPI type 0 tag 0x04).
+
+        BaseMessage `messageType=1` (d0.E) : remoteAgentId u16, localAgentId u16,
+        profileId ';', nSessions u16, sessionIds u16[], channelId u16[],
+        qos.type u8[], qos.classType u8[], payloadType u8[].
+        Réponse `messageType=2` (rôles inversés) avec status 0 et les mêmes
+        sessionIds, ce qui permet au téléphone d'ouvrir ses canaux OAF.
+        """
+        pos = 2
+        remote = int.from_bytes(body[pos:pos + 2], "big")
+        local = int.from_bytes(body[pos + 2:pos + 4], "big")
+        pos += 4
+        end = body.find(b";", pos)
+        if end < 0:
+            session.log("AF SC-REQUEST profileId non terminé")
+            return None
+        profile = body[pos:end].decode("utf-8", "replace")
+        pos = end + 1
+        n_sessions = int.from_bytes(body[pos:pos + 2], "big")
+        pos += 2
+        sessions = [int.from_bytes(body[pos + 2 * i:pos + 2 * i + 2], "big")
+                    for i in range(n_sessions)]
+        pos += 2 * n_sessions
+        channels = [int.from_bytes(body[pos + 2 * i:pos + 2 * i + 2], "big")
+                    for i in range(n_sessions)]
+        session.log(f"AF SC-REQUEST remote={remote} local={local} "
+                    f"profile={profile!r} sessions={sessions} "
+                    f"channels={channels} len={len(body)}")
+        resp = bytearray(b"\x04\x02")
+        resp += local.to_bytes(2, "big")
+        resp += remote.to_bytes(2, "big")
+        resp += profile.encode("utf-8") + b";"
+        resp += b"\x00"
+        resp += len(sessions).to_bytes(2, "big")
+        for sid in sessions:
+            resp += sid.to_bytes(2, "big")
+        session.log(f"AF SC-RESPONSE accepté {bytes(resp).hex()}")
+        return bytes(resp)
 
     async def _capex_probe(self, session: EpiSession) -> None:
         try:
@@ -605,6 +898,9 @@ class EpiServer:
             outer = json.loads(payload)
         except ValueError:
             return
+        if isinstance(outer, dict) and "data_sync_msg_payload" in outer:
+            self._data_sync(session, outer)
+            return
         if not isinstance(outer, dict) or "dbs_msg_payload" not in outer:
             return
         body = outer.get("dbs_msg_payload")
@@ -635,6 +931,11 @@ class EpiServer:
                     and self.on_kms_trigger is not None):
                 session.kms_sub_retriggered = True
                 self.on_kms_trigger(session, "abonnement Oplus_KeyMouseLink")
+            if self.on_topic_sync is not None:
+                try:
+                    self.on_topic_sync(session)
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"on_topic_sync en échec : {exc!r}")
             return
         if isinstance(body, dict) and body.get("key") is not None:
             topic = ((outer.get("dbs_msg_topic") or {}).get("dbs_topic_name") or "")
@@ -646,6 +947,37 @@ class EpiServer:
                     self.on_databus(session, topic, body, outer)
                 except Exception as exc:  # noqa: BLE001 — le databus ne coupe pas la session
                     session.log(f"on_databus en échec : {exc!r}")
+
+    def _data_sync(self, session: EpiSession, outer: dict) -> None:
+        """`DataSyncMessage` (module 15001) : batterie/écran du téléphone.
+
+        Le 17.x n'envoie plus `batteryInfo` sur le databus après la connexion :
+        la batterie n'arrive que dans ces trames TL (`device_screen_status`,
+        `batteryInfo`), toutes les quelques secondes. On la rejoue sur
+        `Oplus_MacConnect` en clé `batteryInfo` (format du message natif :
+        `type_from`, `batteryLevel`, `batteryCharging`, `deviceId`).
+        """
+        payload = outer.get("data_sync_msg_payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                return
+        if not isinstance(payload, dict):
+            return
+        battery = payload.get("batteryInfo")
+        if not isinstance(battery, dict):
+            return
+        did = (session.device_id or session.peer_id or "").upper()
+        body = {"type_from": 100, **battery, "deviceId": did}
+        value = json.dumps(body, separators=(",", ":"))
+        if self.on_databus is not None:
+            try:
+                self.on_databus(session, "Oplus_MacConnect",
+                                {"key": "batteryInfo", "value": value},
+                                {"dbs_msg_from_device": did})
+            except Exception as exc:  # noqa: BLE001
+                session.log(f"data_sync battery en échec : {exc!r}")
 
     def _synergy_hb_response(self, session: EpiSession, msg: dict) -> None:
         pl = msg.get("payload") or b""
@@ -678,6 +1010,7 @@ class EpiServer:
                 payload = json.dumps(HB_DATA_SYNC, separators=(",", ":")).encode()
                 t = session.send_dbr(tl.MSG_DATA, payload, ids=[session.peer_id])
                 n += 1
-                session.log(f"TL HEARTBEAT 16005 heart_data_query t={t} n={n}")
+                if n == 1 or n % 30 == 0:  # 1 ligne / min au lieu de 1 / 2 s
+                    session.log(f"TL HEARTBEAT 16005 heart_data_query t={t} n={n}")
         except (OSError, asyncio.CancelledError):
             return
