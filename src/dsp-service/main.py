@@ -990,9 +990,11 @@ class DspService:
         gap = self._kms_float(params, "gap", default=0.0)
         display_id = self._kms_int(params, "display_id", "displayId")
         device_id = params.get("device_id")
+        layout = params.get("layout")
         return await self._kms_call("kms_input_text", text, mode=mode, gap=gap,
                                     display_id=display_id,
-                                    device_id=str(device_id) if device_id else None)
+                                    device_id=str(device_id) if device_id else None,
+                                    layout=str(layout) if layout else None)
 
     def set_websocket_status(self, params: Any) -> dict:
         self.websocket_status = params

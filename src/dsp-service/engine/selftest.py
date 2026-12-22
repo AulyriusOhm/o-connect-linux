@@ -852,6 +852,20 @@ async def check_kms(engine, phone, events) -> None:
           and all(f["json"].get("type") == 3 for f in text_frames),
           "text('hi') : touches VK H(72)/I(73) en INJECT type 3", str(seen))
 
+    fr_events = km.text_vk_events("Az-1;", layout="fr")
+    check(fr_events == [(81, True), (87, False), (54, False),
+                        (49, True), (188, False)],
+          "text_vk_events AZERTY fr : A->VK81+Maj, z->VK87, '-'->VK54, "
+          "1->VK49+Maj, ';'->VK188", str(fr_events))
+    codes_fr = await engine._kms.text("Az", layout="fr")
+    fr_frames = [await kms_client_expect(cast_reader, 3) for _ in range(6)]
+    seen_fr = [(f["json"].get("keyCode"), f["json"].get("pressed"))
+               for f in fr_frames]
+    check(codes_fr == [81, 87]
+          and seen_fr == [(160, True), (81, True), (81, False),
+                          (160, False), (87, True), (87, False)],
+          "text('Az', layout=fr) : Maj 160 + VK 81 puis VK 87", str(seen_fr))
+
     sent = await engine.kms_publish_text("bonjour")
     ok_text = await wait_for(lambda: any(
         topic == "Oplus_Cast" and payload.get("key") == "key_events"

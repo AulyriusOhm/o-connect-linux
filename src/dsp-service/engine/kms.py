@@ -126,6 +126,25 @@ _VK_TEXT.update({" ": 0x20, ".": 0xBE, ",": 0xBC, "-": 0xBD, "=": 0xBB,
                  "/": 0xBF, ";": 0xBA, "'": 0xDE, "[": 0xDB, "]": 0xDD,
                  "\\": 0xDC, "`": 0xC0, "\n": 0x0D, "\t": 0x09})
 
+# Disposition AZERTY (fr) : caractère -> (code VK de la touche *physique*
+# QWERTY du téléphone, majuscule requise). Le tél applique sa carte clavier
+# au code Linux injecté ; `VK_Q` produit 'a', `VK_A` produit 'q', etc.
+_VK_FR = {
+    "a": 81, "z": 87, "e": 69, "r": 82, "t": 84, "y": 89, "u": 85,
+    "i": 73, "o": 79, "p": 80, "q": 65, "s": 83, "d": 68, "f": 70,
+    "g": 71, "h": 72, "j": 74, "k": 75, "l": 76, "m": 186,
+    "w": 90, "x": 88, "c": 67, "v": 86, "b": 66, "n": 78,
+    "&": 49, "é": 50, "è": 55, "ç": 57, "à": 48, "ù": 222,
+    " ": 32, ",": 77, ";": 188, ":": 190, "!": 191, ")": 189,
+    "(": 53, '"': 51, "'": 52, "_": 56, "-": 54, "=": 187,
+    "\n": 13, "\t": 9,
+}
+_VK_FR_SHIFT = {
+    "1": 49, "2": 50, "3": 51, "4": 52, "5": 53, "6": 54, "7": 55,
+    "8": 56, "9": 57, "0": 48, ".": 188, "/": 190, "?": 77, "+": 187,
+    "°": 189,
+}
+
 
 class KmsError(ValueError):
     pass
@@ -386,17 +405,52 @@ def vk_code(keycode) -> int:
         f"{', '.join(ANDROID_ONLY_KEYS)} ; utiliser three_finger pour HOME/BACK)")
 
 
-def text_vk(text: str) -> list[int]:
-    codes = []
+def kms_layout(layout: Optional[str] = None) -> str:
+    name = str(layout or os.environ.get("DSP_KMS_LAYOUT") or "us").strip().lower()
+    if name in ("us", "qwerty", "en", "en-us"):
+        return "us"
+    if name in ("fr", "azerty", "fr-fr", "fr_fr", "french", "français",
+                "francais"):
+        return "fr"
+    raise KmsDialectError(
+        f"disposition clavier KMS inconnue : {name!r} (us, fr)")
+
+
+def text_vk_events(text: str,
+                   layout: Optional[str] = None) -> list[tuple[int, bool]]:
+    """Caractères -> suites (code VK, majuscule) selon la disposition du tél."""
+    name = kms_layout(layout)
+    events: list[tuple[int, bool]] = []
     for char in str(text):
-        code = _VK_TEXT.get(char)
-        if code is None and char.isalpha():
-            code = _VK_TEXT.get(char.upper())
-        if code is None:
-            raise KmsDialectError(
-                f"caractère non supporté par le clavier VK : {char!r}")
-        codes.append(code)
-    return codes
+        if name == "fr":
+            if "A" <= char <= "Z":
+                code = _VK_FR.get(char.lower())
+                if code is not None:
+                    events.append((code, True))
+                    continue
+            elif char in _VK_FR:
+                events.append((_VK_FR[char], False))
+                continue
+            elif char in _VK_FR_SHIFT:
+                events.append((_VK_FR_SHIFT[char], True))
+                continue
+        else:
+            if "A" <= char <= "Z":
+                events.append((ord(char), True))
+                continue
+            code = _VK_TEXT.get(char)
+            if code is None and char.isalpha():
+                code = _VK_TEXT.get(char.upper())
+            if code is not None:
+                events.append((code, False))
+                continue
+        raise KmsDialectError(
+            f"caractère non supporté par le clavier VK ({name}) : {char!r}")
+    return events
+
+
+def text_vk(text: str, layout: Optional[str] = None) -> list[int]:
+    return [code for code, _shift in text_vk_events(text, layout)]
 
 
 def cast_body_key(keycode, pressed: bool = True, platform: int = PLATFORM_WINDOWS,
@@ -1022,15 +1076,30 @@ class KmsInputServer:
         return code
 
     async def text(self, text: str, gap: float = 0.0, *,
-                   display_id: Optional[int] = None) -> list[int]:
-        """Texte par touches VK (`INJECT type 3`) sur le canal cast sinon pointeur."""
-        codes = text_vk(text)
-        for i, code in enumerate(codes):
-            await self.key(code, display_id=display_id)
-            if gap and i + 1 < len(codes):
+                   display_id: Optional[int] = None,
+                   layout: Optional[str] = None) -> list[int]:
+        """Texte par touches VK (`INJECT type 3`) sur le canal cast sinon pointeur.
+
+        La disposition (`DSP_KMS_LAYOUT`, `us` par défaut ou `fr` AZERTY)
+        traduit chaque caractère en touche physique + Maj (VK 160) autour des
+        caractères majuscules/ponctuations qui l'exigent.
+        """
+        name = kms_layout(layout)
+        events = text_vk_events(text, layout=name)
+        shift_code = WINDOWS_VK["shift"]
+        for i, (code, shift) in enumerate(events):
+            if shift:
+                await self.send_key(shift_code, True, display_id=display_id)
+            try:
+                await self.send_key(code, True, display_id=display_id)
+                await self.send_key(code, False, display_id=display_id)
+            finally:
+                if shift:
+                    await self.send_key(shift_code, False, display_id=display_id)
+            if gap and i + 1 < len(events):
                 await asyncio.sleep(gap)
-        self.log(f"texte KMS ({len(codes)} touches VK)")
-        return codes
+        self.log(f"texte KMS ({len(events)} touches VK, disposition {name})")
+        return [code for code, _shift in events]
 
     # ----------------------------------------------------------- pointeur
     def _clamp_x(self, x: float) -> float:

@@ -566,18 +566,18 @@ class DspEngine:
                 text = str(event.get("text") or "")
                 if not text:
                     return
-                shift = (bool(event.get("shift"))
-                         and any("A" <= char <= "Z" for char in text))
                 if self._mirror_mods:
                     if not self._kms.connected("cast"):
                         await self.kms_input_text(text, mode="commit")
                         return
                     try:
-                        codes = kms.text_vk(text)
+                        codes = kms.text_vk(text, layout="us")
                     except kms.KmsDialectError as exc:
                         self.log(f"[mirror-input] texte ignoré (modificateur maintenu, "
                                  f"sans touche VK) : {exc!r}")
                         return
+                    shift = (bool(event.get("shift"))
+                             and any("A" <= char <= "Z" for char in text))
                     if shift:
                         await self.kms_key("shift", pressed=True)
                     try:
@@ -588,18 +588,7 @@ class DspEngine:
                         if shift:
                             await self.kms_key("shift", pressed=False)
                     return
-                try:
-                    kms.text_vk(text)
-                except kms.KmsDialectError:
-                    await self.kms_input_text(text, mode="commit")
-                    return
-                if shift:
-                    await self.kms_key("shift", pressed=True)
-                try:
-                    await self.kms_input_text(text, mode="auto")
-                finally:
-                    if shift:
-                        await self.kms_key("shift", pressed=False)
+                await self.kms_input_text(text, mode="auto")
             elif kind == "key":
                 name = str(event.get("name") or "")
                 pressed = event.get("pressed")
@@ -1549,29 +1538,35 @@ class DspEngine:
     async def kms_input_text(self, text: str, mode: str = "auto",
                              gap: float = 0.0,
                              display_id: Optional[int] = None,
-                             device_id: Optional[str] = None) -> dict:
+                             device_id: Optional[str] = None,
+                             layout: Optional[str] = None) -> dict:
         """Texte clavier : touches VK (ASCII) ou IME `key_events` (dispatch 23).
 
         `mode` : `keys` (INJECT type 3), `commit` (databus Oplus_Cast
         `key_events`), `auto` (touches VK si tout est encodable et un canal KMS
         est connecté, sinon `key_events`).
+        `layout` : disposition téléphone (`us` par défaut, `fr` AZERTY) ;
+        `DSP_KMS_LAYOUT` sert de défaut.
         """
         mode = str(mode or "auto").lower()
         if mode not in ("auto", "keys", "commit"):
             raise kms.KmsDialectError(f"mode texte inconnu : {mode!r}")
         if mode in ("auto", "keys"):
             try:
-                codes = kms.text_vk(text)
+                kms.text_vk_events(text, layout=layout)
+                encodable = True
             except kms.KmsDialectError:
                 if mode == "keys":
                     raise
-                codes = None
-            if mode == "auto" and codes is not None and (
+                encodable = False
+            if mode == "auto" and encodable and (
                     self._kms.connected("cast") or self._kms.connected("pointer")):
-                sent = await self._kms.text(text, gap=gap, display_id=display_id)
+                sent = await self._kms.text(text, gap=gap, display_id=display_id,
+                                            layout=layout)
                 return {"text": text, "mode": "keys", "keys": sent}
             if mode == "keys":
-                sent = await self._kms.text(text, gap=gap, display_id=display_id)
+                sent = await self._kms.text(text, gap=gap, display_id=display_id,
+                                            layout=layout)
                 return {"text": text, "mode": "keys", "keys": sent}
         recipients = await self.kms_publish_text(text, device_id)
         if mode == "commit" and not recipients:

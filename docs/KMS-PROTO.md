@@ -224,10 +224,17 @@ up. Un **appui long** = `type 1` down, pause, `type 1` up. Un **glisser** =
 Deux voies dans le code, selon ce que le téléphone attend :
 
 1. **Touches VK par le socket** (`KmsInputServer.text`) : caractères envoyés un
-   par un en `INJECT type 3` down/up (codes VK ASCII, `text_vk`) sur le canal
-   cast s'il est connecté, sinon pointeur — chemin éprouvé 17.7.30
-   (`/type` du pont). Jeu supporté : alphanumériques ASCII, espace et
-   `.,-=/;\'[]\\\`` + `\n\t` ; hors jeu → `KmsDialectError`.
+   par un en `INJECT type 3` down/up sur le canal cast s'il est connecté, sinon
+   pointeur — chemin éprouvé 17.7.30 (`/type` du pont). Le téléphone applique sa
+   carte clavier au code Linux injecté : `DSP_KMS_LAYOUT` choisit la disposition
+   du téléphone (`fr` = AZERTY, `us` = QWERTY par défaut ; `layout` par requête
+   `/kms_text`). Chaque caractère est traduit en touche *physique* QWERTY
+   (`text_vk_events`) et les majuscules/digits/ponctuations qui l'exigent sont
+   encadrés par `VK_LSHIFT` (160) down/up. En `fr` : `A` → VK 81 (`Q` physique)
+   + Maj, `z` → VK 87 (`W`), `m` → VK 186 (`;`), `,` → VK 77 (`M`), `;` → VK 188,
+   `-` → VK 54, `.` → VK 188 + Maj, `1` → VK 49 + Maj ; hors jeu → `KmsDialectError`.
+   Frappe réelle validée sur OPPO 17.x fr-FR (`DSP_KMS_LAYOUT=fr`, `/kms_text`
+   `OK:AZZ123;,.!-=` collé exact dans Keep).
 2. **Databus `Oplus_Cast` clé `key_events`** (dispatch 23, `TYPE_COMMIT_TEXT`) :
    `CastDbsReceiver` route par la clé databus (`CastDispatchMessage` :
    `input_service` 61, `key_events` 23, `pc_control` 60, `cast_ability_sync`
@@ -331,7 +338,8 @@ par `(source, seq)` et `seq` vaut l'horloge en millisecondes.
   `ports["kms"]` / `ports["kms_pointer"]` ; `_on_session_ready` publie
   l'armement via `cast_mod.send_first_rank` (`input_service`) puis
   `session.send_dbs("Oplus_KeyMouseLink", …)`.
-  `DSP_KMS_ENABLE=0` désactive ; `DSP_KMS_PORT=0` / `DSP_KMS_POINTER_PORT=0`
+  `DSP_KMS_ENABLE=0` désactive ; `DSP_KMS_LAYOUT=fr|us` (défaut `us`) ;
+  `DSP_KMS_PORT=0` / `DSP_KMS_POINTER_PORT=0`
   = ports éphémères (tests).
 * API `KmsInputServer` (et enveloppes `DspEngine.kms_*`) : `tap(x, y,
   display_id=None)`, `swipe`, `scroll(delta_x, delta_y)`, `key`, `text`,

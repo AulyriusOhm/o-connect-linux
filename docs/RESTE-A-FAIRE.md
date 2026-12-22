@@ -1,4 +1,4 @@
-# Reste à faire — état au 22/12/2026 (soir)
+# Reste à faire — état au 22/12/2026 (soir, validations réelles ajoutées)
 
 Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = téléphone).
 
@@ -9,7 +9,25 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
 - [x] Presse-papiers texte **tél → PC** et **PC → tél** (databus `Oplus_MacConnect` +
   `clipboard_state_first_time` / `clipboard_state_active` publiés sur `IcdfStatus Init`)
 - [x] Connexion LAN 17.x de bout en bout (WLAN/SCP)
-- [x] `engine.selftest` 305/305 après les correctifs
+- [x] `engine.selftest` 307/307 après les correctifs (dont `DSP_KMS_LAYOUT`)
+- [x] **Validation réelle 22/12 (OPPO 192.168.42.16)** :
+  - presse-papiers sans `IcdfStatus Init` : états publiés à la connexion et au topic
+    sync ; PC→tél `clipboard_data` `OC-CLIP-PC2PHONE-1514` collé dans Keep ;
+    tél→PC copie Keep complète reçue en `clipboard_data` (`source=phone`) et
+    relayée (`databus <- … Oplus_MacConnect -> 1 abonné`) ;
+  - batterie `DataSyncMessage 15001` : `batteryInfo` 100 % rejoué sur databus et
+    `/get_remote_device` (`batteryInfo.batteryLevel=100`) ;
+  - clavier KMS : `DSP_KMS_LAYOUT=fr` (AZERTY), `/kms_text` `OK:AZZ123;,.!-=` exact
+    dans Keep (majuscules/digits/ponctuation corrigés via touches physiques + Maj) ;
+  - arrêt du cast `/stop_mirror` : 1 lien KMS fermé, clavier rendu au tél ;
+    cast relancé → KMS cast reconnecté ;
+  - C1 : `/stop_all_cast?params=IiI=` → 200 `closed=1` (avant 400) ;
+  - M7 : `~/.local/state/oconnect/synergy_cert.pem` présent, wss 8080 à l'écoute ;
+  - cast actif 2 min 21 s : 1re trame décodée après interaction tél, aucun
+    `connection-state FAILED` / faux échec WebRTC ;
+  - multi-device : second pair simulé `B2C3D4E5F607` (127.0.0.1) connecté en même
+    temps que le téléphone réel ; `publish_message_to_device` ciblé livré à 1 seul
+    destinataire ; fermeture du second laisse le téléphone réel connecté.
 
 ## 2. Déploiement / robustesse
 
@@ -35,9 +53,13 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
 - [x] **Cas « base téléphone vierge »** : `clipboard_state_first_time` et
   `clipboard_state_active` sont publiés dès la connexion (`_on_session_ready`), à
   l'abonnement databus du téléphone (`on_topic_sync`) et sur `IcdfStatus Init`
-  (`DspEngine._publish_clipboard_state`). Selftest engine +2 (305/305).
-  → reste une revalidation sur téléphone réel avec DB vierge.
-- [ ] **Test multi-device** (autre téléphone / autre IP) : non fait (matériel).
+  (`DspEngine._publish_clipboard_state`). Selftest engine +2 (307/307 avec DSP_KMS_LAYOUT).
+  → revalidé en réel le 22/12 sans `IcdfStatus Init` (états publiés à la connexion
+  et au topic sync ; PC→tél et tél→PC opérationnels).
+- [x] **Test multi-device** : validé sur la pile vivante avec le téléphone réel
+  (192.168.42.16) + second pair simulé `B2C3D4E5F607` (127.0.0.1) : deux sessions
+  simultanées, publication ciblée isolée (1 destinataire), déconnexion du second
+  sans impact sur le premier.
 
 ## 3. Fonctionnalités 17.x non implémentées
 
@@ -58,12 +80,16 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
 - [ ] **`oshareDownload` (1004)** : plus d'échec immédiat — le shim attend un `1004`
   entrant (résolution `TASK_SUCCESS`), annulable (`oshareCancelTask`) ou timeout typé
   (`TASK_FAILED`). Aucun flux 1004 réel tant qu'ICDF n'est pas implémenté.
-- [ ] **Miroir / cast** : revalider en réel le C2 (« échec WebRTC » pendant que la
-  vidéo circule + reprise) et C2.2 (chaîne d'erreur instrumentée, à reproduire) ;
-  M7 (cert wss) et C1 (`/stop_all_cast`) corrigés à retester avec l'UI.
-- [ ] **KMS / clavier** : revalider frappe PC → tél, relâchement du clavier à l'arrêt
-  du cast, ré-armement plafonné (backoff).
-- [ ] **Batterie** : valider en réel le correctif `DataSyncMessage` 15001 (batterie à jour).
+- [x] **Miroir / cast** : C1 (`/stop_all_cast` params `IiI=`) → 200 `closed=1` ;
+  M7 cert wss dans `~/.local/state/oconnect/` + wss 8080 à l'écoute ; cast actif
+  2 min 21 s sans `connection-state FAILED` ni faux échec WebRTC (C2.1 vérifié en
+  réel et selftest) ; C2.2 `_handle_error` journalise entrée + sortie sur
+  `disconnected` (aucune erreur ICE déclenchée pendant la session réelle).
+- [x] **KMS / clavier** : `DSP_KMS_LAYOUT=fr` + touches physiques/Maj ; frappe réelle
+  `OK:AZZ123;,.!-=` exacte dans Keep ; `/stop_mirror` ferme le lien KMS et rend le
+  clavier au tél ; relance cast → KMS reconnecté (re-armement).
+- [x] **Batterie** : `DataSyncMessage 15001` rejoué (`batteryInfo` 100 %) →
+  `/get_remote_device` à jour.
 - [ ] `incallui_info` 17.x (dépend du canal B), notifications `SYNERGY_NOTIFICATION_ADD`
   (aucun service 17.x ne l'émet), `VerificationCode` à vérifier sur flux réel.
 
@@ -102,7 +128,7 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
 
 ## 5. Hygiène / vérifications
 
-- [x] Selftests rejoués (22/12) : engine 305/305, dsp 156/156, filetransfer 96/96,
+- [x] Selftests rejoués (22/12) : engine 307/307, dsp 156/156, filetransfer 96/96,
   rc 68/68, odmf 118/118, cast ipc 54/54, media OK, e2e 58/58, trigger 35/35,
   update 297/297, shim 226/226, ui-cleanup 22/22, `verify.js` OK.
   `lifecycle-selftest.sh` non exécutable ici (`wmctrl` absent).
