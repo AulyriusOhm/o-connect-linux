@@ -61,13 +61,23 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
   simultanées, publication ciblée isolée (1 destinataire), déconnexion du second
   sans impact sur le premier.
 
-## 3. Fonctionnalités 17.x non implémentées
+## 3. Fonctionnalités 17.x non implémentées — À FAIRE PLUS TARD
 
-- [ ] **Fichiers tél → PC / PC → tél** : transport **ICDF gRPC** (canal OAF 104 :
-  en-tête session / chiffrement / décompression / HTTP/2) + provider `FileService`
-  (readFile/writeFile) et `ClipboardFileService` (presse-papiers fichiers). Toujours
-  bloqué : le 17.x n'émet pas de `1004` canal B (transfert via ICDF). Voir
-  `docs/FILE-TRANSFER.md`, `docs/livrables-2026-12-18/icdf_proto.md`.
+- [ ] **PRIORITÉ — ICDF gRPC canal 104 et `file_transfer` wss 8080** (à reprendre
+  plus tard ; le téléphone 17.x n'ouvre ni le canal B wss 8080 ni de `1004`) :
+  1. décoder/implémenter le **transport EPI `msgType 15`** (canal de service OAF :
+     session/chiffrement/décompression, guidé par `docs/ghidra-17/README.md` §7
+     et `docs/REVISION-BOGUES.md` — frames types 8/15 observées) ;
+  2. porter **HTTP/2 gRPC** sur ce canal + messages protobuf `Fileservice`
+     (`FileInfo`, `FileData`, `FileResult`, `FileStatus`) et `ClipboardFileService`
+     (`getUriContent`) sur le **canal 104** (`docs/livrables-2026-12-18/icdf_proto.md`) ;
+  3. exposeur/provider PC `FileService` (`createFile`, `openFile`, `readFile`,
+     `writeFile`, `deleteFile`) et `ClipboardFileService` ;
+  4. tester le **transfert réel de fichiers** tél → PC (`1004`/écriture) et
+     PC → tél (`2001`/lecture/écriture) sur l'OPPO 17.x ;
+  5. sinon, débloquer `file_transfer` via le canal B `wss://<PC>:8080` (ouverture
+     par le tél 17.x : découverte ONet/OAF/TLS) — ou basculer définitivement sur ICDF.
+  Voir `docs/FILE-TRANSFER.md`, `docs/RESTE-A-FAIRE.md` §3.
 - [x] **Explorateur de fichiers de l'UI** : `sendMsg` du shim n'est plus un no-op
   (`file.root`, `file.path.list`/`file.select.path`, `file.category.query`,
   `file.recently.list`, `app.permissions`, `init.capability.sync`, `file.list.search`
@@ -76,7 +86,7 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
   pas les fichiers du téléphone (ICDF requis). 8 vérifications shim (226/226).
   → rendu dans l'UI réelle à confirmer.
 - [ ] `file_transfer` via canal B `wss://<PC>:8080` (le 17.x ne l'ouvre pas :
-  découverte ONet/OAF/TLS) — ou basculer sur ICDF.
+  découverte ONet/OAF/TLS) — ou basculer sur ICDF (voir priorité ci-dessus).
 - [ ] **`oshareDownload` (1004)** : plus d'échec immédiat — le shim attend un `1004`
   entrant (résolution `TASK_SUCCESS`), annulable (`oshareCancelTask`) ou timeout typé
   (`TASK_FAILED`). Aucun flux 1004 réel tant qu'ICDF n'est pas implémenté.
@@ -92,6 +102,10 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
   `/get_remote_device` à jour.
 - [ ] `incallui_info` 17.x (dépend du canal B), notifications `SYNERGY_NOTIFICATION_ADD`
   (aucun service 17.x ne l'émet), `VerificationCode` à vérifier sur flux réel.
+- [ ] C2.2 : reproduire une vraie erreur ICE (`connection-state FAILED`) pour
+  déclencher `_handle_error` en réel (instrumentation en place, selftest OK).
+- [ ] Reconstruire le DEB (`dpkg-deb` absent sur cette machine) et rejouer
+  `lifecycle-selftest.sh` sur une machine avec `wmctrl`.
 
 ## 4. Bogues mineurs (revue du 20/12, `docs/REVISION-BOGUES.md`)
 
@@ -139,5 +153,6 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
   `linker.apk`, `AF17.apk`, `OPSynergy17.apk`, `apk_scan/`, `af17_jadx/`,
   `opsyn_jadx/`, `main_connect4.log`, `oc_env.sh`, sockets/identités morts,
   dossiers `dsp-engine-selftest-*`.
-- [ ] Remettre le presse-papiers du téléphone/PC en état (textes de test laissés dans Keep) :
-  non fait (téléphone non sollicité).
+- [x] Téléphone nettoyé après validation (23/12) : `stay_on_while_plugged_in`
+  remis à 0, note de test Keep supprimée, `/sdcard/ui.xml` et
+  `/data/local/tmp/phone_usb_ui.xml` supprimés, pile PC arrêtée (`oconnect stop`).
