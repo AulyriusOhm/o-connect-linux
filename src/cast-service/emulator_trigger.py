@@ -20,13 +20,15 @@ Env :
     du dépôt le 19/12) :
     `OC_LAN_HOST_IP` (`192.168.42.1`), `OC_CAST_MAC` (`AABBCCDDEEFF`),
     `OC_CAST_DEV_ID` (`9F0928687F48`), `OC_CAST_DEV_TYPE` (`6`),
-    `OC_CAST_DEV_NAME` (`DeepPurple`).
+    `OC_CAST_DEV_NAME` (sinon nom du PC annoncé par DSP).
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import shlex
+import socket
 import subprocess
 import threading
 from typing import Callable, Optional
@@ -40,7 +42,6 @@ DEFAULT_CAST_IP = "192.168.42.1"
 DEFAULT_CAST_MAC = "AABBCCDDEEFF"
 DEFAULT_CAST_DEV_ID = "9F0928687F48"
 DEFAULT_CAST_DEV_TYPE = "6"
-DEFAULT_CAST_DEV_NAME = "DeepPurple"
 
 SERVICE = "com.oplus.linker/.synergy.castengine.engine.pc.PcCastEngineService"
 ACTION = "dev.trigger.near"
@@ -66,6 +67,15 @@ def timeout_seconds() -> float:
     return value if value > 0 else DEFAULT_TIMEOUT
 
 
+def device_name() -> str:
+    for value in (os.getenv("OC_CAST_DEV_NAME"), os.getenv("DSP_DEVICE_NAME"),
+                  os.getenv("OCONNECT_DEVICE_NAME"), socket.gethostname()):
+        name = (value or "").strip()
+        if name and name.isprintable():
+            return name
+    return "O+ Connect"
+
+
 def command() -> list[str]:
     """Arguments adb du trigger (extras identiques au script historique scripts/oc-emulator-up.sh, retiré du dépôt le 19/12)."""
     return [
@@ -82,7 +92,7 @@ def command() -> list[str]:
         "--ei", "OAFBackGroundScanDeviceType",
         str(os.environ.get("OC_CAST_DEV_TYPE") or DEFAULT_CAST_DEV_TYPE),
         "--es", "OAFBackGroundScanKSCDeviceName",
-        os.environ.get("OC_CAST_DEV_NAME") or DEFAULT_CAST_DEV_NAME,
+        shlex.quote(device_name()),
     ]
 
 

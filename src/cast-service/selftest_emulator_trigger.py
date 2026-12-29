@@ -14,6 +14,8 @@ import contextlib
 import json
 import logging
 import os
+import shlex
+import socket
 import stat
 import sys
 import tempfile
@@ -34,7 +36,7 @@ ENV_KEYS = (
     "OC_EMULATOR_CAST_TRIGGER", "OC_EMULATOR_SERIAL", "ADB",
     "OC_EMULATOR_TRIGGER_TIMEOUT", "OC_LAN_HOST_IP", "OC_CAST_MAC",
     "OC_CAST_DEV_ID", "OC_CAST_DEV_TYPE", "OC_CAST_DEV_NAME",
-    "SYNERGY_TRIGGER_FILE",
+    "SYNERGY_TRIGGER_FILE", "DSP_DEVICE_NAME", "OCONNECT_DEVICE_NAME",
 )
 
 
@@ -154,13 +156,15 @@ def check_defaults() -> None:
             "--es", "OAFBackGroundScanRemoteMAC", "AABBCCDDEEFF",
             "--es", "OAFBackGroundScanDeviceID", "9F0928687F48",
             "--ei", "OAFBackGroundScanDeviceType", "6",
-            "--es", "OAFBackGroundScanKSCDeviceName", "DeepPurple",
+            "--es", "OAFBackGroundScanKSCDeviceName", shlex.quote(socket.gethostname()),
         ]
         check(argv == expected, "commande adb du trigger 14.x exacte",
               " ".join(argv[1:]))
         check(emulator_trigger.timeout_seconds() == 5.0,
               "timeout par défaut 5 s", str(emulator_trigger.timeout_seconds()))
 
+    with env({"DSP_DEVICE_NAME": "PC du salon", "OCONNECT_DEVICE_NAME": "Autre"}):
+        check(emulator_trigger.command()[-1] == "'PC du salon'", "nom DSP protégé pour adb shell")
     with env({"OC_EMULATOR_CAST_TRIGGER": "0"}):
         check(not emulator_trigger.enabled(), "OC_EMULATOR_CAST_TRIGGER=0 -> désactivé")
     with env({"ADB": "/opt/adb", "OC_EMULATOR_SERIAL": "10.0.0.7:5555",

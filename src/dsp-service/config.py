@@ -1,7 +1,7 @@
 """Configuration de dsp-service : chemins IPC, identité ODMF, device local.
 
 Transports locaux : CONTRATS-DSP §1. Identité ODMF : CONTRATS-DSP §2.4 (publiée par
-cast-service). Device local : CONTRATS-DSP §2.3 (`DeepPurple` par défaut).
+cast-service). Device local : CONTRATS-DSP §2.3 (nom d’hôte par défaut).
 """
 
 from __future__ import annotations
@@ -21,10 +21,16 @@ IDENTITY_PATH = (os.environ.get("DSP_IDENTITY_PATH")
                  or "/tmp/oplus-cast-identity.json")
 
 # --- device local (CONTRATS-DSP §2.3) ---------------------------------------
-# Nom produit par défaut, surchargeable OCONNECT_DEVICE_NAME / DSP_DEVICE_NAME.
-DEVICE_NAME = (os.environ.get("DSP_DEVICE_NAME")
-               or os.environ.get("OCONNECT_DEVICE_NAME")
-               or "DeepPurple")
+def device_name() -> str:
+    for value in (os.getenv("DSP_DEVICE_NAME"), os.getenv("OCONNECT_DEVICE_NAME"),
+                  socket.gethostname()):
+        name = (value or "").strip()
+        if name and name.isprintable():
+            return name
+    return "O+ Connect"
+
+
+DEVICE_NAME = device_name()
 # Identifiant 12 hex du PC éprouvé avec l'émulateur (legacy epi_tl.OUR_ID).
 DEVICE_ID = os.environ.get("DSP_DEVICE_ID", "9f0928687f48")
 DEVICE_TYPE = int(os.environ.get("DSP_DEVICE_TYPE", "1"))

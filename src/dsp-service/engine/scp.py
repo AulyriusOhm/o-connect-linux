@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from config import DEVICE_NAME
 from . import ukey2
 
 CURVE = ec.SECP256R1()
@@ -223,7 +224,7 @@ class ScpResponder:
                  log: Callable[[str], None],
                  identity_path: Optional[str] = None,
                  legacy_identity: Optional[str] = None,
-                 device_name: str = "DeepPurple",
+                 device_name: str = DEVICE_NAME,
                  model_id: str = "000000",
                  on_peer: Optional[Callable[[str, str], None]] = None,
                  require_authorization: bool = False,
@@ -231,7 +232,7 @@ class ScpResponder:
         self.device_id = device_id.upper()
         self.ksc = ksc
         self.alias = alias
-        self.device_name = device_name or "DeepPurple"
+        self.device_name = device_name or DEVICE_NAME
         self.model_id = model_id or "000000"
         self.log = log
         self.identity_path = identity_path or "/tmp/oplus-dsp-scp-identity.pem"

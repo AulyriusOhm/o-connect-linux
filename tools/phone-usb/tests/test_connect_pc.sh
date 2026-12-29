@@ -43,7 +43,7 @@ reset_case() {
 
 run_connect() {
   env ADB="$FAKE" PHONE_SERIAL=TEST PHONE_UI_DUMP="$UI" PHONE_SHOT_DIR="$SHOTS" \
-    PHONE_POST_WAIT=0 \
+    PHONE_POST_WAIT=0 PHONE_DEVICE_TEXT=DeepPurple \
     FAKE_ADB_LOG="$LOG" FAKE_ADB_TAPS="$TAPS" FAKE_ADB_STATE="$STATE" \
     FAKE_ADB_FIXTURES="$HERE/fixtures" \
     "$@" >"$OUT" 2>&1

@@ -108,6 +108,7 @@ import subprocess
 import uuid
 from typing import Callable, Optional
 
+from config import DEVICE_NAME
 from . import cast as cast_mod
 from . import (adb_input, epi, filehttp, filetransfer, kms, mirror_input, scp,
                sdp, synergy, wfd)
@@ -253,7 +254,7 @@ class DspEngine:
                  on_event: Callable[[str, dict], None],
                  connect_auth: bool = False) -> None:
         self.device_id = _norm_device_id(device_id)
-        self.device_name = device_name or "DeepPurple"
+        self.device_name = device_name or DEVICE_NAME
         self.device_type = int(device_type)
         self.phone_device_type = int(os.environ.get("DSP_PHONE_DEVICE_TYPE", "8"))
         self.local_ip = local_ip

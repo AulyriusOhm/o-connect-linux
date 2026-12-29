@@ -14,7 +14,7 @@ Aucun script ne lance adb ni la pile à l'import ou dans `selftest.sh`.
 | `lib.sh` | point d'entrée de la lib (`source` `lib/adb.sh`) : `. tools/phone-usb/lib.sh` |
 | `lib/adb.sh` | lib shell : `phone_check`, `phone_adb`, `phone_sh`, `phone_tap`, `phone_focus`, `phone_wait_focus`, `phone_wake`, `phone_launch_mydevices`, `phone_ui_dump`, `phone_ui_center`, **`phone_top_activity`**, **`phone_dump_texts`**, **`phone_tap_text`**, **`phone_screen_capture`** |
 | `lib/uiauto.py` | parseur XML `uiautomator dump` : `center` (`--near X,Y`, `--clickable-only`, `--exact`), `list`, `texts` |
-| `connect_pc.sh` | rejoue la connexion : réveil → « Mes appareils » → carte `DeepPurple` → `UnifyPanelActivity` → « Connecter » → observation (activité, textes, capture PNG) |
+| `connect_pc.sh` | rejoue la connexion : réveil → « Mes appareils » → carte du PC → `UnifyPanelActivity` → « Connecter » → observation (activité, textes, capture PNG) |
 | `pc_stack_wifi.sh` | pilote `scripts/run-lan.sh` avec l'env LAN Wi-Fi (`192.168.42.71` ↔ `192.168.42.16`, logs `/tmp/oc-lan`) : `start`/`restart` (arrêt → `--daemon` → attente moteur prêt → statut), `stop`, `status` |
 | `watch_scp.sh` | suit pendant N s (ou en continu) le log dsp **et** le logcat téléphone (`PTC.SCP`/`PTC.CONN`/`keyType`/OOBKEY/auth/2509) avec préfixes `[dsp]`/`[tel]` |
 | `tests/fake_adb.sh` | faux adb partagé par les autotests (aucun téléphone contacté) |
@@ -44,7 +44,7 @@ Variables d'environnement (défauts surchargeables avant l'appel ou par options)
 `PHONE_SERIAL=DEMO000000000001`, `ADB=~/Android/Sdk/platform-tools/adb`,
 `PHONE_ADB_TIMEOUT=20`, `PHONE_UI_DUMP=/tmp/phone-usb-ui.xml`,
 `PHONE_UI_REMOTE=/data/local/tmp/phone_usb_ui.xml`, `PHONE_SHOT_DIR=/tmp/oc-lan/shots`,
-`PHONE_SCREEN_W=1272`, `PHONE_SCREEN_H=2772`, `PHONE_DEVICE_TEXT=DeepPurple`,
+`PHONE_SCREEN_W=1272`, `PHONE_SCREEN_H=2772`, `PHONE_DEVICE_TEXT` (nom du PC par défaut),
 `PHONE_CARD_X=980`, `PHONE_CARD_Y=795`, `PHONE_CONNECT_X=1046`,
 `PHONE_CONNECT_Y=1992`, `PHONE_CONNECT_TEXT`, `PHONE_INSTRUCTIONS_TEXT`,
 `MYDEVICES_PKG`/`MYDEVICES_ACTIVITY`, `LINKER_PKG`, `UNIFY_ACTIVITY_RE`.
@@ -71,7 +71,7 @@ Déroulé par défaut :
 3. `am start -n com.heytap.mydevices/com.oplus.mydevices.deviceui.devicecard.DeviceCardHomeActivity`
    (repli `monkey -p com.heytap.mydevices`), attente du focus `DeviceCardHomeActivity`
    (ou `UnifyPanelActivity` : si la page détail est déjà au premier plan, la carte est sautée).
-4. Carte `DeepPurple` : centre uiautomator le plus proche de `(980,795)`, sinon repli
+4. Carte du PC : centre uiautomator le plus proche de `(980,795)`, sinon repli
    coordonnées `(980,795)`.
 5. Attente du focus `UnifyPanelActivity` (max 6 s par défaut).
 6. Bouton « Connecter » : nœud correspondant à

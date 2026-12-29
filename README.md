@@ -72,6 +72,8 @@ $ oconnect --version
   la prise en charge des espaces de noms utilisateur avant tout autre dépannage.
 - Icône de notification : ouvrir, transférer par USB, mettre à jour ou quitter O+ Connect.
   Fermer la fenêtre laisse l'application tourner en arrière-plan ; **Quitter** arrête proprement la pile.
+- Le téléphone affiche le nom d’hôte Linux du PC. Pour choisir un autre nom, ajoutez
+  `DSP_DEVICE_NAME="PC du salon"` dans `~/.config/oconnect/env`, puis redémarrez O+ Connect.
 - Réglages via `~/.config/oconnect/env` : `OC_LAN_PHONE_IP`, `OC_LAN_HOST_IP`, `OC_LAN_LOG_DIR`,
   `OC_TRAY=0`, `OC_NATIVE_FRAME=0`, etc. (voir `scripts/run-lan.sh` pour la liste complète).
 

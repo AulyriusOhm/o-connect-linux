@@ -1437,6 +1437,18 @@ async def main_async() -> None:
 
 
 def main() -> int:
+    import config
+    from unittest.mock import patch
+
+    with patch.dict(os.environ, {"DSP_DEVICE_NAME": "", "OCONNECT_DEVICE_NAME": ""}), \
+            patch("socket.gethostname", return_value="pc-bureau"):
+        check(config.device_name() == "pc-bureau", "nom du PC issu du système")
+        os.environ["OCONNECT_DEVICE_NAME"] = "Salon"
+        check(config.device_name() == "Salon", "nom personnalisé")
+        os.environ["DSP_DEVICE_NAME"] = "  Portable  "
+        check(config.device_name() == "Portable", "surcharge DSP prioritaire")
+        os.environ["DSP_DEVICE_NAME"] = "PC\r\nDN: invalide"
+        check(config.device_name() == "Salon", "nom multiligne refusé")
     logging.basicConfig(level=logging.CRITICAL)
     check_helpers()
     asyncio.run(main_async())

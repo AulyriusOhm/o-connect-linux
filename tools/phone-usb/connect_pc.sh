@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rejoue la connexion O+ Connect sur le vrai téléphone (OnePlus Android 17 / OPSynergy 17.x).
 # Séquence : réveil/déverrouillage -> lance « Mes appareils » (DeviceCardHomeActivity de
-# com.heytap.mydevices) -> tape la carte « DeepPurple » (~980,795 sur 1272x2772) -> attend
+# com.heytap.mydevices) -> tape la carte du PC (~980,795 sur 1272x2772) -> attend
 # UnifyPanelActivity (com.oplus.linker) -> tape « Connecter » (~1046,1992).
 # Par défaut localise les contrôles par uiautomator (repli sur les coordonnées).
 set -u
@@ -14,7 +14,7 @@ usage() {
   cat <<'EOF'
 Usage: connect_pc.sh [options]
 
-Rejoue « Mes appareils -> carte DeepPurple -> Connecter » sur le téléphone via adb.
+Rejoue « Mes appareils -> carte du PC -> Connecter » sur le téléphone via adb.
 Coordonnées par défaut : écran 1272x2772, carte (980,795), bouton Connecter (1046,1992).
 
 Options :
@@ -27,7 +27,7 @@ Options :
   --no-wake              ne pas réveiller/déverrouiller l'écran
   --card-x N --card-y N        coordonnées de repli de la carte (env PHONE_CARD_X/Y)
   --connect-x N --connect-y N  coordonnées de repli de « Connecter » (env PHONE_CONNECT_X/Y)
-  --device-text REGEX    texte de la carte à chercher (défaut DeepPurple)
+  --device-text REGEX    texte de la carte à chercher (défaut : nom du PC)
   --connect-text REGEX   texte du bouton (défaut ^(Connecter|Connect|连接|连接设备|Conectar|Conecte|接続)$)
   --instructions-text REGEX  texte signalant la feuille « Instructions » (30 s expirées)
   --launch-wait S        attente après lancement de MyDevices (défaut 1.2)

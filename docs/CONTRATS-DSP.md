@@ -74,8 +74,7 @@ Vocabulaire officiel (§2.3) : `databus_callback`, `child_process_callback`,
 Champs dérivés de `docs/OFFICIEL-TELEPHONE.md` / legacy `device.py` :
 `deviceId`, `deviceName`, `deviceType`, `ip` (ou `deviceIp`), `isSameAccount`,
 `abilityInfo` (`{Resolution, PhoneModel, …}`), `online`/`connected`.
-Le nom du PC local par défaut est `DeepPurple` (produit), surchargeable
-`OCONNECT_DEVICE_NAME`/`DSP_DEVICE_NAME`.
+Le service utilise le nom d’hôte Linux au démarrage. `DSP_DEVICE_NAME` est prioritaire sur `OCONNECT_DEVICE_NAME`, puis sur le nom d’hôte.
 
 ### 2.4 Interface entre le socle (`ipc/`, `databus.py`, `device.py`) et le moteur (`engine/`)
 
