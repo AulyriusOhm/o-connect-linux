@@ -8,6 +8,7 @@ de la fenêtre miroir sont rejoués par `adb shell input tap/swipe`.
 
 import asyncio
 import os
+import re
 import shutil
 import time
 
@@ -15,7 +16,8 @@ import time
 class AdbTouch:
     def __init__(self, width: int, height: int, log, *,
                  adb: str = "", serial: str = "", enabled: bool = None,
-                 timeout: float = 3.0, size_fn=None) -> None:
+                 timeout: float = 3.0, size_fn=None, peer_fn=None) -> None:
+        self._peer_fn = peer_fn
         self.width = int(width)
         self.height = int(height)
         self._size_fn = size_fn
@@ -52,11 +54,41 @@ class AdbTouch:
                 return path
         return ""
 
-    def _cmd(self, args: list[str]) -> list[str]:
-        cmd = [self.bin]
+    async def _read(self, *args: str) -> str:
+        proc = await asyncio.create_subprocess_exec(
+            self.bin, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            output, _ = await asyncio.wait_for(proc.communicate(), self.timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return ""
+        return output.decode("utf-8", "replace") if not proc.returncode else ""
+
+    async def _target(self) -> list[str] | None:
         if self.serial:
-            cmd += ["-s", self.serial]
-        return cmd + ["shell", "input"] + args
+            return ["-s", self.serial]
+        if not self._peer_fn:
+            return []
+        peer = self._peer_fn()
+        if not peer:
+            return None
+        devices = await self._read("devices", "-l")
+        # ADB peut exposer le même téléphone à la fois par câble et par TLS.
+        for line in devices.splitlines():
+            fields = line.split()
+            if len(fields) < 3 or fields[1] != "device":
+                continue
+            if not (fields[0].startswith(peer + ":") or any(f.startswith("usb:") for f in fields)):
+                continue
+            transport = next((f[13:] for f in fields if f.startswith("transport_id:")), "")
+            if not transport.isdigit():
+                continue
+            target = ["-t", transport]
+            addresses = await self._read(*target, "shell", "ip", "-4", "-o", "addr", "show", "wlan0")
+            if peer in re.findall(r"\binet ([0-9.]+)/", addresses) and self._peer_fn() == peer:
+                return target
+        return None
 
     async def _run(self, args: list[str]) -> bool:
         if not self.enabled or not self.bin:
@@ -64,8 +96,11 @@ class AdbTouch:
         now = time.monotonic()
         if now < self._fail_until:
             return False
+        target = await self._target()
+        if target is None:
+            return False
         proc = await asyncio.create_subprocess_exec(
-            *self._cmd(args),
+            self.bin, *target, "shell", "input", *args,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE)
         try:

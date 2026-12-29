@@ -109,7 +109,7 @@ même connexion ; et garder son propre serveur TCP `:10150` ouvert pour le
 | `_announce_discovery_once` (`/discovery_query`) et `DSP_ANNOUNCE_TARGETS` émettaient `announce_multicast()` vers `239.255.255.250:10150` et des `ANNOUNCE` TCP vers les téléphones | tous reçus par l'adverteur `:10150` → rejet natif en boucle (toutes les 5 s / 20 s) |
 | `/probe_devices` envoyait un `ANNOUNCE` TCP vers chaque IP connue `:10150` | rejeté par l'adverteur ; en plus les anciennes IP `192.168.42.10` / `192.168.42.16` (hors sous-réseau courant `192.168.1.29/24`) partaient en timeout 3 s à chaque appel |
 | `SdpResponder._handle` attendait un paquet (`read` 8 s) avant de répondre | `AndroidTcpProbeClient` 17.x n'écrit rien et lit tout de suite → découverte TCP impossible |
-| `/discovery_query is>0` était traité comme une sonde active | sur 17.x le PC n'a rien à pousser : il est **réactif** aux `QUERY` UDP/TCP |
+| `/discovery_query is>0` poussait des annonces | sur 17.x, rechercher avec `QUERY` sans pousser d’`ANNOUNCE` |
 
 ## 4. Correctif appliqué
 
@@ -139,10 +139,12 @@ même connexion ; et garder son propre serveur TCP `:10150` ouvert pour le
   `_local_sdp_targets()` : filtre les cibles hors sous-réseau local et ne
   journalise le skip qu'une fois par IP.
 - `discovery_query(is)` :
-  - défaut 17.x = **passif** (`{"discovering": true, "interval": N,
-    "mode": "passive"}`, aucune tâche, aucun paquet) ;
-  - `is=0` arrête la tâche legacy et répond `{"discovering": false}` ;
-  - mode actif seulement avec `DSP_SDP_UNSOLICITED_ANNOUNCE=1` (multicast +
+  - 17.x sur demande : six `QUERY` multicast au plus sur l’interface LAN (TTL 1),
+    à cinq secondes d’intervalle depuis le bureau. Sans UDP ou en boucle locale,
+    le service reste passif. Une réponse de type téléphone n’est qu’un indice
+    affiché pendant la recherche, sans modification de la liste des appareils ;
+  - `is=0` arrête la recherche et efface l’indice de présence ;
+  - mode legacy seulement avec `DSP_SDP_UNSOLICITED_ANNOUNCE=1` (multicast +
     ANNOUNCE TCP legacy, cibles filtrées).
 - `DSP_ANNOUNCE_TARGETS` : plus de boucle TCP ANNOUNCE par défaut ; cible
   toujours disponible pour `wfd.py` (WFD_SINK_HOST), mais la sonde SDP ne
@@ -186,8 +188,7 @@ Ajouts dans `src/dsp-service/engine/selftest.py` (sans téléphone) :
   ni timeout (< 0,5 s) ; mélange cible périmée + IP locale → 1 `QUERY` ;
 - `announce_once` bloqué par défaut, puis autorisé avec
   `DSP_SDP_UNSOLICITED_ANNOUNCE=1` (compat 14/16) ;
-- `discovery_query` : mode passif par défaut (aucun multicast, aucune tâche),
-  mode legacy avec le switch (`mcast` appelé), arrêt `is=0` dans les deux cas.
+- `discovery_query` : QUERY sur LAN simulé, présence sans session, arrêt et réponse tardive, mode passif sur boucle locale et mode legacy explicite.
 
 Résultats du run :
 

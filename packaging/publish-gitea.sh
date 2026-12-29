@@ -9,12 +9,14 @@ TAG="${TAG:-latest}"
 DIST_DIR="${DIST_DIR:-dist}"
 
 DRY_RUN=0
+SIGN_ONLY=0
+UPDATE_SIGN_KEY="${UPDATE_SIGN_KEY:-}"
 TMP_DIR=""
 API=""
 
 usage() {
   cat <<'EOF'
-Usage: packaging/publish-gitea.sh [--dry-run]
+Usage: packaging/publish-gitea.sh [--dry-run | --sign-only]
 
 Publie update.json et les paquets O+ Connect (DEB/RPM) et SHA256SUMS dans une
 release Gitea (API v1) : crée la release si le tag n'existe pas, remplace les
@@ -27,7 +29,10 @@ Variables d'environnement :
   TAG          tag de la release        (défaut latest)
   DIST_DIR     dossier des artefacts    (défaut dist)
 
+  UPDATE_SIGN_KEY  empreinte GPG pour signer update.json (optionnelle)
+
 Options :
+  --sign-only  génère update.json.asc sans publication (UPDATE_SIGN_KEY requis)
   --dry-run    affiche les actions sans aucun appel réseau
   -h, --help   affiche cette aide
 EOF
@@ -46,6 +51,7 @@ trap cleanup EXIT
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
+    --sign-only) SIGN_ONLY=1 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'option inconnue : %s\n' "$arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -72,16 +78,39 @@ if not isinstance(data, dict) or data.get("schema") != 1 or not str(data.get("ve
     sys.exit(2)
 PY
 
+if [ "$SIGN_ONLY" -eq 1 ]; then
+  [ "$DRY_RUN" -eq 0 ] || die "--sign-only incompatible avec --dry-run"
+  [ -n "$UPDATE_SIGN_KEY" ] || die "UPDATE_SIGN_KEY requis"
+fi
+
 files=()
 shopt -s nullglob
-for pattern in "oconnect_*.deb" "oconnect-*.rpm" "SHA256SUMS" "update.json"; do
+for pattern in "oconnect_*.deb" "oconnect-*.rpm" "SHA256SUMS"; do
   matches=( "${DIST_DIR}"/$pattern )
   for f in "${matches[@]}"; do
     files+=( "$f" )
   done
 done
 shopt -u nullglob
-[ "${#files[@]}" -gt 0 ] || die "aucun fichier à publier dans ${DIST_DIR}"
+if [ -n "$UPDATE_SIGN_KEY" ]; then
+  [[ "$UPDATE_SIGN_KEY" =~ ^[[:xdigit:]]{40}$ ]] || die "empreinte UPDATE_SIGN_KEY invalide"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log "[dry-run] signature GPG de update.json"
+    files+=( "${MANIFEST}.asc" )
+  else
+    TMP_DIR="$(mktemp -d)"
+    cp -- "$MANIFEST" "$TMP_DIR/update.json"
+    MANIFEST="$TMP_DIR/update.json"
+    gpg --batch --armor --detach-sign --local-user "$UPDATE_SIGN_KEY" \
+      --output "${MANIFEST}.asc" -- "$MANIFEST" || die "signature GPG impossible"
+    if [ "$SIGN_ONLY" -eq 1 ]; then
+      mv -fT -- "${MANIFEST}.asc" "$DIST_DIR/update.json.asc"
+      exit 0
+    fi
+    files+=( "${MANIFEST}.asc" )
+  fi
+fi
+files+=( "$MANIFEST" )
 
 API="${GITEA_URL%/}/api/v1/repos/${GITEA_REPO}"
 
@@ -104,7 +133,7 @@ case "$GITEA_TOKEN" in
   *$'\n'*|*'"'*|*\\*) die "GITEA_TOKEN contient des caractères interdits" ;;
 esac
 command -v curl >/dev/null 2>&1 || die "curl introuvable"
-TMP_DIR="$(mktemp -d)"
+[ -n "$TMP_DIR" ] || TMP_DIR="$(mktemp -d)"
 CURL_CFG="${TMP_DIR}/curl.cfg"
 ( umask 077; printf 'header = "Authorization: token %s"\nheader = "Accept: application/json"\n' "$GITEA_TOKEN" > "$CURL_CFG" )
 chmod 600 "$CURL_CFG"

@@ -1081,6 +1081,60 @@ def test_config_errors_cli(sb):
         H.contains(r.stderr, "version installée introuvable", "version installée introuvable : message")
 
 
+def test_signed_manifest(sb):
+    write_manifest(sb, manifest_for(make_packages(sb, "16.0.34-1"), version="16.0.34-1"))
+    manifest = sb.dist / "update.json"
+    signature = sb.dist / "update.json.asc"
+    home = sb.root / "gnupg"
+    home.mkdir(mode=0o700)
+    env = sb.env({"GNUPGHOME": home, "DIST_DIR": sb.dist})
+
+    def run(*args):
+        return subprocess.run(args, env=env, capture_output=True, timeout=30, check=True).stdout
+
+    try:
+        run("gpg", "--batch", "--passphrase", "", "--quick-gen-key",
+            "Selftest <test@example.invalid>", "ed25519", "sign", "1d")
+        listing = run("gpg", "--with-colons", "--list-keys").decode()
+        env["UPDATE_SIGN_KEY"] = next(line.split(":")[9] for line in listing.splitlines()
+                                      if line.startswith("fpr:"))
+        keyring = sb.root / "trusted.gpg"
+        keyring.write_bytes(run("gpg", "--export"))
+        plan = run("bash", PUBLISHER, "--dry-run")
+        H.check(b"name=update.json.asc" in plan and not signature.exists(), "plan de signature sans écriture")
+        run("bash", PUBLISHER, "--sign-only")
+    finally:
+        run("gpgconf", "--kill", "gpg-agent")
+
+    system = sb.root / "system.conf"
+    system.write_text(f"UPDATE_KEYRING={keyring}\n")
+    sb.config_file.write_text("UPDATE_KEYRING=\n")
+    cfg = MOD.load_config(sb.env({"OC_UPDATE_URL": manifest.as_uri(), "OC_UPDATE_KEYRING": ""}), system)
+    H.eq(cfg["keyring"], str(keyring), "clé système non neutralisable par l'utilisateur")
+    logger = MOD.Logger(sb.root / "signed.log", "")
+    H.eq(MOD.fetch_manifest(cfg, "debian", logger)["version"], "16.0.34-1", "signature GPG valide")
+
+    def reject(label):
+        try:
+            MOD.fetch_manifest(cfg, "debian", logger)
+        except MOD.UpdateError:
+            H.check(True, label)
+        else:
+            H.check(False, label)
+
+    data = manifest.read_bytes()
+    manifest.write_bytes(data + b" ")
+    reject("JSON encore valide mais modifié refusé")
+    manifest.write_bytes(data)
+    keyring.rename(sb.root / "saved.gpg")
+    reject("trousseau manquant refusé")
+    (sb.root / "saved.gpg").rename(keyring)
+    signature.write_bytes(b"invalid")
+    reject("signature corrompue refusée")
+    signature.unlink()
+    reject("signature absente refusée")
+
+
 def test_publish_dry_run(sb):
     syntax = subprocess.run(["bash", "-n", str(PUBLISHER)], capture_output=True, text=True)
     H.eq(syntax.returncode, 0, "publish-gitea.sh : bash -n OK")
@@ -1156,6 +1210,7 @@ def main():
         ("commande status", test_status, {}),
         ("erreurs de configuration (CLI)", test_config_errors_cli, {}),
         ("publication Gitea --dry-run", test_publish_dry_run, {}),
+        ("signature du manifeste", test_signed_manifest, {}),
     ]
     for name, fn, kwargs in cases:
         run_case(name, fn, **kwargs)

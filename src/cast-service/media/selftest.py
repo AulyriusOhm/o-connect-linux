@@ -536,6 +536,7 @@ async def amain(args) -> int:
 
 
 def main() -> int:
+    os.environ.setdefault("CAST_SOFTWARE_DECODE", "1")
     parser = argparse.ArgumentParser(description="Autotest du plan média (sans téléphone)")
     parser.add_argument("--source", default=None)
     parser.add_argument("--codec", choices=("h265", "h264"), default="h265")

@@ -974,27 +974,73 @@ async function main() {
     process.env.NEON_BRIDGE_FILE_SERVER_PORT = '7236';
     const progresses = [];
     const states = [];
+    ipc.handlers['/file_transfer_cancel'] = { status: 200, data: {}, msg: '' };
     const uploadDone = once(3000, 'oshareUpload result');
     check(bridge.oshareUpload('task-1', JSON.stringify([{ fileId: 'f1', url: imgPath }]),
       (id, p) => progresses.push([id, p]),
-      (id, st, msg) => uploadDone.push([id, st, msg])) === true, 'oshareUpload(task, params, progressCb, resultCb) -> true');
+      (id, st, msg) => { states.push(st); uploadDone.push([id, st, msg]); }) === true, 'oshareUpload(task, params, progressCb, resultCb) -> true');
+    await waitFor(() => ipc.requests.some((r) => r.url === '/file_transfer_send'));
+    const sendReq = ipc.requests.filter((r) => r.url === '/file_transfer_send').pop();
+    const sessionCode = sendReq.body.session_code;
+    const signal = (cmd, session, uri) => dsp.broadcast({
+      event: 'synergy_file_transfer_callback',
+      msg: JSON.stringify({ cmd, direction: uri ? 'http' : 'in', cmd_name: uri ? 'HTTP_DOWNLOAD_DONE' : '',
+        body: { sessionCode: session, fileUri: uri } }),
+    });
+    signal(2003, 'unrelated');
+    await delay(50);
+    check(!progresses.length && !states.length, 'oshareUpload : ni enqueue ni autre session ne confirment la livraison');
+    signal(2003, sessionCode);
     const upRes = await uploadDone.promise;
     check(upRes[0] === 'task-1' && upRes[1] === 'TASK_SUCCESS' && progresses.some(([id, p]) => id === 'task-1' && p === 100),
       'oshareUpload -> progress 100 + TASK_SUCCESS', JSON.stringify(upRes));
-    const sendReq = ipc.requests.filter((r) => r.url === '/file_transfer_send').pop();
-    check(sendReq && sendReq.body && sendReq.body.file_server_ip === '127.0.0.1'
-      && sendReq.body.file_server_port === 7236 && sendReq.body.session_code === 'task-1'
+    check(sendReq.body.file_server_ip === '127.0.0.1'
+      && sendReq.body.file_server_port === 7236 && sessionCode
       && sendReq.body.file_type === 'image'
       && Array.isArray(sendReq.body.files) && sendReq.body.files[0].fileName === path.basename(imgPath)
       && sendReq.body.files[0].fileSize === fs.statSync(imgPath).size,
       'oshareUpload -> POST /file_transfer_send (2001 : files, ip/port, session, fileType)', JSON.stringify(sendReq && sendReq.body).slice(0, 180));
     delete process.env.NEON_BRIDGE_FILE_SERVER_IP;
     delete process.env.NEON_BRIDGE_FILE_SERVER_PORT;
-    const failUp = once(3000, 'oshareUpload sans serveur fichier');
-    bridge.oshareUpload('task-2', JSON.stringify([{ url: imgPath }]), () => {}, (id, st, msg) => failUp.push([id, st, msg]));
-    const failRes = await failUp.promise;
-    check(failRes[0] === 'task-2' && failRes[1] === 'TASK_FAILED' && /serveur fichier/.test(failRes[2]),
-      'oshareUpload sans NEON_BRIDGE_FILE_SERVER_* -> TASK_FAILED explicite', JSON.stringify(failRes));
+    const send = (params) => {
+      const done = once(3000, 'oshareUpload automatique');
+      bridge.oshareUpload('task-2', params, null, (id, st, msg) => done.push([st, msg]));
+      return done.promise;
+    };
+    const auto = send([{ url: `file://${imgPath}`, fileUri: imgPath }, { path: imgPath }]);
+    await waitFor(() => ipc.requests.filter((r) => r.url === '/file_transfer_send').length === 2);
+    const autoBody = ipc.requests.filter((r) => r.url === '/file_transfer_send').pop().body;
+    check(!('file_server_ip' in autoBody) && !('file_server_port' in autoBody)
+      && autoBody.files.every((f) => f.path === imgPath && !('fileUri' in f)), 'oshareUpload : DSP détermine IP, port et URI');
+    signal(2001, autoBody.session_code, 'http://server/1');
+    signal(2001, autoBody.session_code, 'http://server/1');
+    await delay(50);
+    check(linuxShim._oshare().pendingUploads.has(autoBody.session_code), 'oshareUpload : GET doublé ne termine pas le lot');
+    signal(2001, autoBody.session_code, 'http://server/2');
+    check((await auto)[0] === 'TASK_SUCCESS', 'oshareUpload : tous les GET terminés');
+    check((await send([{ path: tmpBase }]))[0] === 'TASK_FAILED', 'oshareUpload : dossier refusé');
+    const cancelled = send([{ path: imgPath }]);
+    const cancelledSession = [...linuxShim._oshare().pendingUploads.keys()][0];
+    bridge.oshareCancelFileTask({ taskId: 'task-2' });
+    check((await cancelled)[1] === 'cancelled', 'oshareUpload : annulation locale');
+    process.env.NEON_BRIDGE_UPLOAD_TIMEOUT_MS = '100';
+    const expired = send([{ path: imgPath }]);
+    const expiredSession = [...linuxShim._oshare().pendingUploads.keys()][0];
+    check(/timeout/.test((await expired)[1]), 'oshareUpload : pas de confirmation -> timeout');
+    const revocations = () => ipc.requests.filter((r) => r.url === '/file_transfer_cancel');
+    await waitFor(() => revocations().length === 4);
+    check([sessionCode, autoBody.session_code, cancelledSession, expiredSession].every((session) => revocations().some((r) =>
+      r.method === 'POST' && r.body.session_code === session)), 'oshareUpload : révocation DSP par session sur succès, annulation et expiration');
+    delete process.env.NEON_BRIDGE_UPLOAD_TIMEOUT_MS;
+    const remoteCancel = send([{ path: imgPath }]);
+    const activeSession = [...linuxShim._oshare().pendingUploads.keys()][0];
+    signal(2003, autoBody.session_code);
+    signal(2002, activeSession);
+    check((await remoteCancel)[0] === 'TASK_FAILED', 'oshareUpload : annulation téléphone et ancien ACK ignoré');
+    ipc.handlers['/file_transfer_send'] = { status: 502, msg: 'aucun client WSS' };
+    const refused = await send([{ path: imgPath }]);
+    check(refused[0] === 'TASK_FAILED' && /WSS/.test(refused[1]) && !linuxShim._oshare().pendingUploads.size,
+      'oshareUpload : refus DSP transmis et session nettoyée', JSON.stringify(refused));
     const downRes = await new Promise((resolve) => {
       bridge.oshareDownload('task-3', JSON.stringify([{ fileName: 'fromphone.jpg' }]), () => {},
         (id, st, msg) => resolve([id, st, msg]));

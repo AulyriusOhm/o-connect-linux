@@ -14,6 +14,7 @@ VERSION=$(tr -d '[:space:]' < packaging/VERSION)
 RELEASE=1
 BUILD_DEB=1
 BUILD_RPM=1
+RPM_SIGN_KEY=""
 NOTES=""
 BASE_URL=""
 
@@ -24,6 +25,7 @@ Usage : bash packaging/build.sh [options]
   --release N        numéro de release du paquet (défaut 1)
   --no-deb           ne pas construire le paquet .deb
   --no-rpm           ne pas construire le paquet .rpm
+  --rpm-sign-key FPR signer le RPM avec cette empreinte OpenPGP (40 ou 64 hex)
   --notes "..."      notes de version intégrées à dist/update.json
   --base-url URL     préfixe des URL de paquets dans dist/update.json
   --version          refusée : la version amont est fixée par packaging/VERSION
@@ -37,6 +39,9 @@ while [ $# -gt 0 ]; do
     --release) [ $# -ge 2 ] || die "--release attend un entier"; RELEASE=$2; shift 2 ;;
     --no-deb)  BUILD_DEB=0; shift ;;
     --no-rpm)  BUILD_RPM=0; shift ;;
+    --rpm-sign-key)
+      [[ ${2:-} =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]] || die 'empreinte OpenPGP invalide'
+      RPM_SIGN_KEY=$2; shift 2 ;;
     --notes)   [ $# -ge 2 ] || die "--notes attend un texte"; NOTES=$2; shift 2 ;;
     --base-url) [ $# -ge 2 ] || die "--base-url attend une URL"; BASE_URL=$2; shift 2 ;;
     --version) die "--version refusée : la version amont est fixée par packaging/VERSION=$VERSION" ;;
@@ -55,13 +60,22 @@ MAINTAINER="O+ Connect Linux <oconnect@lanro.eu>"
 SUMMARY="O+ Connect Linux — miroir d'écran et contrôle PC/téléphone (portage Linux non officiel de l'app 16.0.33)"
 
 # --- prérequis ---------------------------------------------------------------
-command -v node >/dev/null 2>&1 || die "node introuvable (nécessaire pour harness/patches/verify.js)"
+tools=(node python3)
+if (( BUILD_DEB )); then tools+=(dpkg-deb); fi
+if (( BUILD_RPM )); then tools+=(rpmbuild); fi
+if [[ -n $RPM_SIGN_KEY ]]; then
+  (( BUILD_RPM )) || die '--rpm-sign-key incompatible avec --no-rpm'
+  tools+=(rpmsign)
+fi
+for tool in "${tools[@]}"; do
+  command -v "$tool" >/dev/null || die "$tool introuvable"
+done
+[ -d official/asar ] || die 'manquant : official/asar (extraction officielle requise pour verify.js)'
 [ -f node_modules/electron/dist/electron ] || die "manquant : node_modules/electron/dist/electron (npm install)"
 [ -f harness/app/resources/app/harness-main.js ] || die "manquant : harness/app (lancer bash harness/reset.sh)"
 [ -f harness/app/app_process/cast_service/phoneCast.exe ] || die "manquant : harness/app/app_process/cast_service/phoneCast.exe (lancer bash harness/reset.sh)"
 [ -f scripts/oconnect-update ] && [ -x scripts/oconnect-update ] || die "scripts/oconnect-update absent ou non exécutable (fourni par la tâche de mise à jour)"
-if [ "$BUILD_DEB" = 1 ]; then command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb introuvable"; fi
-if [ "$BUILD_RPM" = 1 ]; then command -v rpmbuild >/dev/null 2>&1 || die "rpmbuild introuvable"; fi
+[ -s harness/shims/desktop/logo.png ] || die 'manquant ou vide : harness/shims/desktop/logo.png'
 
 # --- harness : synchronise le loader puis vérifie les patches ----------------
 cp -p harness/harness-main.js harness/app/resources/app/harness-main.js
@@ -92,6 +106,7 @@ chmod 0755 "$STAGE/electron/electron" "$STAGE/electron/chrome-sandbox" "$STAGE/e
 
 install -m 644 harness/harness-main.js "$STAGE/harness/harness-main.js"
 cp -a harness/shims/. "$STAGE/harness/shims/"
+install -Dm644 node_modules/qrcode-generator/dist/qrcode.js "$STAGE/node_modules/qrcode-generator/index.js"
 find "$STAGE/harness/shims" -type f -name 'selftest*.js' -delete
 cp -a harness/app/. "$STAGE/harness/app/"
 find "$STAGE/harness/app" -type d -name logs -prune -exec rm -rf {} +
@@ -118,32 +133,10 @@ install -m 644 packaging/update.conf build/root/etc/oconnect/update.conf
 install -m 644 packaging/env build/root/etc/oconnect/env
 install -m 644 packaging/copyright build/root/usr/share/doc/oconnect/copyright
 
-python3 - "$ROOT/harness/app/resources/assets/icon/icon.ico" \
-          "$ROOT/build/root/usr/share/icons/hicolor/256x256/apps/oconnect.png" \
-          "$ROOT/harness/app/resources/assets/icon/iconNew.png" <<'PY'
-import shutil, struct, sys
-
-ico, out, fallback = sys.argv[1:4]
-data = open(ico, 'rb').read()
-_, typ, count = struct.unpack_from('<HHH', data, 0)
-chosen = None
-if typ == 1:
-    for i in range(count):
-        w, h, _, _, _, _, size, off = struct.unpack_from('<BBBBHHII', data, 6 + 16 * i)
-        w, h = w or 256, h or 256
-        blob = data[off:off + size]
-        if w == 256 and h == 256 and blob[:8] == b'\x89PNG\r\n\x1a\n':
-            chosen = blob
-            break
-if chosen:
-    open(out, 'wb').write(chosen)
-else:
-    shutil.copyfile(fallback, out)
-PY
-[ -s build/root/usr/share/icons/hicolor/256x256/apps/oconnect.png ] || die "icône non générée"
+install -m 644 harness/shims/desktop/logo.png build/root/usr/share/icons/hicolor/256x256/apps/oconnect.png
 
 mkdir -p dist
-rm -f dist/update.json dist/SHA256SUMS dist/oconnect_*.deb dist/oconnect-*.rpm
+rm -f dist/update.json dist/update.json.asc dist/SHA256SUMS dist/oconnect_*.deb dist/oconnect-*.rpm
 echo "[build] staging prêt ($(du -sh build/root | cut -f1))"
 
 DEB_FILE="oconnect_${FULL_VERSION}_amd64.deb"
@@ -155,7 +148,7 @@ if [ "$BUILD_DEB" = 1 ]; then
   mkdir -p build/deb/DEBIAN
 
   DEPENDS="libgtk-3-0t64 | libgtk-3-0, libnss3, libnspr4, libasound2t64 | libasound2, libgbm1, libdrm2, libxss1, libxtst6, libxcomposite1, libxdamage1, libxfixes3, libxrandr2, libxkbcommon0, libatk1.0-0t64 | libatk1.0-0, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libatspi2.0-0t64 | libatspi2.0-0, libcups2t64 | libcups2, libpango-1.0-0, libpangocairo-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libexpat1, libuuid1, libglib2.0-0t64 | libglib2.0-0, libdbus-1-3, libfontconfig1, libfreetype6, libepoxy0, libwayland-client0, libx11-6, libxcb1, libxext6, libxi6, libxcursor1"
-  DEPENDS="$DEPENDS, python3 (>= 3.10), python3-gi, python3-cryptography, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gir1.2-gst-plugins-bad-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-nice, gstreamer1.0-gl, xclip, polkitd | policykit-1, libnotify-bin, systemd"
+  DEPENDS="$DEPENDS, python3 (>= 3.10), python3-gi, python3-cryptography, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gir1.2-gst-plugins-bad-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-nice, gstreamer1.0-gl, xclip, polkitd | policykit-1, libnotify-bin, systemd, zenity, gpgv"
   INSTALLED_SIZE=$(du -sk --exclude=DEBIAN build/deb | cut -f1)
 
   cat > build/deb/DEBIAN/control <<EOF
@@ -167,11 +160,11 @@ Architecture: amd64
 Maintainer: $MAINTAINER
 Installed-Size: $INSTALLED_SIZE
 Depends: $DEPENDS
-Recommends: adb | android-tools-adb
+Recommends: adb | android-tools-adb, ffmpeg
 Description: $SUMMARY
  Portage Linux non officiel de l'application O+ Connect 16.0.33 : miroir d'écran
  et contrôle du PC depuis le téléphone. Interface officielle exécutée sous
- Electron 26 embarqué (aucun Node.js requis), services Python cast/dsp/rc.
+ Electron embarqué (aucun Node.js requis), services Python cast/dsp/rc.
 EOF
   printf '/etc/oconnect/update.conf\n/etc/oconnect/env\n' > build/deb/DEBIAN/conffiles
 
@@ -232,6 +225,8 @@ xclip
 polkit
 systemd
 libnotify
+zenity
+/usr/bin/gpgv
 gtk3
 nss
 alsa-lib
@@ -271,11 +266,12 @@ AutoReqProv:    no
 
 $RPM_REQUIRES_LINES
 Recommends:     android-tools
+Recommends:     /usr/bin/ffmpeg
 
 %description
 Portage Linux non officiel de l'application O+ Connect 16.0.33 : miroir d'écran
 et contrôle du PC depuis le téléphone. Interface officielle exécutée sous
-Electron 26 embarqué (aucun Node.js requis), services Python cast/dsp/rc.
+Electron embarqué (aucun Node.js requis), services Python cast/dsp/rc.
 
 %install
 rm -rf %{buildroot}
@@ -299,6 +295,7 @@ fi
 /opt/oconnect/bin/oconnect-update
 /opt/oconnect/share/VERSION
 /opt/oconnect/electron
+/opt/oconnect/node_modules/qrcode-generator
 /opt/oconnect/harness
 /opt/oconnect/src
 /opt/oconnect/scripts
@@ -318,9 +315,17 @@ fi
 - Paquet initial : O+ Connect Linux $VERSION (portage Linux non officiel)
 EOF
 
-  rpmbuild -bb --target x86_64 --define "_topdir $ROOT/build/rpm" build/rpm/oconnect.spec > build/rpm/rpmbuild.log 2>&1 \
+  # RPM 6 source un script généré sans citer le chemin : éviter les espaces dans _topdir.
+  rpm_top=$(mktemp -d /var/tmp/oconnect-rpm.XXXXXXXX)
+  trap 'rm -rf -- "$rpm_top"' EXIT
+  rpmbuild -bb --target x86_64 --define "_topdir $rpm_top" build/rpm/oconnect.spec > build/rpm/rpmbuild.log 2>&1 \
     || { tail -n 30 build/rpm/rpmbuild.log >&2; die "rpmbuild en échec (voir build/rpm/rpmbuild.log)"; }
-  cp -f "build/rpm/RPMS/x86_64/$RPM_FILE" "dist/$RPM_FILE"
+  built_rpm="$rpm_top/RPMS/x86_64/$RPM_FILE"
+  if [[ -n $RPM_SIGN_KEY ]]; then
+    rpmsign --define "_openpgp_sign_id $RPM_SIGN_KEY" --define "_gpg_name $RPM_SIGN_KEY" \
+      --addsign "$built_rpm" || die 'signature RPM impossible'
+  fi
+  cp -f "$built_rpm" "dist/$RPM_FILE"
   echo "[build] dist/$RPM_FILE ($(du -h "dist/$RPM_FILE" | cut -f1))"
 fi
 

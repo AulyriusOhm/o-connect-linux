@@ -22,6 +22,7 @@ Couvre, sans téléphone réel :
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import Mock, patch
 import base64
 import hashlib
 import hmac
@@ -1429,8 +1430,15 @@ async def check_kms(engine, phone, events) -> None:
 
     n_input = sum(1 for topic, payload, _ in phone.databus
                   if topic == "Oplus_Cast" and payload.get("key") == "input_service")
-    cast_writer.close()
+    n_pointer = sum(topic == "Oplus_KeyMouseLink" for topic, _, _ in phone.databus)
     ptr_writer.close()
+    pointer_retry = await wait_for(lambda: sum(
+        topic == "Oplus_KeyMouseLink" for topic, _, _ in phone.databus) > n_pointer, 3)
+    check(pointer_retry and engine._kms.connected("cast") and n_input == sum(
+        topic == "Oplus_Cast" and payload.get("key") == "input_service"
+        for topic, payload, _ in phone.databus),
+        "perte du pointeur seul : ré-armement sans interrompre le clavier")
+    cast_writer.close()
     closed = await wait_for(lambda: not engine._kms.connected("cast")
                             and not engine._kms.connected("pointer"), 2)
     disc_events = [body for name, body in events
@@ -1801,6 +1809,12 @@ async def check_synergy_wss(tmpdir: str) -> None:
           and ft_body["files"][0]["img_base64"] == "aGk=",
           "FileTransferCmdBody : clés @SerializedName exactes (point_x, castwidth, fileSize, file_md5…)",
           json.dumps(ft_body))
+    extra = Mock()
+    extra.is_closing.return_value = False
+    extra_id = srv._register_client(("127.0.0.1", 1), "second", extra)
+    check(srv.send_file_transfer(ft_body) == 0 and not extra.write.called,
+          "file_transfer : aucune diffusion à plusieurs clients")
+    srv._unregister_client(extra_id)
     check(srv.send_file_transfer(ft_body) == 1, "send_file_transfer 1001 -> 1 client")
     opcode, payload = await _wss_server_frame(reader)
     ft_obj = json.loads(payload.decode())
@@ -2021,6 +2035,14 @@ async def check_synergy_wss(tmpdir: str) -> None:
     port3 = engine3.ports.get("wss")
     check(bool(port3), "DspEngine wss lié (certificat présent)", str(port3))
     if port3:
+        with patch.object(engine3._filehttp, "register_download") as register:
+            try:
+                engine3.push_file_to_phone({"path": os.path.join(tmpdir, "offline")})
+            except FileTransferError as exc:
+                check("WSS" in str(exc) and not register.called,
+                      "2001 sans client : refus avant inscription HTTP")
+            else:
+                check(False, "2001 sans client refusé")
         reader3, writer3, head3 = await _wss_connect(port3)
         check(b"101 Switching Protocols" in head3, "DspEngine : handshake WS 101")
         await _wss_send_json(writer3, {
@@ -2355,6 +2377,13 @@ async def check_synergy_wss(tmpdir: str) -> None:
                   and b.get("name") == "a_push.bin" for e, b in events3),
               "événement on_event('filehttp', download) émis")
 
+        deliveries = [b for e, b in events3 if e == "filetransfer"
+                      and b.get("direction") == "http"]
+        check(len(deliveries) == 1 and deliveries[0]["cmd_name"] == "HTTP_DOWNLOAD_DONE"
+              and deliveries[0]["body"]["sessionCode"] == "http-push"
+              and deliveries[0]["body"]["fileUri"] == http_file["fileUri"],
+              "GET complet seul : événement filetransfer corrélé à la session")
+
         up_bytes = b"hello t39 upload\n" * 500
         up_md5 = hashlib.md5(up_bytes).hexdigest()
         ft_1004_up = json.dumps(synergy.file_transfer_body(
@@ -2506,7 +2535,57 @@ async def check_synergy_wss(tmpdir: str) -> None:
         pass
 
 
+def test_desktop_mirror() -> None:
+    engine = object.__new__(DspEngine)
+    engine.connect_auth = True
+    engine._trigger_cast = Mock()
+    engine._on_cast_stop = Mock()
+    engine._wss = Mock()
+    session = Mock(closed=False, qcqs=True, dbs_synced=True, peer_ip="192.0.2.1",
+                   device_id="PHONE", peer_id="PHONE", connect_data={"desktop_session": "current"})
+    session.cast.cast_active = False
+    session.cast.cast_task = None
+    engine._epi = Mock(sessions=[session])
+    engine._wss.client_count = 1
+    engine._wss.single_peer_ip = session.peer_ip
+    assert engine.desktop_files_ready("PHONE", session.peer_ip)
+    assert not engine.desktop_files_ready("OTHER", session.peer_ip)
+    assert not engine.desktop_files_ready("PHONE", "192.0.2.2")
+    with patch.object(engine._wss, "client_count", 2):
+        assert not engine.desktop_files_ready("PHONE", session.peer_ip)
+    params = dict(deviceId="PHONE", desktop_session="current", desktop_owner="mine",
+                  remote_device_ip="192.0.2.1")
+    with patch.dict(os.environ, DSP_PC_START_MIRROR="1"):
+        for key in ("deviceId", "desktop_session", "remote_device_ip"):
+            assert not engine._desktop_mirror("start_mirror", {**params, key: "other"})
+        engine._epi.sessions.append(Mock(closed=False))
+        assert not engine.desktop_files_ready("PHONE", session.peer_ip)
+        assert not engine._desktop_mirror("start_mirror", params)
+        engine._epi.sessions.pop()
+        for attr in ("qcqs", "dbs_synced"):
+            with patch.object(session, attr, False):
+                assert not engine._desktop_mirror("start_mirror", params)
+        with patch.object(engine, "connect_auth", False):
+            assert not engine._desktop_mirror("start_mirror", params)
+        with patch.object(session.cast, "cast_active", True):
+            assert not engine._desktop_mirror("start_mirror", params)
+        with tempfile.TemporaryDirectory() as folder:
+            engine._synergy_trigger_file = os.path.join(folder, "trigger")
+            with open(engine._synergy_trigger_file + ".desktop", "w", encoding="utf-8") as handle:
+                json.dump({"event": "start_mirror", "params": params}, handle)
+            assert engine._consume_synergy_trigger() is None
+            request = engine._consume_synergy_trigger(desktop=True)
+            assert engine._desktop_mirror(request["event"], request["params"])
+            assert engine._consume_synergy_trigger(desktop=True) is None
+        engine._trigger_cast.assert_called_once_with(session, "start_mirror bureau")
+        assert not engine._desktop_mirror("stop_mirror", {**params, "desktop_owner": "other"})
+        assert engine._desktop_mirror("stop_mirror", params)
+        engine._on_cast_stop.assert_called_once_with(params)
+        engine._wss.send_start_mirror.assert_not_called()
+
+
 async def run() -> int:
+    test_desktop_mirror()
     tmpdir = tempfile.mkdtemp(prefix="dsp-engine-selftest-")
     setup_env(tmpdir)
     identity_path = os.path.join(tmpdir, "oplus-cast-identity.json")
@@ -2667,6 +2746,9 @@ async def run() -> int:
         udp_sent: list = []
 
         class _FakeUdpSock:
+            def setsockopt(self, *args):
+                pass
+
             def sendto(self, payload, target):
                 udp_sent.append((payload, target))
                 return len(payload)
@@ -2674,6 +2756,29 @@ async def run() -> int:
         saved_udp_sock = engine._sdp._udp_sock
         engine._sdp._udp_sock = _FakeUdpSock()
         try:
+            local_ip = engine.local_ip
+            engine.local_ip = "192.168.1.10"
+            try:
+                result = await engine.discovery_query(5)
+                await asyncio.sleep(0)
+                check(result["mode"] == "query" and udp_sent == [
+                    (engine._sdp.query(udp_port), ("239.255.255.250", udp_port))],
+                    "Recherche active : QUERY local sans connaître l’IP du téléphone")
+                udp_sent.clear()
+                addr = ("192.168.1.95", 10150)
+                reply = engine._sdp.announce().replace(b"DT: 6", b"DT: 8")
+                engine._sdp._handle_datagram(engine._sdp.announce(), addr)
+                check(not engine.local_device()["lan_phone_seen"], "ANNOUNCE PC ignoré")
+                before = engine.remote_devices()
+                engine._sdp._handle_datagram(reply, addr)
+                check(engine.local_device()["lan_phone_seen"] and before == engine.remote_devices(),
+                      "ANNOUNCE téléphone : présence sans création de session")
+                await engine.discovery_query(0)
+                engine._sdp._handle_datagram(reply, addr)
+                check(not engine.local_device()["lan_phone_seen"] and engine._discovery_task is None,
+                      "Arrêt de la recherche : réponse tardive ignorée")
+            finally:
+                engine.local_ip = local_ip
             targets = engine._sdp._udp_reply(("192.168.1.18", 10151), 10151)
         finally:
             engine._sdp._udp_sock = saved_udp_sock
@@ -3468,6 +3573,11 @@ async def run() -> int:
                         on_event=lambda e, b: events3.append((e, b)),
                         connect_auth=True)
     await engine3.start()
+    registrations = ["HeySynergy_Notification_" + suffix for suffix in ("Add", "Delete", "Error")]
+    for key in registrations:
+        await engine3.publish(epi_mod.TOPIC_NOTIFY_OUT, {"key": key, "value": ""})
+    await engine3.publish(epi_mod.TOPIC_NOTIFY_OUT, {"key": registrations[0], "value": "private"})
+    await engine3.publish(epi_mod.TOPIC_NOTIFY_OUT, {"key": "other", "value": ""})
     phone3 = FakePhone(device_id="C3D4E5F60718", name="CPH2791")
     seen: dict = {}
 
@@ -3477,7 +3587,7 @@ async def run() -> int:
                              if n == "connect"
                              and b.get("event") == "onConnectRequested"]
         seen["result"] = engine3.accept_connection(
-            {"device_address": "127.0.0.1", "connect_type": 8})
+            {"request_id": seen["pending"][0]["request_id"]})
 
     info3 = await phone3.scp_handshake(engine3.ports["scp"],
                                        auth_hook=_accept_pending)
@@ -3498,6 +3608,57 @@ async def run() -> int:
           and seen["pending"][0].get("device_address") == "127.0.0.1"
           and engine3.pending_connections() == [],
           "pending_connections : demande listée puis retirée après accept")
+    writer = Mock()
+    writer.is_closing.return_value = False
+    client = engine3._wss._register_client(("127.0.0.1", 1), "phone", writer)
+    try:
+        engine3.filetransfer.send_list_request()
+    except FileTransferError as exc:
+        check("session TL" in str(exc) and not writer.write.called,
+              "1001 refusé : SCP accepté mais TL absente")
+    else:
+        check(False, "1001 sans TL refusé")
+
+    await phone3.epi_connect(engine3.ports["epi"][0])
+    phone3.send_dbs(None, {"sub": [], "pub": []}, kind="msg_topic_sync")
+    ready = await wait_for(lambda: any(s.connect_notified
+                                       for s in engine3._epi.sessions), 2)
+    sync_notify = {"sub": [{"dbs_topic_name": epi_mod.TOPIC_NOTIFY_OUT}], "pub": []}
+    phone3.send_dbs(None, sync_notify, kind="msg_topic_sync")
+    phone3.send_dbs(None, sync_notify, kind="msg_topic_sync")
+    def received_notifications():
+        return [payload for topic, payload, _ in phone3.databus if topic == epi_mod.TOPIC_NOTIFY_OUT]
+    await wait_for(lambda: len(received_notifications()) >= 3, 2)
+    check(received_notifications() == [{"key": key, "value": ""} for key in registrations],
+          "notifications : seules les trois inscriptions vides sont rejouées après connexion")
+    before_notice = switch_status_values(events3)[-1]["value"]["CrossNotifyAbility"]
+    phone3.send_dbs(epi_mod.TOPIC_NOTIFY_IN, {"key": registrations[0],
+                                            "value": json.dumps({"key": "test-1"})})
+    received = await wait_for(lambda: any(n == "databus" and b.get("topic") == epi_mod.TOPIC_NOTIFY_IN
+                                          for n, b in events3), 2)
+    notices = [b["topic"] for n, b in events3 if n == "databus"]
+    check(received and before_notice < 1000 and notices[-2:] == ["Oplus_MacConnect", epi_mod.TOPIC_NOTIFY_IN]
+          and switch_status_values(events3)[-1]["value"]["CrossNotifyAbility"] == 1000,
+          "notifications : capacité confirmée avant la première alerte du téléphone")
+    engine3._wss._unregister_client(client)
+    client = engine3._wss._register_client(("127.0.0.2", 1), "other", writer)
+    with patch.object(engine3._filehttp, "register_download") as register:
+        try:
+            engine3.push_file_to_phone({"path": "unreachable"})
+        except FileTransferError as exc:
+            check(ready and "session TL" in str(exc) and not register.called
+                  and not writer.write.called,
+                  "2001 refusé avant inscription : IP WSS différente de la session TL")
+        else:
+            check(False, "2001 vers une autre IP refusé")
+    engine3._wss._unregister_client(client)
+    client = engine3._wss._register_client(("127.0.0.1", 1), "phone", writer)
+    engine3.filetransfer.send_list_request()
+    engine3.push_file_to_phone({"fileName": "test.txt"},
+                               file_server_ip="127.0.0.1", file_server_port=8081)
+    check(ready and writer.write.call_count == 2,
+          "1001 et 2001 autorisés : même IP et session TL prête")
+    engine3._wss._unregister_client(client)
     await phone3.close()
 
     reader4, writer4 = await asyncio.open_connection(
@@ -3515,7 +3676,18 @@ async def run() -> int:
                              + scp_mod.pb_bytes(2, fiche4)))
     await writer4.drain()
     pending4 = await wait_for(lambda: len(engine3._pending_connections) == 1, 2)
-    rejected = engine3.reject_connection({"device_address": "127.0.0.1"})
+    current = engine3.pending_connections()[0]
+    previous = req_data["request_id"]
+    check(len(previous) == 32 and previous == seen["pending"][0]["request_id"]
+          and current["request_id"] != previous,
+          "request_id : identifiant par demande, partagé entre événement et liste")
+    for token in (previous, None, "", 42):
+        stale = {"device_address": "127.0.0.1", "request_id": token}
+        check(not engine3.accept_connection(stale)["accepted"]
+              and not engine3.reject_connection(stale)["rejected"]
+              and engine3.pending_connections() == [current],
+              f"request_id périmé ou invalide ({type(token).__name__}) : aucun repli sur IP")
+    rejected = engine3.reject_connection({"request_id": current["request_id"]})
     eof4 = False
     try:
         await asyncio.wait_for(scp_read(reader4), 2)
@@ -3525,6 +3697,28 @@ async def run() -> int:
           and engine3.pending_connections() == [],
           "onConnectRequested /reject_connection : session SCP fermée (EOF)")
     writer4.close()
+    responder = engine3._scp
+    sync = scp_packet(0x30, scp_mod.pb_int(1, 1) + scp_mod.pb_bytes(2, fiche4))
+    for callback in (None, Mock(side_effect=RuntimeError("indisponible"))):
+        session = scp_mod.ScpSession(None, Mock(), ("127.0.0.1", 1))
+        with patch.object(responder, "on_connect_request", callback):
+            responder._on_packet(session, sync)
+        check(session.closed and not session.writer.write.called
+              and "auth_timer" not in session.state and not responder.authorize_session(session),
+              "Consentement absent ou en erreur : fermeture sans SYNC")
+    for immediate in (False, True):
+        session = scp_mod.ScpSession(None, Mock(), ("127.0.0.1", 1))
+        with patch.object(scp_mod, "AUTH_TIMEOUT", 0 if immediate else 0.01):
+            responder._on_packet(session, sync)
+            timer = session.state["auth_timer"]
+            responder._on_packet(session, sync)
+        request = engine3.pending_connections()[0]
+        if not immediate:
+            await wait_for(lambda: session.closed, 1)
+        check(not engine3.accept_connection(request)["accepted"] and session.closed
+              and timer.cancelled() and not session.writer.write.called
+              and not engine3.pending_connections(),
+              "Consentement expiré : refus même avant exécution du rappel de délai")
     await engine3.stop()
     await check_synergy_wss(tmpdir)
 

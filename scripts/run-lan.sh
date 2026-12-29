@@ -13,6 +13,8 @@
 #   OC_LAN_HOST_IP=192.168.42.1     IP du PC sur la LAN (DSP_LOCAL_IP, CAST_SERVER_IP, VIRTUAL_IP SDP)
 #   OC_LAN_PHONE_IP=192.168.42.10   IP du téléphone (cible des ANNOUNCE SDP TCP:10150)
 #   OC_LAN_LOG_DIR=/tmp/oc-lan      logs et pidfiles
+#   OC_LAN_AUTO_ACCEPT=1            accepte sans confirmation (défaut : Zenity, refus après 20 s)
+#   OC_ELECTRON_NO_SANDBOX=1        désactive explicitement la sandbox Chromium (déconseillé)
 #   OC_LAN_DEVICE_TYPE=6            deviceType annoncé (DT: 6 = SYNERGY_PC, valeur du legacy validé)
 #   OC_LAN_GST=1                    source scripts/oc_gst_env.sh (GstWebRTC/GstSdp locaux) ; 0 pour ne pas le faire
 #   OC_LAN_DURATION=0               durée totale en secondes (0 = jusqu'à SIGINT/--stop)
@@ -40,7 +42,7 @@
 #   3. UI officielle 16.0.33 (Electron + harnais, DISPLAY=:0, HARNESS_LOG dans oc-lan/).
 #      On ne passe pas par harness/run.sh : son kill_leftovers tuerait cast-service et
 #      dsp-service et il efface les sockets d'événements ; on rejoue ses gardes ici
-#      (copie de harness-main.js, --no-sandbox, balayage des Electron reliquats, timeout dur).
+#      (copie de harness-main.js, sandbox Chromium, balayage des Electron reliquats, timeout dur).
 #
 # Cycle de vie de l'app (UI officielle) :
 #   fermer la fenêtre (bouton X) = arrière-plan (l'app reste vivante, icône tray + menu
@@ -80,6 +82,7 @@ export DSP_CAPEX_PROFILES="${DSP_CAPEX_PROFILES:-$OC_CAPEX_PROFILES_DEFAULT}"
 
 # --- env LAN hérité par dsp-service, cast-service et l'UI -------------------
 export DSP_LOCAL_IP="$HOST_IP"
+export DSP_CONNECT_AUTH=1 OC_LAN_REQUIRE_CONSENT=1
 export DSP_HOST="0.0.0.0"
 export DSP_DEVICE_TYPE="${OC_LAN_DEVICE_TYPE:-6}"   # SYNERGY_PC (DT: 6), legacy sdp_responder
 export DSP_ANNOUNCE_TARGETS="$PHONE_IP"
@@ -101,6 +104,8 @@ export RC_HISTORY_PATH="${RC_HISTORY_PATH:-$HOME/.local/state/oplus-connect/rc-h
 export RC_FILE_QUEUE_PATH="${RC_FILE_QUEUE_PATH:-$HOME/.local/state/oplus-connect/rc-file-queue.json}"
 export CAST_OWNER_LOCK="${CAST_OWNER_LOCK:-$CAST_IPC_SOCKET.lock}"
 IDENTITY_JSON="${CAST_IDENTITY_PUBLISH:-/tmp/oplus-cast-identity.json}"
+# Ne jamais envoyer une demande de consentement vers un DISPLAY deviné.
+consent_display=${DISPLAY:-}
 # DISPLAY : ne pas forcer :0 sur une session Wayland sans X11/XWayland (m12).
 if [ -z "${DISPLAY:-}" ]; then
   for _oc_x in 0 1 2 3; do
@@ -125,6 +130,11 @@ export WFD_SINK_EMBED_TITLE="${WFD_SINK_EMBED_TITLE:-O+ Connect}"
 
 mkdir -p "$LOG_DIR"
 ELECTRON="${OC_ELECTRON:-$ROOT/node_modules/.bin/electron}"
+electron_args=()
+if [ "${OC_ELECTRON_NO_SANDBOX:-0}" = 1 ]; then
+  electron_args+=(--no-sandbox)
+  echo '[run-lan] ATTENTION : sandbox Chromium désactivée' >&2
+fi
 QUIT_MARKER="${OC_QUIT_MARKER:-$LOG_DIR/ui-quit}"
 export OC_QUIT_MARKER="$QUIT_MARKER"
 
@@ -342,7 +352,7 @@ if [ "$MODE" = show ]; then
     exit 1
   fi
   say "réaffichage de la fenêtre (2e instance Electron -> second-instance, UI pid $pid)"
-  HARNESS_NO_DSP=1 HARNESS_EXIT_MS=15000 timeout 12 "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >/dev/null 2>&1 || true
+  HARNESS_NO_DSP=1 HARNESS_EXIT_MS=15000 timeout 12 "$ELECTRON" "${electron_args[@]}" "$ROOT/harness/app/resources/app" >/dev/null 2>&1 || true
   say "réaffichage demandé"
   exit 0
 fi
@@ -410,9 +420,12 @@ echo $$ > "$LOG_DIR/run-lan.pid"
 trap 'say "signal reçu, arrêt groupé"; stop_all_if_owner; exit 0' INT TERM
 trap 'stop_all_if_owner' EXIT
 
-for argv in "$ROOT/harness/app/resources/app/harness-main.js" \
-            "$ROOT/harness/app/app_process/cast_service/phoneCast.exe" \
-            "$ELECTRON"; do
+required=("$ROOT/scripts/auto-accept.py")
+if [ "$MODE" != stack ]; then
+  required+=("$ROOT/harness/app/resources/app/harness-main.js"
+             "$ROOT/harness/app/app_process/cast_service/phoneCast.exe" "$ELECTRON")
+fi
+for argv in "${required[@]}"; do
   [ -e "$argv" ] || { say "manquant : $argv (lancer harness/reset.sh)"; exit 1; }
 done
 
@@ -491,6 +504,15 @@ if ! wait_file "$DSP_EVENT_SOCKET" 20 || ! wait_file "$DSP_IPC_SOCKET" 20; then
   tail -n 30 "$LOG_DIR/dsp-service.log" >&2
   exit 1
 fi
+# S'abonner avant les attentes réseau : les demandes ne sont pas rejouées.
+printf '===== %s consentement =====\n' "$(date -Is)" >> "$LOG_DIR/auto-accept.log"
+DISPLAY="$consent_display" python3 -u "$ROOT/scripts/auto-accept.py" >> "$LOG_DIR/auto-accept.log" 2>&1 &
+echo $! > "$LOG_DIR/auto-accept.pid"
+if [ "${OC_LAN_AUTO_ACCEPT:-0}" = 1 ]; then
+  say 'ATTENTION : acceptation automatique des connexions activée'
+else
+  say 'confirmation Zenity requise (sans interface ou après 20 s : refus)'
+fi
 for p in 10150 10152 46888 47888 48888 8080; do
   if wait_tcp "$p" 15; then
     say "dsp-service : port $p en écoute ($(ss -tln | grep -E "[:.]$p[[:space:]]" | awk '{print $4}' | paste -sd, -))"
@@ -527,14 +549,6 @@ if ! wait_file "$RC_IPC_SOCKET" 20 || ! wait_file "$RCUI_IPC_SOCKET" 20 \
 fi
 say "rc-service prêt : IPC $RC_IPC_SOCKET + $RCUI_IPC_SOCKET, événements $RC_EVENT_SOCKET + $RCUI_EVENT_SOCKET (dry_run=${RC_DRY_RUN:-0})"
 
-# --- 4ter. auto-accept : /accept_connection sur chaque onConnectRequested -----------
-if [ "${OC_LAN_AUTO_ACCEPT:-1}" = 1 ] && [ -f "$ROOT/scripts/auto-accept.py" ]; then
-  printf '===== %s auto-accept =====\n' "$(date -Is)" >> "$LOG_DIR/auto-accept.log"
-  ( exec python3 -u "$ROOT/scripts/auto-accept.py" ) >> "$LOG_DIR/auto-accept.log" 2>&1 &
-  echo $! > "$LOG_DIR/auto-accept.pid"
-  say "auto-accept prêt (pid $(cat "$LOG_DIR/auto-accept.pid")) : onConnectRequested -> /accept_connection"
-fi
-
 START_TS=$(date +%s)
 elapsed() { echo $(( $(date +%s) - START_TS )); }
 
@@ -565,13 +579,13 @@ HARD=$(( EXIT_MS / 1000 + 40 ))
 while :; do
   kill_scoped_electrons
   sleep 0.5
-  printf '===== %s UI officielle (HARNESS_EXIT_MS=%s DISPLAY=%s) =====\n' "$(date -Is)" "$EXIT_MS" "$DISPLAY" >> "$LOG_DIR/harness.log"
+  printf '===== %s UI officielle (HARNESS_EXIT_MS=%s DISPLAY=%s) =====\n' "$(date -Is)" "$EXIT_MS" "${DISPLAY:-}" >> "$LOG_DIR/harness.log"
   rm -f "$QUIT_MARKER"
   say "lancement UI officielle (run borné ${EXIT_MS}ms)"
   if [ "$EXIT_MS" -gt 0 ]; then
-    timeout "$HARD" "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
+    timeout "$HARD" "$ELECTRON" "${electron_args[@]}" "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
   else
-    "$ELECTRON" --no-sandbox "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
+    "$ELECTRON" "${electron_args[@]}" "$ROOT/harness/app/resources/app" >> "$LOG_DIR/harness.log" 2>&1 &
   fi
   echo $! > "$LOG_DIR/electron.pid"
   wait "$(cat "$LOG_DIR/electron.pid")"
@@ -579,6 +593,10 @@ while :; do
   rm -f "$LOG_DIR/electron.pid"
   say "UI sortie (code $rc) — $(grep -cE 'UNCAUGHT|REJECTION' "$HARNESS_LOG" 2>/dev/null) UNCAUGHT/REJECTION cumulés, $(grep -c 'WINDOW did-finish-load' "$HARNESS_LOG" 2>/dev/null) fenêtre(s) chargée(s)"
   grep -E 'onAgentFound|phoneCast|SELF-EXIT' "$HARNESS_LOG" 2>/dev/null | tail -n 3 | sed 's/^/    /'
+  if [ "$rc" != 0 ] && grep -Eiq 'No usable sandbox|SUID sandbox helper|Running as root without --no-sandbox|Failed to move to new namespace' <(tail -n 15 "$LOG_DIR/harness.log"); then
+    say 'ÉCHEC sandbox Chromium : vérifier les espaces de noms utilisateur et les permissions Electron'
+    exit "$rc"
+  fi
   if [ -f "$QUIT_MARKER" ]; then
     say "quit demandé depuis l'application ($(head -n 1 "$QUIT_MARKER" 2>/dev/null)) — arrêt groupé"
     break

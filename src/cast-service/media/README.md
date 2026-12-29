@@ -145,8 +145,13 @@ webrtcbin name=pc            STUN unique : aucun par défaut (LAN-only, `CAST_ST
   `impossible de connecter libde265dec0 à glcolorconvertelement0`, mesuré).
 * Les décodeurs matériels sont préférés **s'ils existent**
   (`vah265dec`/`vah264dec` d'abord, puis `nvh265dec`/`nvh264dec`, puis
-  `vaapih265dec`/`vaapih264dec`) ; sur Fedora 44 ils ne sont pas enregistrés et
-  le repli logiciel `libde265dec` / `openh264dec` s'applique.
+  `vaapih265dec`/`vaapih264dec`), puis repli logiciel `libde265dec` /
+  `openh264dec` ou `avdec_h265` / `avdec_h264`. En cas de pilote instable,
+  `CAST_SOFTWARE_DECODE=1` exclut les décodeurs matériels, même si aucun
+  décodeur logiciel n'est installé (erreur explicite). C'est le défaut de
+  `media/selftest.py` et `selftest_e2e.py` uniquement ; pour y tester le choix
+  automatique de production, utiliser `CAST_SOFTWARE_DECODE=0`.
+  Le rendu reste indépendant : utiliser `--sink fake` pour éviter l'affichage.
 * Fenêtre du miroir (17.x) : `GstMediaSession` fournit au `glimagesink` un XID
   de `MirrorWindow` (`media/window.py`, `GstVideo.VideoOverlay.set_window_handle`)
   au lieu de laisser GstGL créer sa fenêtre « OpenGL renderer » maximisée par le

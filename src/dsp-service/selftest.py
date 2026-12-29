@@ -57,6 +57,7 @@ EXPECTED_ENDPOINTS = {
     "notify_process_restart", "ui_process_exit", "set_log_mode", "set_file_path",
     "auto_upload_log_feedback", "statistics_setting", "statistics_record",
     "file_transfer_status", "file_transfer_list", "file_transfer_send",
+    "file_transfer_cancel",
     "set_websocket_status", "cleanup_committed_backup",
     "prepare_app_update", "commit_app_update",
     "request_connection", "stop_connection", "cancel_connection",
@@ -200,6 +201,9 @@ class FakeEngine:
                 "files": [{"fileName": "cat.jpg", "fileSize": 4321,
                            "file_md5": "deadbeef",
                            "fileUri": "content://cat", "img_base64": ""}]}
+
+    def revoke_downloads(self, session_code):
+        return 2 if session_code == "push-1" else 0
 
     def send_file_to_phone(self, files, *, file_server_ip,
                            file_server_port, **kwargs) -> dict:
@@ -382,10 +386,10 @@ async def check_http_and_events() -> None:
     await http.start()
 
     check(set(ROUTES) == EXPECTED_ENDPOINTS,
-          "56 endpoints : 42 CONTRATS-DSP §2.1 + surface officielle 16.0.33 "
-          "+ 2 file_transfer (T33) + 12 KMS (T46)", f"{len(ROUTES)} routes")
-    check(len(ENDPOINTS) == 56 and set(ENDPOINTS) == EXPECTED_ENDPOINTS,
-          "ENDPOINTS == les 56 endpoints (contrat + appels renderer/main + T33 + T46)")
+          "57 endpoints : 42 CONTRATS-DSP §2.1 + surface officielle 16.0.33 "
+          "+ 3 file_transfer (T33) + 12 KMS (T46)", f"{len(ROUTES)} routes")
+    check(len(ENDPOINTS) == 57 and set(ENDPOINTS) == EXPECTED_ENDPOINTS,
+          "ENDPOINTS == les 57 endpoints (contrat + appels renderer/main + T33 + T46)")
     check(ALIASES == {"get_channel_local_ip": "get_channel_local_ip_with_device_id"},
           "alias officiel 16.0.33 /get_channel_local_ip accepté")
     check(os.path.exists(IPC_PATH), "socket Unix IPC créée", IPC_PATH)
@@ -745,6 +749,23 @@ async def check_http_and_events() -> None:
           reply["data"])
     fake.disconnect_data = dict(connect_data)
 
+    service.devices.upsert({"deviceId": "phone-2"}, online=True, connected=True)
+    check(service.remote_device_data() == "{}", "Deux téléphones connectés : aucune cible implicite")
+    service.devices.mark_lost("phone-2")
+    service._remember_connected_device({**connect_data, "desktop_session": "session-a"})
+    desktop_send = {"desktop_session": "session-a", "session_code": "file-a",
+                    "desktop_identity": ["1", "12", "1234"],
+                    "files": [{"path": "/mock/document"}]}
+    for ready, session, expected in [(False, "session-a", 409), (True, "old", 409),
+                                     (True, "session-a", 200)]:
+        fake.desktop_files_ready = lambda ident, ip: ready and ident == "phone-1" and ip == "192.168.42.10"
+        status, _ = await client.request("/file_transfer_send?scope=1&params=" + params_of(
+            {**desktop_send, "desktop_session": session}))
+        check(status == expected, f"Envoi bureau : canal={ready}, session={session} → {expected}")
+    check(len(fake.push_calls) == 1 and fake.push_calls.pop()["desktop_peer"] == "192.168.42.10",
+          "Seule la session active peut publier pour son propre téléphone")
+    del fake.desktop_files_ready
+
     from engine import switch_status
     status = switch_status(device_name="Find X9")
     sw_msg = json.dumps({"key": "switchStatus",
@@ -894,6 +915,15 @@ async def check_http_and_events() -> None:
         "/file_transfer_list?scope=1&params=" + params_of({"x": "abc"}))
     check(status == 400, "/file_transfer_list x invalide -> HTTP 400",
           json.dumps(reply))
+
+    status, _ = await client.request("/file_transfer_cancel")
+    check(status == 405, "/file_transfer_cancel refuse GET")
+    for code, expected in [("", 400), ("push-1", 200)]:
+        status, reply = await client.request(
+            "/file_transfer_cancel", method="POST",
+            body=json.dumps({"session_code": code}).encode())
+        check(status == expected and (not code or reply["data"] == {"revoked": 2}),
+              f"/file_transfer_cancel session {code!r} -> {expected}")
 
     send_files = [{"fileName": "dog.mp4", "fileSize": 2048,
                    "file_md5": "cafe", "fileUri": "file:///tmp/dog.mp4",
@@ -1205,6 +1235,23 @@ async def check_http_and_events() -> None:
           and json.loads(json.loads(reply["data"])) == {},
           "/login_and_get_user_info scope=0 -> status 0, user vide",
           repr(reply["data"]))
+
+    login_path = "/login_and_get_user_info?scope=0&params="
+    marker = "test-donnee-confidentielle"
+    invalid = base64.b64encode(marker.encode()).decode()
+    messages = []
+    previous_logs = http.log, service.log
+    http.log = service.log = messages.append
+    try:
+        for encoded, expected in [(params_of({"access_token": marker}), 501),
+                                  (params_of({"sso_id": marker}), 501), (invalid, 400)]:
+            status, reply = await client.request(login_path + encoded)
+            output = json.dumps(reply) + str(messages)
+            check(status == expected and not reply["data"] and marker not in output
+                  and encoded[:12] not in output,
+                  f"compte OPPO : HTTP {expected} sans divulguer les paramètres")
+    finally:
+        http.log, service.log = previous_logs
 
     adb_script = "/tmp/dsp-selftest-adb.sh"
     with open(adb_script, "w", encoding="utf-8") as handle:

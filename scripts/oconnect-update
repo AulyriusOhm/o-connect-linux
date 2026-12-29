@@ -169,12 +169,22 @@ def load_config(env=None, etc_config_path=ETC_CONFIG):
     env = os.environ if env is None else env
     raw = {}
     sources = []
+    keyring = ""
     for path in config_file_paths(env, etc_config_path=etc_config_path):
-        if not os.path.isfile(path):
+        if path != etc_config_path and not os.path.isfile(path):
             continue
         try:
-            raw.update(parse_conf_file(path))
-        except OSError as exc:
+            values = parse_conf_file(path)
+            if path == etc_config_path:
+                keyring = values.get("UPDATE_KEYRING", "")
+                if keyring and not os.path.isabs(keyring):
+                    raise UpdateError("UPDATE_KEYRING : chemin absolu requis")
+            raw.update(values)
+        except FileNotFoundError:
+            if not os.path.islink(path):
+                continue
+            raise UpdateError(f"lien de configuration cassé : {path}")
+        except (OSError, UnicodeError) as exc:
             raise UpdateError(f"impossible de lire {path} : {exc}")
         sources.append(path)
     for key, var in (
@@ -205,6 +215,7 @@ def load_config(env=None, etc_config_path=ETC_CONFIG):
         "token": str(raw.get("UPDATE_TOKEN", "")).strip(),
         "notify": parse_bool(notify_raw, "UPDATE_NOTIFY"),
         "config_files": sources,
+        "keyring": keyring,
         "state_dir": state_dir(env),
         "cache_dir": cache_dir(env),
         "timeout": timeout,
@@ -563,12 +574,36 @@ def validate_manifest(data, distro):
     }
 
 
+def verify_manifest(data, signature, keyring):
+    try:
+        with tempfile.TemporaryDirectory(prefix="oconnect-gpgv-") as home:
+            path = os.path.join(home, "update.json.asc")
+            with open(path, "wb") as fh:
+                fh.write(signature)
+            result = subprocess.run(
+                ["/usr/bin/gpgv", "--homedir", home, "--keyring", keyring,
+                 "--status-fd", "1", path, "-"],
+                input=data, capture_output=True, timeout=15,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UpdateError(f"vérification de signature impossible : {exc}")
+    if result.returncode or not any(line.startswith(b"[GNUPG:] VALIDSIG ")
+                                    for line in result.stdout.splitlines()):
+        raise UpdateError("signature du manifeste invalide ou clé non approuvée")
+
+
 def fetch_manifest(cfg, distro, logger):
     source = cfg["url"]
     token = cfg["token"]
     check_source_supported(source)
     logger.info(f"manifeste : lecture de {source}")
     data = fetch_bytes(source, token, cfg["timeout"])
+    if cfg.get("keyring"):
+        url = urllib.parse.urlsplit(source)
+        sidecar = url._replace(path=url.path + ".asc").geturl() if url.scheme else source + ".asc"
+        signature = fetch_bytes(sidecar, token, cfg["timeout"], max_bytes=65536)
+        verify_manifest(data, signature, cfg["keyring"])
+        logger.info("signature du manifeste vérifiée")
     try:
         parsed = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -901,6 +936,7 @@ def _read_state(cfg):
 
 def cmd_status(cfg, logger):
     print(f"{APP_NAME} — état des mises à jour")
+    print(f"  Signature     : {cfg.get('keyring') or 'non exigée'}")
     files = cfg["config_files"]
     print(f"  Configuration : {', '.join(files) if files else 'aucun fichier trouvé'}")
     if cfg["url"]:

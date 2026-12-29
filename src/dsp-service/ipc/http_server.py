@@ -85,14 +85,14 @@ def decode_params(raw: str) -> Any:
         except (binascii.Error, ValueError):
             continue
     if blob is None:
-        raise HttpError(400, f"params base64 invalide: {raw[:32]!r}")
+        raise HttpError(400, "params base64 invalide")
     for candidate in (blob,
                       urllib.parse.unquote(blob.decode("utf-8", "replace")).encode()):
         try:
             return json.loads(candidate)
         except ValueError:
             continue
-    raise HttpError(400, f"params n'est pas du JSON: {blob[:64]!r}")
+    raise HttpError(400, "params n'est pas du JSON")
 
 
 def parse_query(query: str) -> dict:
@@ -202,7 +202,7 @@ class UnixHttpServer:
         try:
             request = parse_target(method, target, body)
         except HttpError as exc:
-            self.log(f"IPC {method} {target[:80]} -> {exc.status} {exc.message}")
+            self.log(f"IPC {method} {target.partition('?')[0][:80]} -> {exc.status} {exc.message}")
             return exc.status, exc.status, {}, exc.message
         try:
             reply = self.handler(request)

@@ -34,6 +34,7 @@ CURVE = ec.SECP256R1()
 
 PROTO_THREADED = 0x30
 SCP_PORT_DEFAULT = 10152
+AUTH_TIMEOUT = 20.0
 
 MSG_HELLO, MSG_SYNC, MSG_SYNC_SECURE = 0, 1, 2
 MSG_UKEY2_INIT, MSG_UKEY2_FINISHED = 3, 4
@@ -278,6 +279,10 @@ class ScpResponder:
         if session.closed:
             return
         session.closed = True
+        timer = session.state.pop("auth_timer", None)
+        if timer is not None:
+            timer.cancel()
+        session.state.pop("pending_sync", None)
         self._sessions.discard(session)
         try:
             session.writer.close()
@@ -358,6 +363,8 @@ class ScpResponder:
 
     # ---------------------------------------------------------------- trames
     def _on_packet(self, session: ScpSession, pkt: bytes) -> None:
+        if session.closed:
+            return
         mtype = pkt[1]
         if mtype & 0xF8 == 0x38:
             self._on_channel_frame(session, pkt)
@@ -369,21 +376,20 @@ class ScpResponder:
             return
         if (self.require_authorization and pkt[12:].startswith(b"\x08\x01\x12")
                 and not session.state.get("authorized")):
-            session.state["pending_sync"] = pkt
-            if session.state.get("auth_requested"):
+            if "auth_timer" in session.state:
                 return
-            session.state["auth_requested"] = True
+            if self.on_connect_request is None:
+                self.reject_session(session)
+                return
+            session.state["pending_sync"] = pkt
             self._note_fiche(session, pkt[12:])
-            if self.on_connect_request is not None:
-                try:
-                    self.on_connect_request(session, dict(session.state.get("fiche") or {}))
-                except Exception as exc:  # noqa: BLE001
-                    self.log(f"on_connect_request en échec : {exc!r}")
-                    session.state["authorized"] = True
-                    self._flush_pending_sync(session)
-            else:
-                session.state["authorized"] = True
-                self._flush_pending_sync(session)
+            session.state["auth_timer"] = asyncio.get_running_loop().call_later(
+                AUTH_TIMEOUT, self.reject_session, session)
+            try:
+                self.on_connect_request(session, dict(session.state.get("fiche") or {}))
+            except Exception as exc:  # noqa: BLE001
+                self.reject_session(session)
+                self.log(f"on_connect_request en échec : {exc!r}")
             return
         if (self.require_authorization and not session.state.get("authorized")
                 and not pkt[12:].startswith(b"\x12")):
@@ -413,6 +419,16 @@ class ScpResponder:
         """`/accept_connection` : libère le SYNC SCP retenu (handshake poursuit)."""
         if session.closed:
             return False
+        timer = session.state.get("auth_timer")
+        if self.require_authorization:
+            if timer is None:
+                return False
+            if asyncio.get_running_loop().time() >= timer.when():
+                self.reject_session(session)
+                return False
+        if timer is not None:
+            timer.cancel()
+            del session.state["auth_timer"]
         session.state["authorized"] = True
         return self._flush_pending_sync(session) or bool(session.state.get("authorized"))
 

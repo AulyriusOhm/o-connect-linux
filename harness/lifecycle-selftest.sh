@@ -72,13 +72,13 @@ iso_env() { # iso_env <dir> [VAR=VAL ...] ; préfixe env isolé commun (sans lan
 run_iso() { # run_iso <dir> <timeout_s> [VAR=VAL ...] ; avant-plan, renvoie le code de sortie
   local dir="$1" tmo="$2"; shift 2
   mkdir -p "$dir"
-  iso_env "$dir" "$@" timeout "$tmo" "$ELECTRON" --no-sandbox "$APP" >> "$dir/out.log" 2>&1
+  iso_env "$dir" "$@" timeout "$tmo" "$ELECTRON" "$APP" >> "$dir/out.log" 2>&1
 }
 
 start_iso() { # start_iso <dir> [VAR=VAL ...] ; arrière-plan, renseigne STARTED_PID
   local dir="$1"; shift
   mkdir -p "$dir"
-  iso_env "$dir" "$@" "$ELECTRON" --no-sandbox "$APP" >> "$dir/out.log" 2>&1 < /dev/null &
+  iso_env "$dir" "$@" "$ELECTRON" "$APP" >> "$dir/out.log" 2>&1 < /dev/null &
   STARTED_PID=$!
   PIDS="$PIDS $STARTED_PID"
 }

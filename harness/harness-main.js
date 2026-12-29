@@ -252,7 +252,7 @@ for (const fn of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFil
     const cmd = fmtArg(args[0]);
     const argv = Array.isArray(args[1]) ? args[1] : undefined;
     const opts = argv === undefined ? args[1] : args[2];
-    log('SPAWN ' + fn + ' cmd=' + cmd + (argv ? ' argv=' + JSON.stringify(argv) : '') +
+    log('SPAWN ' + fn + ' cmd=' + cmd + (argv && !['adb', 'scrcpy'].includes(path.basename(cmd)) ? ' argv=' + JSON.stringify(argv) : '') +
         ' cwd=' + (opts && opts.cwd) + ' shell=' + (opts && opts.shell) +
         ' windowsHide=' + (opts && opts.windowsHide) + ' detached=' + (opts && opts.detached));
     try {
@@ -483,7 +483,7 @@ net.connect = function (...args) {
   return origConnect.apply(this, args);
 };
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog } = require('electron');
 const SHOTS = process.env.OC_SHOTS_DIR || (process.env.HARNESS_LOG ? path.join(path.dirname(process.env.HARNESS_LOG), 'shots') : path.join(LOG_DIR, 'shots'));
 const SHOTS_ENABLED = process.env.OC_SHOTS === '1';
 
@@ -503,6 +503,11 @@ let uiSelfTestDone = false;
 let uiSelfTestTimer = null;
 let selfExit = false;
 let quitRequested = false;
+
+const DESKTOP = process.platform === 'linux' && process.env.OC_UI !== 'classic';
+let desktopWindow = null;
+let classicVisible = !DESKTOP;
+let actions;
 
 const NATIVE_FRAME = process.platform === 'linux' && process.env.OC_NATIVE_FRAME !== '0';
 const REAL_ELECTRON = require('electron');
@@ -527,26 +532,63 @@ function withNativeFrame(opts) {
   return o;
 }
 
-const HARNESS_BROWSER_WINDOW = NATIVE_FRAME
+const HARNESS_BROWSER_WINDOW = NATIVE_FRAME || DESKTOP
   ? new Proxy(ORIG_BROWSER_WINDOW, {
       construct(target, args) {
         const [opts, ...rest] = args;
-        if (isMainWindowOptions(opts)) {
+        const main = isMainWindowOptions(opts);
+        let options = opts;
+        if (NATIVE_FRAME && main) {
           log('WINDOW frame natif forcé (main)');
-          return Reflect.construct(target, [withNativeFrame(opts), ...rest]);
+          options = withNativeFrame(opts);
         }
-        return Reflect.construct(target, args);
+        if (!classicVisible) options = { ...options, show: false };
+        const win = Reflect.construct(target, [options, ...rest]);
+        if (main) mainWindow = win;
+        if (DESKTOP) {
+          // Le bundle appelle show() après chargement, même avec show: false.
+          for (const method of ['show', 'showInactive', 'restore', 'focus']) {
+            const original = win[method].bind(win);
+            win[method] = (...params) => {
+              if (classicVisible) return original(...params);
+            };
+          }
+          if (main) win.on('hide', () => { classicVisible = false; });
+        }
+        return win;
       },
       get(target, prop) {
+        if (DESKTOP && prop === 'getAllWindows') {
+          return () => target.getAllWindows().filter((win) => win !== desktopWindow);
+        }
+        if (DESKTOP && ['getFocusedWindow', 'fromId', 'fromWebContents'].includes(prop)) {
+          return (...args) => {
+            const win = target[prop](...args);
+            return win === desktopWindow ? null : win;
+          };
+        }
         const v = Reflect.get(target, prop, target);
         return typeof v === 'function' ? v.bind(target) : v;
       },
     })
   : ORIG_BROWSER_WINDOW;
 
+// Le menubar classique exige un Tray, mais ne doit pas publier une seconde icône KDE.
+class ClassicTray extends EventEmitter {
+  destroyed = false;
+  isDestroyed() { return this.destroyed; }
+  destroy() { this.destroyed = true; this.removeAllListeners(); }
+  getBounds() { return tray?.getBounds() || { x: 0, y: 0, width: 0, height: 0 }; }
+  setImage() {}
+  setTitle() {}
+  setToolTip() {}
+  popUpContextMenu() { tray?.popUpContextMenu(); }
+}
+
 const ELECTRON_PROXY = new Proxy(REAL_ELECTRON, {
   get(target, prop) {
     if (prop === 'BrowserWindow') return HARNESS_BROWSER_WINDOW;
+    if (DESKTOP && prop === 'Tray') return ClassicTray;
     return Reflect.get(target, prop, target);
   },
 });
@@ -563,6 +605,9 @@ if (process.env.HARNESS_USER_DATA) {
   app.setPath('sessionData', process.env.HARNESS_USER_DATA);
   log('userData isolé = ' + process.env.HARNESS_USER_DATA);
 }
+
+// logConfig est écrit par le bundle avant la création du profil au premier lancement.
+fs.mkdirSync(path.join(app.getPath('appData'), 'O+Connect'), { recursive: true });
 
 if (process.env.HARNESS_HEADLESS === '1') {
   app.commandLine.appendSwitch('ozone-platform', 'headless');
@@ -872,7 +917,7 @@ app.on('browser-window-created', (_e, win) => {
   win.webContents.on('did-finish-load', () => {
     const url = win.webContents.getURL();
     log('WINDOW did-finish-load ' + tag + ' url=' + url + ' title=' + win.getTitle());
-    if (!AUX_URL_RE.test(url)) {
+    if (win !== desktopWindow && !AUX_URL_RE.test(url)) {
       mainWindow = win;
       installWebRequestBlock(win.webContents);
       installUiCleanup(win, tag);
@@ -912,12 +957,20 @@ app.on('web-contents-created', (_e, wc) => {
 
 function findMainWindow() {
   if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
-  const wins = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed());
+  const wins = BrowserWindow.getAllWindows().filter((w) => w !== desktopWindow && !w.isDestroyed());
   return wins.find((w) => !AUX_URL_RE.test(w.webContents ? w.webContents.getURL() : '')) || wins[0] || null;
 }
 
-function showMainWindow(why) {
-  const win = findMainWindow();
+function showClassic() {
+  classicVisible = true;
+  return showMainWindow('classique', findMainWindow());
+}
+
+function primaryWindow() {
+  return desktopWindow && !desktopWindow.isDestroyed() ? desktopWindow : findMainWindow();
+}
+
+function showMainWindow(why, win = primaryWindow()) {
   if (!win) {
     log('TRAY aucune fenêtre à afficher (' + why + ')');
     return false;
@@ -997,11 +1050,12 @@ function setupTray() {
     return;
   }
   try {
-    let iconPath = path.join(RES, 'assets', 'icon', 'iconNew.png');
+    let iconPath = path.join(SHIMS, 'desktop', 'logo.png');
     let img = nativeImage.createFromPath(iconPath);
-    if (img.isEmpty()) {
-      log('TRAY icône vide: ' + iconPath + ' -> essai icon.jpg');
-      iconPath = path.join(RES, 'assets', 'icon', 'icon.jpg');
+    for (const fallback of ['iconNew.png', 'icon.jpg']) {
+      if (!img.isEmpty()) break;
+      log('TRAY icône vide: ' + iconPath + ' -> essai ' + fallback);
+      iconPath = path.join(RES, 'assets', 'icon', fallback);
       img = nativeImage.createFromPath(iconPath);
     }
     if (img.isEmpty()) log('TRAY icône vide: ' + iconPath);
@@ -1009,6 +1063,9 @@ function setupTray() {
     tray.setToolTip('O+ Connect');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Ouvrir O+ Connect', click: () => showMainWindow('menu') },
+      { type: 'separator' },
+      ...(DESKTOP ? [{ label: 'Interface classique (fenêtre séparée)', click: showClassic }] : []),
+      ...actions.trayItems,
       { type: 'separator' },
       { label: 'Mettre à jour O+ Connect', click: () => runUpdate() },
       { type: 'separator' },
@@ -1065,10 +1122,27 @@ if (process.env.HARNESS_NO_DSP !== '1') {
 
 app.whenReady().then(() => {
   log('app ready, windows=' + BrowserWindow.getAllWindows().length);
+  actions = require(path.join(SHIMS, 'desktop', 'actions.js'))(dialog, undefined, {
+    notify({ title, body }) {
+      const alert = new REAL_ELECTRON.Notification({ title: `${title} · Téléphone`, body,
+        icon: path.join(SHIMS, 'desktop', 'logo.png') });
+      alert.once('show', () => log('ANDROID alerte remise au bureau'));
+      alert.once('failed', () => log('ANDROID alerte refusée par le bureau'));
+      alert.show();
+    },
+  });
+  app.once('will-quit', actions.stopNotifications);
   setupTray();
+  if (DESKTOP) {
+    desktopWindow = require(path.join(SHIMS, 'desktop', 'window.js'))(
+      ORIG_BROWSER_WINDOW, actions, showClassic, () => quitApp('desktop'),
+      () => (selfExit || quitRequested) ? 'exit' : tray ? 'hide' : 'quit', log);
+    app.on('second-instance', () => showMainWindow('seconde instance'));
+    app.on('activate', () => showMainWindow('activation'));
+  }
   if (TEST_CLOSE_MS > 0) {
     setTimeout(() => {
-      const w = findMainWindow();
+      const w = primaryWindow();
       log('TEST close fenêtre ' + (w ? w.id : '-'));
       if (w) w.close();
     }, TEST_CLOSE_MS).unref?.();

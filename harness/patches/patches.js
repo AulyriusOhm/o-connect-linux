@@ -71,6 +71,13 @@ const patches = [
     find: 'try{ge.A.info(co,e.connectCallbackInfo.device_name),null==e.connectCallbackInfo.device_name?ae.value="":ae.value=e.connectCallbackInfo.device_name,',
     replace: 'try{const __cci=(e||{}).connectCallbackInfo||{};ge.A.info(co,__cci.device_name),null==__cci.device_name?ae.value="":ae.value=__cci.device_name,',
   },
+  {
+    id: 'P12-mini-window-close',
+    file: 'background.js',
+    note: 'Quitting after opening the classic interface assigns null to the read-only window getter and then calls blur on it. Electron already handles focus on close.',
+    find: 'j.window.on("close",()=>{j.window=null,j.window.blur()}),j.window.on("blur",e=>{',
+    replace: 'j.window.on("blur",e=>{/* P12: native close handles focus */',
+  },
 ];
 
 module.exports = patches;

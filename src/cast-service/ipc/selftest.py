@@ -19,6 +19,8 @@ import json
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 os.environ["OC_EMULATOR_CAST_TRIGGER"] = "0"
 os.environ["SYNERGY_TRIGGER_FILE"] = "/tmp/cast-selftest-synergy-trigger.json"
@@ -28,7 +30,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from ipc.events import EVENTS, EventBus                         # noqa: E402
-from ipc.http_server import UnixHttpServer, decode_params        # noqa: E402
+from ipc.http_server import UnixHttpServer, decode_params, parse_target        # noqa: E402
 from ipc.routes import ROUTES, CastRoutes                        # noqa: E402
 from media.fake import FakeMediaFactory                          # noqa: E402
 from odmf.auth import Identity                                   # noqa: E402
@@ -122,7 +124,56 @@ class EventSubscriber:
 
 
 # ------------------------------------------------------------------ (a) HTTP
+def test_desktop_mirror() -> None:
+    server = SignalingServer(factory=Mock(), identity=Mock())
+    emulator = Mock()
+    routes = CastRoutes(server, trigger=emulator)
+    target = dict(deviceId="PHONE", remote_device_ip="192.0.2.1",
+                  desktop_session="a" * 32, desktop_owner="b" * 36)
+
+    def call(action, params=target):
+        path = f"/desktop/{action}_mirror?scope=1&params=" + params_of(params)
+        return routes.dispatch(parse_target("GET", path))[0]
+
+    with TemporaryDirectory() as folder, patch.dict(os.environ, SYNERGY_TRIGGER_FILE=folder + "/trigger"):
+        legacy = Path(folder, "trigger")
+        scoped = Path(folder, "trigger.desktop")
+        server.sessions.append(Mock())
+        assert call("start") == 503
+        server.sessions.clear()
+        assert call("start", {}) == 400
+        assert call("start") == 200 and call("start") == 503
+        assert json.loads(scoped.read_text())["params"] == target and not legacy.exists()
+        def status(params=target):
+            path = "/desktop/mirror_status?scope=1&params=" + params_of(params)
+            return routes.dispatch(parse_target("GET", path))[1]["state"]
+
+        assert status() == "waiting"
+        other = Mock(peer_ip="192.0.2.2")
+        assert server._start_session(other, other) is None
+        assert server.desktop_target == target and not server.sessions
+        video, audio = Mock(peer_ip="192.0.2.1"), Mock(peer_ip="192.0.2.1")
+        with patch("odmf.signaling.CastSession") as factory:
+            factory.return_value.disconnected = False
+            owned = server._start_session(video, audio)
+            assert owned is factory.return_value
+            owned.media.desktop_window_state.return_value = "visible"
+            assert status() == "visible"
+            assert status(dict(target, desktop_owner="c" * 36)) == "ended"
+            owned.media.desktop_window_state.return_value = "closed"
+            assert status() == "closed"
+            assert server._start_session(video, audio) is None
+            assert call("stop", dict(target, desktop_owner="c" * 36)) == 200
+            owned.end.assert_not_called()
+            assert call("stop") == 200 and server.desktop_target is None
+            owned.end.assert_called_once()
+            assert status() == "ended"
+        assert json.loads(scoped.read_text())["event"] == "stop_mirror" and not legacy.exists()
+        emulator.assert_not_called()
+
+
 async def check_http() -> None:
+    test_desktop_mirror()
     section("(a) HTTP sur socket Unix — 11 endpoints du sous-ensemble cast")
     factory = FakeMediaFactory()
     events = EventBus(EVENT_PATH, log=lambda message: None)

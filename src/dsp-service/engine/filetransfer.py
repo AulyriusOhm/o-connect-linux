@@ -204,9 +204,11 @@ class FileTransferService:
     def __init__(self, send: Optional[Callable[[str], Any]] = None, *,
                  log: Optional[Callable[[str], None]] = None,
                  on_event: Optional[Callable[[str, dict], None]] = None,
+                 recipient_count: Optional[Callable[[], int]] = None,
                  max_history: int = 128,
                  file_http: Optional[Any] = None) -> None:
         self.send = send
+        self.recipient_count = recipient_count
         self.log = log or (lambda _msg: None)
         self.on_event = on_event
         self.max_history = max(1, int(max_history))
@@ -251,17 +253,26 @@ class FileTransferService:
         self._emit("filetransfer", entry)
         return entry
 
-    def _send_body(self, body: dict) -> Any:
+    def _require_recipient(self) -> None:
         if self.send is None:
             raise FileTransferError(
                 "canal B non câblé : FileTransferService(send=...) requis")
+        if self.recipient_count is not None:
+            count = self.recipient_count()
+            if count != 1:
+                raise FileTransferError(
+                    f"WSS : un seul téléphone connecté requis ({count} clients)")
+
+    def _send_body(self, body: dict) -> None:
+        self._require_recipient()
         body["cmd_name"] = CMD_NAMES.get(body["cmd"], f"UNKNOWN_{body['cmd']}")
-        self._record("out", body)
         text = json.dumps(body, separators=(",", ":"))
+        if self.send(text) != 1:
+            raise FileTransferError(f"WSS : commande {body['cmd']} non transmise")
+        self._record("out", body)
         self.log(f"file_transfer SEND {body['cmd']} {body['cmd_name']} "
                  f"files={len(body.get('files') or [])} "
                  f"session={body.get('sessionCode')!r}")
-        return self.send(text)
 
     def send_cmd(self, cmd: int, **kwargs) -> dict:
         """Construit et émet un `FileTransferCmdBody` générique."""
@@ -328,7 +339,8 @@ class FileTransferService:
 
     # -------------------------------------------------------- envois 2001+
     def _register_download(self, path: str, entry: dict,
-                           session_code: str) -> dict:
+                           session_code: str, desktop_peer: str = '',
+                           desktop_identity: Optional[list[str]] = None) -> dict:
         if self.file_http is None or not getattr(self.file_http, "port", 0):
             raise FileTransferError(
                 "fichier local à servir sans serveur HTTP de fichiers")
@@ -336,8 +348,11 @@ class FileTransferService:
             return self.file_http.register_download(
                 path, name=str(entry.get("fileName") or ""),
                 md5=str(entry.get("file_md5") or ""),
-                session_code=session_code)
+                session_code=session_code, desktop_peer=desktop_peer,
+                desktop_identity=desktop_identity)
         except FileHttpError as exc:
+            if desktop_peer:
+                raise FileTransferError('Source du transfert indisponible') from None
             raise FileTransferError(f"download {path!r} : {exc}") from None
 
     def send_file_to_phone(self, files: Any, *, file_server_ip: str = "",
@@ -345,20 +360,22 @@ class FileTransferService:
                            left_num: int = 0, x: int = 0, y: int = 0,
                            cast_width: int = 0, cast_height: int = 0,
                            session_code: str = "", file_num: Optional[int] = None,
-                           reason: str = "") -> dict:
+                           reason: str = "", desktop_peer: str = "",
+                           desktop_identity: Optional[list[str]] = None) -> dict:
         """2001 (`SEND_FILE_TO_PHONE`) : le tél se connecte à `ip:port`.
 
         `file_server_ip`/`file_server_port` absents (ou 0) : IP/port réels du
         serveur HTTP de fichiers (`file_http`). Une entrée `files[]` portant
         `path` (chemin local) est servie en HTTP : `fileName`/`fileSize`/
         `file_md5` manquants sont dérivés du fichier et `fileUri` reçoit l'URL
-        `http://<ip>:<port>/file/<token>/<nom>` si absent ; `path` est retiré
+        `http://<ip>:<port>/file/<token>/<nom>` ; `path` est retiré
         du corps émis.
         """
         if isinstance(files, dict):
             files = [files]
         if not isinstance(files, (list, tuple)):
             raise FileTransferError(f"files doit être une liste: {files!r}")
+        self._require_recipient()
         entries = [dict(entry) if isinstance(entry, dict) else entry
                    for entry in files]
         if ((not str(file_server_ip or "").strip()
@@ -375,29 +392,36 @@ class FileTransferService:
             raise FileTransferError(
                 "file_server_ip/file_server_port requis (serveur HTTP de "
                 "fichiers non démarré)")
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            path = entry.pop("path", "")
-            if not path:
-                continue
-            registration = self._register_download(path, entry, session_code)
-            if not entry.get("fileUri"):
+        tokens = []
+        try:
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                path = entry.pop("path", "")
+                if not path:
+                    continue
+                registration = self._register_download(
+                    path, entry, session_code, desktop_peer, desktop_identity)
+                tokens.append(registration["token"])
                 entry["fileUri"] = registration["url"]
-            if not entry.get("fileName"):
-                entry["fileName"] = registration["name"]
-            if not entry.get("fileSize"):
-                entry["fileSize"] = registration["size"]
-            if not entry.get("file_md5"):
-                entry["file_md5"] = registration["md5"]
-        body = file_transfer_body(
-            FT_SEND_FILE_TO_PHONE, files=entries, file_type=file_type,
-            file_num=file_num, left_num=left_num, x=x, y=y,
-            cast_width=cast_width, cast_height=cast_height,
-            file_server_ip=file_server_ip, file_server_port=file_server_port,
-            session_code=session_code, reason=reason)
+                if not entry.get("fileName"):
+                    entry["fileName"] = registration["name"]
+                if not entry.get("fileSize"):
+                    entry["fileSize"] = registration["size"]
+                if not entry.get("file_md5"):
+                    entry["file_md5"] = registration["md5"]
+            body = file_transfer_body(
+                FT_SEND_FILE_TO_PHONE, files=entries, file_type=file_type,
+                file_num=file_num, left_num=left_num, x=x, y=y,
+                cast_width=cast_width, cast_height=cast_height,
+                file_server_ip=file_server_ip, file_server_port=file_server_port,
+                session_code=session_code, reason=reason)
+            self._send_body(body)
+        except Exception:
+            for token in tokens:
+                self.file_http.revoke_download(token)
+            raise
         self.outgoing_pushes.append(body)
-        self._send_body(body)
         return body
 
     def push_file_to_phone(self, file: dict, *, file_server_ip: str = "",

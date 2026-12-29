@@ -158,6 +158,35 @@ Règles vérifiées par `oconnect-update` (tout écart → code 1, message clair
 Une version est proposée si elle est strictement supérieure à la version
 installée (`/opt/oconnect/share/VERSION`, ou repli `dpkg-query`/`rpm -q`).
 
+## Signature facultative du manifeste
+
+Sur le poste de publication, définir `UPDATE_SIGN_KEY` avec l’empreinte complète
+OpenPGP v4 (40 chiffres hexadécimaux) de la clé de signature disponible dans GnuPG.
+`packaging/publish-gitea.sh --sign-only` génère `dist/update.json.asc` sans
+publication ; `--dry-run` affiche le plan sans signer. Lors d’une publication
+avec cette variable, le script signe à nouveau une copie du JSON avant tout
+appel API, envoie la signature détachée puis cette même copie du JSON en dernier.
+Sans variable, il ignore tout `.asc` local et conserve le mode historique.
+
+Après publication signée, distribuer **hors bande** le trousseau public binaire
+(`gpg --export EMPREINTE`) après contrôle de l’empreinte, dans un répertoire
+système protégé ; ni le fichier ni ses parents ne doivent être modifiables par
+les utilisateurs. Activer uniquement dans `/etc/oconnect/update.conf` :
+
+```ini
+UPDATE_KEYRING=/etc/oconnect/update.gpg
+```
+
+Les surcharges utilisateur et d’environnement ne changent pas ce réglage.
+`check` et `install` récupèrent le fichier voisin `.asc` (64 Kio maximum)
+et vérifient les octets reçus avec `/usr/bin/gpgv` avant analyse JSON. Absence
+ou échec de vérification : arrêt, sans repli. Réessayer si la publication des
+deux fichiers est encore en cours. Sans trousseau configuré, aucune signature
+n’est exigée. `status` indique la politique active. Toutes les clés du trousseau
+sont approuvées : retirer les anciennes clés lors de la rotation. La vérification
+ne protège pas du rejeu d’un ancien manifeste signé ni d’un client local modifié.
+L’autotest utilise `gpg`, `gpgconf` et `gpgv` avec une clé jetable isolée.
+
 ## Publication Gitea (`packaging/publish-gitea.sh`)
 
 Le script publie `update.json`, `oconnect_*.deb`, `oconnect-*.rpm` et
@@ -332,9 +361,10 @@ résidu), commandes debian/fedora/suse, `status`, et la publication
 - **Redémarrage manuel de l'application** : après installation, l'application
   en cours d'exécution n'est pas relancée automatiquement ; la notification
   invite à relancer O+ Connect (« Relancez O+ Connect »).
-- **Pas de rollback ni de signature GPG du paquet** : l'intégrité repose sur
-  sha256 dans le manifeste, TLS et, pour un dépôt privé, le jeton ; la
-  validation finale est celle de `pkexec`/polkit.
+- **Pas de rollback automatique** : l'intégrité repose sur SHA-256 dans le manifeste,
+  dont la signature est facultative, et TLS. La [signature RPM](PAQUETAGE.md) peut
+  être ajoutée séparément au moment de la construction.
+  Le jeton contrôle l’accès ; `pkexec`/polkit autorise l’installation.
 - **Une seule release suivie** (`TAG`, défaut `latest`) : pas de canal
   bêta/stable séparé autrement que par une URL de manifeste différente.
 - **Comparaison de versions numérique** `X.Y.Z-R` : les suffixes non numériques

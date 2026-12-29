@@ -20,7 +20,9 @@ Réponse : `{status, data, msg}`, `status` 200 attendu (§2.1).
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import re
 from typing import Callable, Optional
 
 import emulator_trigger
@@ -71,6 +73,11 @@ class CastRoutes:
     def dispatch(self, request: Request) -> tuple[int, dict, str]:
         if request.method not in ALLOWED_METHODS:
             return 405, {}, f"méthode {request.method} refusée"
+        if request.name in ("desktop/start_mirror", "desktop/stop_mirror", "desktop/mirror_status"):
+            try:
+                return 200, self.desktop_mirror(request.name, request.params), ""
+            except HttpError as exc:
+                return exc.status, {}, exc.message
         handler = getattr(self, f"route_{request.name}", None)
         if request.name not in ROUTES or handler is None:
             return 404, {}, f"endpoint inconnu: /{request.name}"
@@ -79,8 +86,39 @@ class CastRoutes:
         except HttpError as exc:
             return exc.status, {}, exc.message
 
+    def desktop_mirror(self, name: str, params: dict) -> dict:
+        owner = params.get("desktop_owner")
+        if (not isinstance(owner, str) or not re.fullmatch(r"[a-f0-9-]{36}", owner)
+                or not re.fullmatch(r"[a-f0-9]{32}", str(params.get("desktop_session")))
+                or not isinstance(params.get("deviceId"), str) or not params["deviceId"].strip()):
+            raise HttpError(400, "cible manquante")
+        try:
+            ipaddress.IPv4Address(str(params.get("remote_device_ip")))
+        except ValueError:
+            raise HttpError(400, "adresse manquante") from None
+        target = {key: params[key] for key in ("desktop_owner", "desktop_session", "deviceId", "remote_device_ip")}
+        if name == "desktop/mirror_status":
+            state = "ended"
+            if self.service.desktop_target == target:
+                session = self.service._desktop_session
+                state = getattr(session.media, "desktop_window_state", lambda: "waiting")() if session else "waiting"
+            return {"desktop_owner": owner, "state": state}
+        if name == "desktop/start_mirror":
+            if not self.service.reserve_desktop(target):
+                raise HttpError(503, "miroir occupé")
+            if not synergy_trigger.notify_start_mirror(target):
+                self.service.release_desktop(target)
+                raise HttpError(503, "demande non transmise")
+        elif self.service.desktop_target == target:
+            if not synergy_trigger.notify_stop_mirror(target):
+                raise HttpError(503, "arrêt non transmis")
+            self.service.release_desktop(target)
+        return {"desktop_owner": owner}
+
     # --- endpoints ---------------------------------------------------------
     def route_start_mirror(self, params: dict) -> dict:
+        if getattr(self.service, "desktop_target", None):
+            raise HttpError(503, "miroir occupé")
         result = self.service.start_mirror(params)
         try:
             if synergy_trigger.notify_start_mirror(params):

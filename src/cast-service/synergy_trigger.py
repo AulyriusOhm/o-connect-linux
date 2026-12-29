@@ -27,6 +27,9 @@ def trigger_path() -> str:
 
 def _write_trigger(payload: dict, log: Optional[Callable[[str], None]] = None) -> bool:
     path = trigger_path()
+    if "desktop_session" in payload.get("params", {}):
+        # Un DSP ancien diffuserait toute demande lue sur le canal historique.
+        path += ".desktop"
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as handle:

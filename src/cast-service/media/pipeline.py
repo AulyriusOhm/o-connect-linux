@@ -9,9 +9,8 @@ montées dynamiquement sur les pads entrants :
     audio: rtpopusdepay -> opusdec -> audioconvert -> audioresample -> autoaudiosink
 
 Choix des décodeurs par `gst_element_factory_find` : les décodeurs VA-API
-(`vah264dec`/`vah265dec`) sont préférés **s'ils existent** ; sur Fedora 44 ils ne
-sont pas enregistrés et le repli logiciel `libde265dec`/`openh264dec` s'applique
-(constaté, cf. ARCHITECTURE.md §Décodage matériel).
+(`vah264dec`/`vah265dec`) sont préférés s'ils existent, sauf si
+`CAST_SOFTWARE_DECODE=1` impose les seuls décodeurs logiciels.
 """
 
 from __future__ import annotations
@@ -36,12 +35,14 @@ VIDEO_CHAINS: dict[str, dict] = {
     "H265": {
         "depay": "rtph265depay",
         "parse": "h265parse",
-        "decoders": ("vah265dec", "nvh265dec", "vaapih265dec", "libde265dec", "avdec_h265"),
+        "hardware": ("vah265dec", "nvh265dec", "vaapih265dec"),
+        "decoders": ("libde265dec", "avdec_h265"),
     },
     "H264": {
         "depay": "rtph264depay",
         "parse": "h264parse",
-        "decoders": ("vah264dec", "nvh264dec", "vaapih264dec", "openh264dec", "avdec_h264"),
+        "hardware": ("vah264dec", "nvh264dec", "vaapih264dec"),
+        "decoders": ("openh264dec", "avdec_h264"),
     },
     "VP8": {
         "depay": "rtpvp8depay",
@@ -88,7 +89,10 @@ def has_element(name: str) -> bool:
     return Gst.ElementFactory.find(name) is not None
 
 
-def pick_decoder(candidates: tuple[str, ...]) -> str:
+def pick_decoder(spec: dict) -> str:
+    candidates = spec["decoders"]
+    if os.environ.get("CAST_SOFTWARE_DECODE") != "1":
+        candidates = spec.get("hardware", ()) + candidates
     for name in candidates:
         if has_element(name):
             return name
@@ -151,7 +155,7 @@ def build_video_branch(codec: str, sink: str = "auto") -> Branch:
     elements = [_element(spec["depay"])]
     if spec["parse"]:
         elements.append(_element(spec["parse"]))
-    decoder_factory = pick_decoder(spec["decoders"])
+    decoder_factory = pick_decoder(spec)
     decoder = _element(decoder_factory)
     decoder.set_name("dec")
     elements.append(decoder)
@@ -198,7 +202,7 @@ def build_elementary_branch(codec: str, sink: str = "auto") -> Branch:
     if spec is None:
         raise ValueError(f"codec vidéo non géré: {codec}")
     elements = [_element(spec["parse"])] if spec["parse"] else []
-    decoder = _element(pick_decoder(spec["decoders"]))
+    decoder = _element(pick_decoder(spec))
     decoder.set_name("dec")
     elements.append(decoder)
     elements.extend(_element(factory, props) for factory, props in _sink_elements(sink))

@@ -105,6 +105,7 @@ import ipaddress
 import json
 import os
 import subprocess
+import uuid
 from typing import Callable, Optional
 
 from . import cast as cast_mod
@@ -273,6 +274,7 @@ class DspEngine:
                             "file_http": None}
         self._kms_tasks: set[asyncio.Task] = set()
         self._kms_rearm: Optional[asyncio.Task] = None
+        self._notification_registrations: set[str] = set()
         self._kms_rearm_tries = 0
         self._kms_rearm_max = _env_int("DSP_KMS_REARM_MAX", 5)
         self._mirror_input = None
@@ -301,7 +303,7 @@ class DspEngine:
             enabled=os.environ.get("DSP_KMS_ENABLE", "1") != "0")
         self._adb_touch = adb_input.AdbTouch(
             self._kms.width, self._kms.height, self.log,
-            size_fn=lambda: (self._kms.width, self._kms.height))
+            size_fn=lambda: (self._kms.width, self._kms.height), peer_fn=self._mirror_peer)
 
         self._devices: dict[str, dict] = {}
         self._announce_task: Optional[asyncio.Task] = None
@@ -372,6 +374,7 @@ class DspEngine:
             on_event=self._on_filehttp_event)
         self.filetransfer = filetransfer.FileTransferService(
             send=lambda text: self.send_file_transfer(text),
+            recipient_count=self._file_recipient_count,
             log=lambda text: self.log(f"[filetransfer] {text}"),
             on_event=self._on_filetransfer_event,
             file_http=self._filehttp)
@@ -711,16 +714,46 @@ class DspEngine:
         self._synergy_record("sent", {"event": event, "clients": count,
                                       **extra})
 
+    def desktop_files_ready(self, device_id: str, ip: str) -> bool:
+        if (not self.connect_auth or not device_id or not ip or self._wss.client_count != 1
+                or self._wss.single_peer_ip != ip):
+            return False
+        sessions = [s for s in self._epi.sessions if not s.closed]
+        if len(sessions) != 1:
+            return False
+        session = sessions[0]
+        return bool(session.qcqs and session.peer_id and session.dbs_synced
+                    and session.peer_ip == ip
+                    and (session.device_id or session.peer_id).upper() == device_id.upper())
+
+    def _file_recipient_count(self) -> int:
+        count = self._wss.client_count
+        if self.connect_auth and count == 1:
+            ip = self._wss.single_peer_ip
+            if not ip or not any(
+                    not session.closed and session.peer_ip == ip
+                    and session.qcqs and session.peer_id and session.dbs_synced
+                    for session in self._epi.sessions):
+                raise filetransfer.FileTransferError(
+                    "WSS : aucune session TL active et prête pour ce téléphone")
+        return count
+
     def send_synergy_cmd(self, cmd_type: str, body=None, value: int = -1,
                          reason: Optional[str] = None,
                          target: Optional[str] = None) -> int:
         """API sortante générique du canal B (`SynergyCmd` JSON, wss 8080)."""
+        if (cmd_type == synergy.CMD_FILE_TRANSFER and self.connect_auth
+                and self._file_recipient_count() != 1):
+            return 0
         sent = self._wss.send_cmd(cmd_type, body, value, reason, target)
         self.log(f"[wss] SynergyCmd -> {cmd_type} : {sent} client(s)")
         if sent:
-            self._emit_synergy_sent("cmd_sent", sent, cmd_type=cmd_type,
-                                    cmd_body=body if isinstance(body, (int, float, bool))
-                                    else str(body)[:200])
+            if cmd_type == synergy.CMD_FILE_TRANSFER:
+                self._emit_synergy_sent("cmd_sent", sent, cmd_type=cmd_type)
+            else:
+                self._emit_synergy_sent("cmd_sent", sent, cmd_type=cmd_type,
+                                        cmd_body=body if isinstance(body, (int, float, bool))
+                                        else str(body)[:200])
         return sent
 
     def send_synergy_info(self, info_type: str, body=None, value: int = 0,
@@ -783,10 +816,7 @@ class DspEngine:
         """Transfert HTTP terminé/échoué : état filetransfer + 1006/1005."""
         if event == "upload":
             state = entry.get("state")
-            self.log(f"[filehttp] upload {entry.get('name')!r} "
-                     f"id={entry.get('uploadId')} état={state} "
-                     f"{entry.get('bytesReceived')} o "
-                     f"md5={entry.get('md5') or '-'}")
+            self.log(f"[filehttp] upload état={state} {entry.get('bytesReceived')} o")
             if state == "done":
                 self.filetransfer.mark_upload_received(entry)
                 if self._filehttp_auto_done:
@@ -806,9 +836,17 @@ class DspEngine:
                     except filetransfer.FileTransferError as exc:
                         self.log(f"[filehttp] 1005 non émis : {exc}")
         else:
-            self.log(f"[filehttp] download {entry.get('name')!r} "
-                     f"token={entry.get('token')} état={entry.get('state')} "
+            self.log(f"[filehttp] download état={entry.get('state')} "
                      f"{entry.get('bytesSent')}/{entry.get('size')} o")
+            if event == "download" and entry.get("state") == "done":
+                self._on_filetransfer_event("filetransfer", {
+                    "direction": "http", "cmd": filetransfer.FT_SEND_FILE_TO_PHONE,
+                    "cmd_name": "HTTP_DOWNLOAD_DONE", "files": [],
+                    "body": {"sessionCode": entry["sessionCode"],
+                             "fileName": entry["name"], "fileSize": entry["size"],
+                             "fileUri": entry["url"]},
+                    "ts": entry["finishedAt"],
+                })
         self._emit("filehttp", {"event": event, **entry})
 
     def file_http_endpoint(self) -> tuple[str, int]:
@@ -849,6 +887,9 @@ class DspEngine:
         return self.filetransfer.push_file_to_phone(
             file, file_server_ip=file_server_ip,
             file_server_port=file_server_port, **kwargs)
+
+    def revoke_downloads(self, session_code: str) -> int:
+        return self._filehttp.revoke_downloads(session_code)
 
     def send_file_to_phone_cancel(self, *, session_code: str = "",
                                   reason: str = "") -> dict:
@@ -929,21 +970,57 @@ class DspEngine:
         try:
             while True:
                 await asyncio.sleep(0.05)
+                scoped = self._consume_synergy_trigger(desktop=True)
+                if scoped and isinstance(scoped.get("params"), dict):
+                    self._desktop_mirror(scoped.get("event"), scoped["params"])
                 payload = self._consume_synergy_trigger()
                 if payload is not None:
                     event = str(payload.get("event") or "start_mirror")
                     params = payload.get("params") or {}
+                    if isinstance(params, dict) and "desktop_session" in params:
+                        self._desktop_mirror(event, params)
+                        continue
                     if event == "stop_mirror":
                         self.log("[kms] trigger /stop_mirror reçu de cast-service")
                         self._on_cast_stop(params)
                         continue
-                    self.log("[wss] trigger /start_mirror reçu de cast-service "
-                             f"{params}")
+                    self.log("[wss] trigger /start_mirror reçu de cast-service")
                     sent = self.start_mirror_from_pc(params)
                     if sent or self.pc_start_mirror_databus_enabled():
                         self._trigger_cast_pc_start(params)
         except asyncio.CancelledError:
             return
+
+    def _desktop_mirror(self, event: str, params: dict) -> bool:
+        # Le canal B historique diffuse : seul le databus de cette session est admissible.
+        owner = params.get("desktop_owner")
+        if not self.connect_auth or not isinstance(owner, str) or not owner:
+            return False
+        sessions = [s for s in self._epi.sessions if not s.closed]
+        if len(sessions) != 1:
+            return False
+        session = sessions[0]
+        if not (session.qcqs and session.peer_id and session.dbs_synced
+                and session.connect_data and session.connect_data.get("desktop_session")
+                and session.connect_data["desktop_session"] == params.get("desktop_session")
+                and session.peer_ip == params.get("remote_device_ip")
+                and (session.device_id or session.peer_id).upper() == params.get("deviceId")):
+            return False
+        state = session.cast
+        if event == "stop_mirror":
+            if getattr(session, "desktop_owner", None) != owner:
+                return False
+            session.desktop_owner = None
+            if state.cast_task and not state.cast_task.done():
+                state.cast_task.cancel()
+            self._on_cast_stop(params)
+            return True
+        if (event != "start_mirror" or state.cast_active or not self.pc_start_mirror_databus_enabled()
+                or (state.cast_task and not state.cast_task.done())):
+            return False
+        session.desktop_owner = owner
+        self._trigger_cast(session, "start_mirror bureau")
+        return True
 
     @staticmethod
     def pc_start_mirror_databus_enabled() -> bool:
@@ -979,15 +1056,25 @@ class DspEngine:
                      "(téléphone non connecté SCP/EPI/TL)")
         return triggered
 
-    def _consume_synergy_trigger(self) -> Optional[dict]:
+    def _consume_synergy_trigger(self, desktop: bool = False) -> Optional[dict]:
         path = self._synergy_trigger_file
+        if desktop and path:
+            path += ".desktop"
         if not path or not os.path.exists(path):
             return None
+        if desktop:
+            # Ne pas effacer un arrêt arrivé pendant la lecture du démarrage.
+            claimed = f"{path}.{os.getpid()}.read"
+            try:
+                os.replace(path, claimed)
+            except OSError:
+                return None
+            path = claimed
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 raw = handle.read()
         except OSError as exc:
-            self.log(f"[wss] trigger illisible ({path}) : {exc!r}")
+            self.log(f"[wss] trigger illisible : {type(exc).__name__}")
             return None
         try:
             os.unlink(path)
@@ -1079,8 +1166,17 @@ class DspEngine:
         except asyncio.CancelledError:
             return
 
+    async def _query_loop(self, interval: int) -> None:
+        # Six requêtes au plus, même si le bureau disparaît sans envoyer is=0.
+        for attempt in range(6):
+            if attempt:
+                await asyncio.sleep(interval)
+            if not self._sdp.query_multicast():
+                return
+
     async def discovery_query(self, interval) -> dict:
-        """`/discovery_query {is}` : 17.x réactif ; `is=0` arrête le mode legacy."""
+        """Recherche LAN bornée en 17.x ; is=0 interrompt aussi le mode legacy."""
+        self._sdp.stop_query()
         if self._discovery_task is not None:
             self._discovery_task.cancel()
             self._discovery_task = None
@@ -1092,8 +1188,9 @@ class DspEngine:
             self.log("discovery_query: arrêt de la sonde SDP")
             return {"discovering": False}
         if not sdp.unsolicited_allowed():
-            self.log("discovery_query: 17.x réactif (réponse aux QUERY UDP/TCP ; "
-                     "aucun ANNOUNCE non sollicité)")
+            if self.local_ip not in sdp.LOOPBACK_HOSTS and self._sdp.udp_port:
+                self._discovery_task = asyncio.create_task(self._query_loop(seconds))
+                return {"discovering": True, "interval": seconds, "mode": "query"}
             return {"discovering": True, "interval": max(1, seconds),
                     "mode": "passive"}
         self._discovery_task = asyncio.ensure_future(
@@ -1191,6 +1288,7 @@ class DspEngine:
         did = str((device or {}).get("deviceId") or "").strip().upper()
         name = str(fiche.get("name") or (device or {}).get("deviceName") or "")
         data = {
+            "request_id": uuid.uuid4().hex,
             "device_id": did,
             "device_name": name,
             "device_type": self.phone_device_type,
@@ -1202,7 +1300,7 @@ class DspEngine:
         self._pending_connections[session] = {"session": session, "data": data}
         self.log(f"demande de connexion {did or '?'} ({name or '?'}) {ip} : "
                  f"onConnectRequested (attente /accept_connection)")
-        self._emit("connect", {"event": "onConnectRequested", "data": data})
+        self._emit("connect", {"event": "onConnectRequested", "data": dict(data)})
 
     def pending_connections(self) -> list[dict]:
         self._prune_pending()
@@ -1211,6 +1309,14 @@ class DspEngine:
     def _take_pending(self, params: Optional[dict] = None):
         self._prune_pending()
         params = dict(params or {})
+        if "request_id" in params:
+            # Une décision tardive ne doit jamais viser une nouvelle session du même pair.
+            token = params["request_id"]
+            if isinstance(token, str) and token:
+                for session, entry in self._pending_connections.items():
+                    if entry["data"]["request_id"] == token:
+                        return session, self._pending_connections.pop(session)["data"]
+            return None, None
         target = str(params.get("device_id") or "").strip().upper()
         addr = str(params.get("device_address") or params.get("ip") or "").split(":")[0]
         for session, entry in list(self._pending_connections.items()):
@@ -1362,6 +1468,13 @@ class DspEngine:
                 count += 1
             except (OSError, ValueError) as exc:
                 session.log(f"publish {topic} échoué : {exc!r}")
+        # Le bureau initialise ces abonnements avant que le téléphone soit connecté.
+        # Ne mémoriser ni contenu, ni commande ciblée, ni action de l'utilisateur.
+        if (not count and not target and topic == epi.TOPIC_NOTIFY_OUT
+                and payload_obj.get("value") == "" and payload_obj.get("key") in (
+                    "HeySynergy_Notification_Add", "HeySynergy_Notification_Delete",
+                    "HeySynergy_Notification_Error")):
+            self._notification_registrations.add(payload_obj["key"])
         if count and target and payload_obj.get("key") == "phone_start_mirror":
             for session in list(self._epi.sessions):
                 if not session.closed and session.peer_id.upper() == target:
@@ -1380,6 +1493,7 @@ class DspEngine:
             "deviceType": self.device_type,
             "ip": self.local_ip,
             "deviceIp": self.local_ip,
+            "lan_phone_seen": self._sdp.phone_seen,
             "isSameAccount": True,
             "online": True,
             "connected": True,
@@ -1607,6 +1721,16 @@ class DspEngine:
                   or session.peer_id or "").upper()
         if did:
             self._touch_device(session.peer_ip, device_id=did, connected=True)
+        # Le client filtre les alertes si CrossNotifyAbility < 1000. Un abonnement
+        # seul ne prouve rien : attendre une alerte structurée du pair connecté.
+        if (topic == epi.TOPIC_NOTIFY_IN and session.connect_notified
+                and session.connect_data and session.connect_data.get("desktop_session")
+                and did == (session.peer_id or "").upper() and not session.notification_received
+                and isinstance(payload, dict) and payload.get("key") == "HeySynergy_Notification_Add"):
+            notice = _parse_json(payload.get("value"))
+            if isinstance(notice, dict) and notice.get("key"):
+                session.notification_received = True
+                self._emit_switch_status(session)
         msg_text = (payload if isinstance(payload, str)
                     else json.dumps(payload, separators=(",", ":")))
         self._emit("databus", {"topic": topic, "msg": msg_text, "device_id": did})
@@ -1676,8 +1800,7 @@ class DspEngine:
                                "pointer_port": pointer_port,
                                "device_id": (session.device_id or "").upper(),
                                "display_id": display_id})
-            if (not self._kms.connected("cast")
-                    and session.cast.cast_active):
+            if session.cast.cast_active and self._kms_missing():
                 self._schedule_kms_rearm(2.0)
         except (OSError, kms.KmsCryptoError) as exc:
             session.log(f"KMS armement échoué : {exc!r}")
@@ -1702,12 +1825,15 @@ class DspEngine:
 
     def _on_kms_event(self, event: str, body: dict) -> None:
         name = body.get("event") if isinstance(body, dict) else None
-        if name == "disconnected" and body.get("channel") == "cast":
-            if self._any_cast_active():
-                self._schedule_kms_rearm()
-        elif name == "connected" and body.get("channel") == "cast":
-            self._kms_rearm_tries = 0
+        if name == "disconnected" and body.get("channel") in ("cast", "pointer"):
+            self._schedule_kms_rearm()
+        elif name == "connected" and not self._kms_missing():
+            self._cancel_kms_rearm()
         self._emit(event, body)
+
+    def _mirror_peer(self) -> Optional[str]:
+        peers = [s.peer_ip for s in self._epi.sessions if not s.closed and s.cast.cast_active]
+        return peers[0] if len(peers) == 1 else None
 
     def _any_cast_active(self) -> bool:
         return any((not s.closed) and s.cast.cast_active
@@ -1737,6 +1863,7 @@ class DspEngine:
             if wanted and did != wanted and (session.peer_id or "").upper() != wanted:
                 continue
             session.cast.cast_active = False
+            session.desktop_owner = None
             stopped += 1
         self._cancel_kms_rearm()
         closed = self._kms.close_links()
@@ -1756,20 +1883,27 @@ class DspEngine:
         self._kms_rearm_tries += 1
         self._kms_rearm = asyncio.ensure_future(self._kms_rearm_cast(delay))
 
+    def _kms_missing(self) -> bool:
+        return bool((self._kms.port and not self._kms.connected("cast")) or
+                    (self._kms.pointer_port and not self._kms.connected("pointer")))
+
     async def _kms_rearm_cast(self, delay: float) -> None:
         await asyncio.sleep(delay)
-        if (not self._started or self._kms.connected("cast")
-                or not self._kms.port):
+        if not self._started or not self._kms_missing():
             return
-        sessions = [s for s in self._epi.sessions
-                    if not s.closed and s.cast.cast_active]
-        for session in sessions:
+        for session in list(self._epi.sessions):
+            if session.closed or not session.cast.cast_active:
+                continue
             try:
-                if self._send_kms_cast(session):
-                    session.log("KMS cast fermé par le tél : input_service ré-émis")
+                if not self._kms.connected("cast") and self._send_kms_cast(session):
+                    await asyncio.sleep(0.01)  # Séparer les séquences databus en ms.
+                if (not session.closed and session.cast.cast_active
+                        and not self._kms.connected("pointer")):
+                    self._send_kms_pointer(session)
             except (OSError, kms.KmsCryptoError) as exc:
                 session.log(f"KMS ré-armement échoué : {exc!r}")
-        if sessions and not self._kms.connected("cast"):
+        self._kms_rearm = None
+        if self._kms_missing():
             self._schedule_kms_rearm(min(10.0, max(1.0, delay * 2.0)))
 
     def _send_kms_pointer(self, session: epi.EpiSession) -> None:
@@ -1833,7 +1967,28 @@ class DspEngine:
                 "Oplus_MacConnect", {"key": ck, "value": state},
                 device_id=did or None))
 
+    async def _register_notifications(self, session: epi.EpiSession) -> None:
+        for key in sorted(self._notification_registrations):
+            await asyncio.sleep(0.01)
+            if session.closed or epi.TOPIC_NOTIFY_OUT not in session.phone_sub:
+                return
+            try:
+                session.send_dbs(epi.TOPIC_NOTIFY_OUT, {"key": key, "value": ""},
+                                 device_id=session.peer_id)
+            except (OSError, ValueError) as exc:
+                session.log(f"inscription notifications échouée : {exc!r}")
+                return
+        session.log("notifications : inscriptions transmises au téléphone")
+
+    def _arm_notifications(self, session: epi.EpiSession) -> None:
+        if (self._notification_registrations and session.notification_task is None
+                and self.connect_auth and session.connect_data and session.qcqs
+                and session.peer_id and not session.closed
+                and epi.TOPIC_NOTIFY_OUT in session.phone_sub):
+            session.notification_task = asyncio.create_task(self._register_notifications(session))
+
     def _on_phone_topic_sync(self, session: epi.EpiSession) -> None:
+        self._arm_notifications(session)
         if session.clipboard_state_topic_sent:
             return
         session.clipboard_state_topic_sent = True
@@ -1878,7 +2033,10 @@ class DspEngine:
                 "connected": True,
                 "online": True,
             })
+        if self.connect_auth:
+            data["desktop_session"] = uuid.uuid4().hex
         session.connect_data = data
+        self._arm_notifications(session)
         self._emit("connect", {"event": "onConnected", "data": data})
         self._emit_switch_status(session)
         self._publish_clipboard_state(session, did, "connexion")
@@ -1893,11 +2051,13 @@ class DspEngine:
         data = session.connect_data or {}
         did = (session.device_id or session.peer_id or "").upper()
         phone = session.cast.phone
-        value = json.dumps(switch_status(
+        status = switch_status(
             device_name=str(data.get("device_name") or session.device_name or ""),
             resolution=str(phone.get("phone_screen_resolution") or ""),
-            phone_model=str(phone.get("phone_model") or "")),
-            separators=(",", ":"))
+            phone_model=str(phone.get("phone_model") or ""))
+        if session.notification_received:
+            status["CrossNotifyAbility"] = 1000
+        value = json.dumps(status, separators=(",", ":"))
         if session.switch_status_sent == value:
             return
         session.switch_status_sent = value

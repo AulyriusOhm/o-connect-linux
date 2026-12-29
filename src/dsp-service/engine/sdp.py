@@ -91,6 +91,8 @@ class SdpResponder:
         self.on_query = on_query
         self._server: Optional[asyncio.AbstractServer] = None
         self._udp_sock: Optional[socket.socket] = None
+        self.phone_seen = False
+        self._query_until = 0.0
         self._udp_group = MCAST_GROUP
         self._udp_port = SDP_PORT
         self.udp_port: Optional[int] = None
@@ -112,12 +114,12 @@ class SdpResponder:
             f"\r\n"
         ).encode()
 
-    def query(self) -> bytes:
+    def query(self, reply_port: Optional[int] = None) -> bytes:
         return (
             f"QUERY * HTTP/1.1\r\n"
             f'MAN: "sdp/1"\r\n'
             f"NS: scp.device\r\n"
-            f"DSP: {self.dsp_port}\r\n"
+            f"DSP: {reply_port or self.dsp_port}\r\n"
             f"PDID: {self.device_id}\r\n"
             f"AD: {self.account_digest}\r\n"
             f"DT: {self.device_type}\r\n"
@@ -243,9 +245,12 @@ class SdpResponder:
             self._log_query(addr, data, targets)
             self._notify_query(addr[0])
         elif data.startswith(b"ANNOUNCE"):
-            # ANNOUNCE d'un autre appareil (ou écho du nôtre) : la découverte se fait
-            # par notre réponse aux QUERY, pas de traitement.
-            return
+            # Simple indice de présence, jamais une identité ni une autorisation.
+            if (not self.phone_seen and self._query_until > asyncio.get_running_loop().time()
+                    and addr[0] != self.local_ip and data.startswith(b"ANNOUNCE * HTTP/1.1\r\n")
+                    and self._header_text(data, "NS") == "scp.device"
+                    and self._header_text(data, "DT") == "8"):
+                self.phone_seen = True
         elif data.startswith(b"SERVICE-PUBLISH"):
             # advertisement de service PTC du téléphone (second étage libcpkit) : push
             # sans réponse, rien à faire.
@@ -316,6 +321,27 @@ class SdpResponder:
                             socket.inet_aton(self.local_ip))
         except OSError:
             pass
+
+    def stop_query(self) -> None:
+        self._query_until = 0.0
+        self.phone_seen = False
+
+    def query_multicast(self) -> bool:
+        sock = self._udp_sock
+        if sock is None:
+            return False
+        try:
+            # Ne jamais basculer sur une autre interface si le Wi-Fi disparaît.
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                            socket.inet_aton(self.local_ip))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
+            sock.sendto(self.query(self.udp_port), (self._udp_group, self._udp_port))
+        except OSError as exc:
+            self.log(f"SDP QUERY multicast échoué : {exc!r}")
+            return False
+        self._query_until = asyncio.get_running_loop().time() + 5
+        return True
 
     def announce_multicast(self) -> bool:
         """Émet un ANNOUNCE sur le groupe multicast SDP (legacy 14/16 seulement)."""

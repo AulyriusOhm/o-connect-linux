@@ -545,8 +545,10 @@ class CastSession:
             return
         self.log(f"SESSION {self.peer_ip} erreur média: {message}")
         self.server.emit("onCastFailed", {"error": message})
+        desktop = self is getattr(self.server, "_desktop_session", None)
         self.end(f"erreur média: {message}")
-        self.server.schedule_restart(f"erreur média: {message}")
+        if not desktop:
+            self.server.schedule_restart(f"erreur média: {message}")
 
     def _handle_audio_error(self, message: str) -> None:
         self.log(f"SESSION {self.peer_ip} erreur média audio: {message}")
@@ -670,7 +672,8 @@ class CastSession:
             link.close()
         if notify:
             self.server.emit("onCastEnd", {})
-            self.server.notify_cast_end()
+            if not getattr(self.server, "desktop_target", None) or self is self.server._desktop_session:
+                self.server.notify_cast_end()
         self.server.drop_session(self)
 
 
@@ -695,6 +698,9 @@ class SignalingServer:
         self.odmf_key = make_odmf_key()
         self.sessions: list[CastSession] = []
         self.last_start_mirror: dict = {}
+        self.desktop_target = None
+        self._desktop_session = None
+        self._desktop_timeout = None
         self.device_id: Optional[str] = None
         self._authed: list[Link] = []
         self._links: set[Link] = set()
@@ -925,15 +931,31 @@ class SignalingServer:
         self.log(f" no matching socket, authed_sockets_.size(): {len(self._authed)}")
 
     def _start_session(self, video: Link, audio: Link) -> Optional[CastSession]:
+        target = self.desktop_target
+        if target and (self._desktop_session is not None or video.peer_ip != target["remote_device_ip"]
+                       or audio.peer_ip != target["remote_device_ip"]):
+            video.close()
+            audio.close()
+            return None
         try:
             session = CastSession(self, video, audio)
+            if target:
+                self._desktop_session = session
+                session.device_id = target["deviceId"]
+                if self._desktop_timeout:
+                    self._desktop_timeout.cancel()
+                    self._desktop_timeout = None
             session.start()
         except Exception as exc:                          # noqa: BLE001 — panne média
             self.log(f" PAIRED {video.tag} <-> {audio.tag} mais MediaSession impossible: {exc!r}")
             self.emit("onCastFailed", {"error": str(exc)})
             video.close()
             audio.close()
-            self.schedule_restart(f"MediaSession impossible: {exc}")
+            if self.desktop_target and video.peer_ip == self.desktop_target["remote_device_ip"]:
+                self.notify_cast_end()
+                self.release_desktop(self.desktop_target)
+            else:
+                self.schedule_restart(f"MediaSession impossible: {exc}")
             return None
         video.session = session
         audio.session = session
@@ -1044,8 +1066,9 @@ class SignalingServer:
             return
         autre = any(other is not session and not other.disconnected
                     for other in self.sessions)
+        desktop = session is self._desktop_session
         session.end(reason, notify=not autre)
-        if not autre:
+        if not autre and not desktop:
             self.schedule_restart(reason)
 
     def note_session_started(self) -> None:
@@ -1069,7 +1092,7 @@ class SignalingServer:
             self._restart_attempts = 0
 
     def schedule_restart(self, reason: str) -> None:
-        if self._loop is None or self.on_restart is None or not self.restart_delays:
+        if self.desktop_target or self._loop is None or self.on_restart is None or not self.restart_delays:
             return
         if self._restart_handle is not None or self.sessions:
             return
@@ -1103,12 +1126,40 @@ class SignalingServer:
     def drop_session(self, session: CastSession) -> None:
         if session in self.sessions:
             self.sessions.remove(session)
+        if session is self._desktop_session:
+            self.release_desktop(self.desktop_target)
         for link in (session.video, session.audio):
             link.session = None
             if link in self._authed:
                 self._authed.remove(link)
 
     # --- commandes IPC (ipc/routes.py) -------------------------------------
+    def reserve_desktop(self, target: dict) -> bool:
+        if self.desktop_target or self.sessions or self._links or self._restart_handle:
+            return False
+        self.desktop_target = target
+        self.last_start_mirror = target
+        if self._loop:
+            self._desktop_timeout = self._loop.call_later(60, self._expire_desktop, target)
+        return True
+
+    def _expire_desktop(self, target: dict) -> None:
+        if self.desktop_target == target and self._desktop_session is None:
+            self.notify_cast_end()
+            self.release_desktop(target)
+
+    def release_desktop(self, target: dict) -> None:
+        if not target or target != self.desktop_target:
+            return
+        if self._desktop_timeout:
+            self._desktop_timeout.cancel()
+            self._desktop_timeout = None
+        session = self._desktop_session
+        self._desktop_session = self.desktop_target = None
+        self.last_start_mirror = {}
+        if session and not session.disconnected:
+            session.end("stop_mirror bureau", notify=False)
+
     def start_mirror(self, params: dict) -> dict:
         """`/start_mirror` (§4.3) : mémorise la cible et les 24 clés, `SET_PARAMETER` (§4.2)."""
         self.cancel_restart()

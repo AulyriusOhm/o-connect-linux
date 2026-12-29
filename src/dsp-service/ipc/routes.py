@@ -10,7 +10,7 @@ journalisés (CONTRATS-DSP §2.1).
 
 Alias : `GET /get_channel_local_ip` (officiel 16.0.33, background.js@138585) est
 accepté en plus du nom contractuel `/get_channel_local_ip_with_device_id`.
-Ajouts Linux hors contrat 16.0.33 : `/file_transfer_list` et `/file_transfer_send`
+Ajouts Linux : `/file_transfer_list`, `/file_transfer_send`, POST `/file_transfer_cancel`
 (canal B 17.x, T33 — docs/FILE-TRANSFER.md) ; `/kms_*` (contrôle PC -> téléphone,
 T46 — docs/CONTROLE-PC-TEL-17.md).
 """
@@ -50,6 +50,7 @@ ENDPOINTS = (
     "file_transfer_status",
     "file_transfer_list",
     "file_transfer_send",
+    "file_transfer_cancel",
     "kms_status",
     "kms_move",
     "kms_click",
@@ -93,6 +94,7 @@ ZERO_STATUS_ENDPOINTS = frozenset({
 
 ALIASES = {"get_channel_local_ip": "get_channel_local_ip_with_device_id"}
 ROUTES = {name: "ANY" for name in ENDPOINTS}
+ROUTES["file_transfer_cancel"] = "POST"
 ALLOWED_METHODS = ("GET", "POST")
 
 
@@ -119,6 +121,8 @@ class DspRoutes:
         handler = getattr(self, f"route_{name}", None)
         if name not in ROUTES or handler is None:
             return 404, {}, f"endpoint inconnu: /{request.name}"
+        if ROUTES[name] not in ("ANY", request.method):
+            return 405, {}, f"méthode {request.method} refusée"
         try:
             result = handler(request.params)
             if inspect.isawaitable(result):
@@ -247,6 +251,9 @@ class DspRoutes:
 
     def route_file_transfer_list(self, params):
         return self.service.file_transfer_list(_dict(params))
+
+    def route_file_transfer_cancel(self, params):
+        return self.service.file_transfer_cancel(_dict(params))
 
     def route_file_transfer_send(self, params):
         return self.service.file_transfer_send(_dict(params))

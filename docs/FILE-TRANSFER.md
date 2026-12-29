@@ -5,6 +5,12 @@ Implémentation : `src/dsp-service/engine/filetransfer.py` (T30) et
 Reverse complet : `/tmp/icdf_proto.md` (ICDF/FileService gRPC) et
 `/tmp/phone17_features.md` §2.4.
 
+## USB sur Android 17
+
+Les commandes **Envoyer par USB…** et **Recevoir par USB…** de l’icône de notification utilisent `adb` uniquement après un clic. Le module `harness/shims/neon-bridge/usb-transfer.js` sélectionne le transport USB physique, ignore le doublon ADB Wi-Fi et refuse les cibles ambiguës. Les échanges portent sur un fichier ordinaire de `Download/OConnect` à la fois, sans écrasement et avec vérification SHA-256. La réception nécessite un système de fichiers PC acceptant les liens physiques. Voir le [mode d’emploi](../README.md#transfert-de-fichiers-par-usb).
+
+Ce mode ne répare pas l’ouverture du canal B par le téléphone et ne valide pas ICDF. Les tests locaux WSS/HTTP utilisent un client simulé.
+
 ## Principe
 
 Le téléphone 17.x traite `SynergyCmd {cmd_type:"file_transfer"}` dans
@@ -41,7 +47,7 @@ Le téléphone 17.x traite `SynergyCmd {cmd_type:"file_transfer"}` dans
 - Constructeur : `FileTransferService(send=…, log=…, on_event=…)`
   - `send(texte_json)` : callback injecté (à brancher sur
     `DspEngine.send_file_transfer` / T25). Reçoit le `cmd_body` compact à mettre
-    dans `SynergyCmd["cmd_body"]`. `None` → `FileTransferError` à l'envoi.
+    dans `SynergyCmd["cmd_body"]`. Le callback doit renvoyer `1` (un destinataire), sinon l’envoi échoue.
   - `on_event(event, payload)` : reçoit `("filetransfer", entry)` pour chaque
     émission/réception (`entry = {direction, cmd, cmd_name, body, files, ts}`).
 - Entrée : `handle_synergy_message(payload)` (message Synergy complet ou
@@ -67,7 +73,7 @@ Le téléphone 17.x traite `SynergyCmd {cmd_type:"file_transfer"}` dans
 
 - **Émission** : `send = DspEngine.send_file_transfer` → `SynergyServer.send_cmd`
   `cmd_type="file_transfer"`, `cmd_body` = `FileTransferCmdBody` sérialisé en
-  chaîne JSON compacte (un seul client WS ciblé ou tous).
+  chaîne JSON compacte (un seul destinataire WS, jamais de diffusion générale).
 - **Réception** : `_on_synergy_cmd` (callback `on_cmd` du serveur wss) route tout
   `SynergyCmd cmd_type="file_transfer"` vers `filetransfer.handle_synergy_message`
   (1002/1003/1004/3001/…) ; un corps illisible est journalisé sans casser la
@@ -97,7 +103,7 @@ Le téléphone 17.x traite `SynergyCmd {cmd_type:"file_transfer"}` dans
 
 ### Routes IPC (`ipc/routes.py` + `main.py`)
 
-44 routes = 42 existantes + 2 :
+Routes de transfert :
 
 - `GET|POST /file_transfer_list` — params `x`/`point_x`, `y`/`point_y`,
   `cast_width`/`castwidth`, `cast_height`/`castheight`, `file_type`, `session_code`,
@@ -110,7 +116,9 @@ Le téléphone 17.x traite `SynergyCmd {cmd_type:"file_transfer"}` dans
   réels du serveur HTTP de fichiers du moteur, T39), `file_type`, `session_code`,
   `left_num`, `x`/`y`, `cast_width`/`cast_height`, `reason`. Émet 2001 et rend
   le corps envoyé. 502 si le serveur HTTP est arrêté et que l'IP/le port
-  manquent.
+  manquent. Un HTTP 200 ne confirme que l’émission de la demande.
+- `POST /file_transfer_cancel` — `session_code` non vide : révoque les URL de téléchargement de la session et coupe les flux concernés sans supprimer les fichiers du PC.
+- Sans destinataire WSS unique, les demandes 1001 et 2001 échouent immédiatement, sans attendre une réponse du téléphone.
 
 ### Selftest d'intégration
 
@@ -141,9 +149,9 @@ octets par HTTP.
 | Méthode / chemin | Rôle |
 |---|---|
 | `GET│HEAD /file/<token>[/<nom>]` | téléchargement PC→tél du fichier enregistré (`Content-Length`, `Accept-Ranges: bytes`, `Content-Disposition: attachment; filename*=UTF-8''…`, `X-File-Name`, `X-File-Size`, `X-File-Md5`, `ETag`). `HEAD` : en-têtes seuls. `Range: bytes=a-b`, `bytes=a-`, `bytes=-n` → `206` + `Content-Range` ; plage insatisfaisable → `416` + `Content-Range: bytes */taille` ; syntaxe invalide ou multi-plages ignorée (200 complet). Annulé → `410`. |
-| `GET /info/<token>` | état + progression JSON (`state`, `bytesSent`, `size`, `requests`, `ranges`…). |
+| `GET /info/<token>` | état + progression JSON (`state`, `bytesSent`, `size`, `requests`). |
 | `POST│PUT /upload/<uploadId>` | dépôt tél→PC d'un fichier réservé (slot `register_upload` : nom, taille et MD5 attendus). `POST│PUT /upload?name=…[&size=…&md5=…&session=…]` : dépôt ad hoc (nom aussi par `X-File-Name`). `?overwrite=1` remplace au lieu de suffixer. |
-| `GET /health`, `GET /transfers` | `{status:"ok", port, downloads, uploads}` / snapshot JSON complet. |
+| `GET /health`, `GET /transfers` | `{status:"ok", port, downloads, uploads}` : compteurs uniquement, sans lien ni chemin local. |
 | `OPTIONS *` | `204` + en-têtes CORS. |
 
 Upload : `Content-Length` obligatoire (`411` sinon), `Expect: 100-continue`
@@ -186,7 +194,7 @@ Réponse succès : `200 {"status":"ok","uploadId":…,"fileName":…,"savedPath"
   serveur HTTP. Une entrée `files[]` portant `path` (chemin local) est
   enregistrée (`register_download`) : `fileName`/`fileSize`/`file_md5` manquants
   sont dérivés du fichier, `fileUri` reçoit l'URL
-  `http://<ip>:<port>/file/<token>/<nom>` s'il est vide, `path` est retiré du
+  `http://<ip>:<port>/file/<token>/<nom>` même si une URI était fournie, `path` est retiré du
   corps émis.
 - `1004` entrant : pour chaque fichier, un slot d'upload est réservé
   (`register_upload`) et `incoming_files` reçoit `uploadId`, `uploadUrl`
@@ -285,9 +293,10 @@ réponses `{status, data, msg}`. Routes paramétrables :
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `NEON_BRIDGE_FILE_LIST_ROUTE` | `/file_transfer_list` (T33) | liste fichiers tél (1001→1002) pour `searchRemoteFiles`/`searchFilesByName`/`fileSearch`… |
-| `NEON_BRIDGE_FILE_SEND_ROUTE` | `/file_transfer_send` (T33) | push PC→tél 2001 pour `oshareUpload` (`NEON_BRIDGE_FILE_SERVER_IP/PORT` requis, sinon `TASK_FAILED` explicite) |
+| `NEON_BRIDGE_FILE_SEND_ROUTE` | `/file_transfer_send` (T33) | push PC→tél 2001 pour `oshareUpload` (IP et port fournis par DSP, surcharge facultative par paire `NEON_BRIDGE_FILE_SERVER_IP`/`NEON_BRIDGE_FILE_SERVER_PORT`) |
 | `NEON_BRIDGE_DSP_PING_ROUTE` | `/ping` | sonde `getAgentState()` (vivant = `"connected"`) |
 
+- `oshareUpload` : un accusé 2003 de la session ou un GET complet par fichier confirme le transfert côté serveur, pas la sauvegarde sur le téléphone. Annulation, erreur, succès et expiration (`NEON_BRIDGE_UPLOAD_TIMEOUT_MS`, 300 s par défaut) déclenchent une demande de révocation des URL.
 - `oshareRegisterReceive(progress, result)` : abonnement à l'événement dsp
   `synergy_file_transfer_callback` ; `cmd 1004` entrant → `progress(fileName, 100)` +
   `result(fileName, 'TASK_SUCCESS', '')` ; `1003`/`1005` → `TASK_FAILED`.
@@ -316,7 +325,7 @@ réponses `{status, data, msg}`. Routes paramétrables :
 
 ### Tests
 
-`node harness/shims/neon-bridge/selftest.js` → **226/226** (dont faux serveur dsp IPC
+`node harness/shims/neon-bridge/selftest.js` (dont faux serveur dsp IPC
 unix, serveur miniatures HTTP réel sur port éphémère, payload `sendprot`, agent
 connecté/déconnecté selon la sonde dsp).
 

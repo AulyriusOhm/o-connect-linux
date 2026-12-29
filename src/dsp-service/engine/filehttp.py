@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import secrets
+import stat as filemode
 import time
 import urllib.parse
 from typing import Any, Callable, Optional
@@ -103,12 +104,41 @@ def unique_path(directory: str, name: str) -> str:
     raise FileHttpError(409, f"collision de nom insatiable pour {name!r}")
 
 
-def file_md5(path: str, chunk: int = 1 << 20) -> str:
+def _desktop_open(path: str):
+    if not os.path.isabs(path) or os.path.normpath(path) != path:
+        raise OSError('chemin invalide')
+    parts = path.split('/')[1:]
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    directory = os.open('/', flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+    finally:
+        os.close(directory)
+    if not filemode.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError('fichier non ordinaire')
+    return os.fdopen(fd, 'rb')
+
+
+def _identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _digest(handle, chunk: int = 1 << 20) -> str:
     digest = hashlib.md5()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(chunk), b""):
-            digest.update(block)
+    for block in iter(lambda: handle.read(chunk), b''):
+        digest.update(block)
     return digest.hexdigest()
+
+
+def file_md5(path: str, chunk: int = 1 << 20) -> str:
+    with open(path, 'rb') as handle:
+        return _digest(handle, chunk)
 
 
 def parse_range(header: str, size: int) -> Optional[tuple[int, int]]:
@@ -201,6 +231,9 @@ class FileHttpServer:
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
+        for token, entry in list(self.downloads.items()):
+            if entry.get('_peer'):
+                self.revoke_download(token)
         for writer in list(self._writers):
             self._close_writer(writer)
         deadline = time.monotonic() + 1.5
@@ -224,13 +257,27 @@ class FileHttpServer:
     # --------------------------------------------------------------- transferts
     def register_download(self, path: str, *, name: str = "", md5: str = "",
                           session_code: str = "",
-                          transfer_id: str = "") -> dict:
+                          transfer_id: str = "", desktop_peer: str = "",
+                          desktop_identity: Optional[list[str]] = None) -> dict:
         """Déclare un fichier local à servir (token + URL HTTP)."""
-        if not path or not os.path.isfile(path):
-            raise FileHttpError(404, f"fichier introuvable: {path!r}")
-        stat = os.stat(path)
-        clean_name = sanitize_filename(name or os.path.basename(path))
         expected_md5 = (md5 or "").strip().lower()
+        if desktop_peer:
+            try:
+                with _desktop_open(path) as handle:
+                    stat = os.fstat(handle.fileno())
+                    selected = [str(stat.st_dev), str(stat.st_ino), str(stat.st_ctime_ns)]
+                    if desktop_identity is not None and desktop_identity != selected:
+                        raise OSError('sélection modifiée')
+                    expected_md5 = _digest(handle)
+                    if _identity(os.fstat(handle.fileno())) != _identity(stat):
+                        raise OSError('source modifiée')
+            except (OSError, ValueError, TypeError):
+                raise FileHttpError(404, 'source indisponible') from None
+        else:
+            if not path or not os.path.isfile(path):
+                raise FileHttpError(404, f"fichier introuvable: {path!r}")
+            stat = os.stat(path)
+        clean_name = sanitize_filename(name or os.path.basename(path))
         if not expected_md5:
             key = (path, stat.st_size, stat.st_mtime_ns)
             expected_md5 = self._md5_cache.get(key, "")
@@ -250,9 +297,13 @@ class FileHttpServer:
             "ranges": [], "error": "", "createdAt": int(time.time() * 1000),
             "finishedAt": 0,
         }
+        if desktop_peer:
+            entry['_peer'] = desktop_peer
+            entry['_identity'] = _identity(stat)
+            entry['_expires'] = time.monotonic() + 300
+            entry['_timer'] = asyncio.get_running_loop().call_later(300, self.revoke_download, token)
         self.downloads[token] = entry
-        self.log(f"download prêt {clean_name} ({stat.st_size} o) token={token} "
-                 f"session={session_code!r} -> {url}")
+        self.log('Téléchargement prêt')
         return self.public_entry(entry)
 
     def register_upload(self, *, name: str, size: int = 0, md5: str = "",
@@ -293,6 +344,37 @@ class FileHttpServer:
         self._cancel_upload(entry, reason)
         return self.public_entry(entry)
 
+    def revoke_downloads(self, session_code: str) -> int:
+        """Révoque aussi les URL déjà utilisées, sans toucher aux fichiers."""
+        if not session_code:
+            return 0
+        tokens = [token for token, entry in self.downloads.items()
+                  if entry["sessionCode"] == session_code]
+        for token in tokens:
+            self.revoke_download(token)
+        return len(tokens)
+
+    def revoke_download(self, token: str) -> None:
+        entry = self.downloads.pop(token, None)
+        if entry is None:
+            return
+        entry['state'] = 'cancelled'
+        if '_timer' in entry:
+            entry['_timer'].cancel()
+        for writer in self._download_writers.pop(token, set()):
+            self._close_writer(writer)
+
+    def _authorized_download(self, token: str, writer: asyncio.StreamWriter) -> Optional[dict]:
+        entry = self.downloads.get(token)
+        if entry and entry.get('_peer'):
+            if time.monotonic() >= entry['_expires']:
+                self.revoke_download(token)
+                return None
+            peer = writer.get_extra_info('peername')
+            if not peer or peer[0] != entry['_peer']:
+                return None
+        return entry
+
     def cancel_session(self, session_code: str, reason: str = "",
                        kind: str = "all") -> int:
         """Annule les transferts d'une session (`kind`: all|download|upload)."""
@@ -301,7 +383,10 @@ class FileHttpServer:
         cancelled = 0
         if kind in ("all", "download"):
             for entry in list(self.downloads.values()):
-                if (entry.get("sessionCode") == session_code
+                if entry.get('_peer') and entry.get('sessionCode') == session_code:
+                    self.revoke_download(entry['token'])
+                    cancelled += 1
+                elif (entry.get("sessionCode") == session_code
                         and entry["state"] in ("pending", "active", "partial")):
                     self._cancel_download(entry, reason)
                     cancelled += 1
@@ -438,7 +523,7 @@ class FileHttpServer:
             await self._send_error(writer, 404, "route inconnue")
             return
         head = segments[0]
-        if head == "health" and len(segments) == 1:
+        if head in ("health", "transfers") and len(segments) == 1:
             if method != "GET":
                 await self._send_error(writer, 405, "méthode non autorisée")
                 return
@@ -447,22 +532,18 @@ class FileHttpServer:
                 "downloads": len(self.downloads),
                 "uploads": len(self.uploads)})
             return
-        if head == "transfers" and len(segments) == 1:
-            if method != "GET":
-                await self._send_error(writer, 405, "méthode non autorisée")
-                return
-            await self._send_json(writer, 200, self.snapshot())
-            return
         if head == "info" and len(segments) == 2:
             if method != "GET":
                 await self._send_error(writer, 405, "méthode non autorisée")
                 return
             token = urllib.parse.unquote(segments[1])
-            entry = self.downloads.get(token)
+            entry = self._authorized_download(token, writer)
             if entry is None:
                 await self._send_error(writer, 404, "téléchargement inconnu")
                 return
-            await self._send_json(writer, 200, self.public_entry(entry))
+            await self._send_json(writer, 200, {
+                key: entry[key] for key in ("size", "state", "bytesSent", "requests")
+            })
             return
         if head == "file" and len(segments) >= 2:
             if method not in ("GET", "HEAD"):
@@ -518,7 +599,7 @@ class FileHttpServer:
     # ---------------------------------------------------------- téléchargement
     async def _serve_download(self, writer: asyncio.StreamWriter, token: str,
                               headers: dict, head_only: bool) -> None:
-        entry = self.downloads.get(token)
+        entry = self._authorized_download(token, writer)
         if entry is None:
             await self._send_error(writer, 404, "téléchargement inconnu")
             return
@@ -526,10 +607,26 @@ class FileHttpServer:
             await self._send_error(writer, 410, "transfert annulé")
             return
         path = entry["path"]
-        if not os.path.isfile(path):
-            await self._send_error(writer, 404, "fichier introuvable")
+        if not entry.get('_peer') and not os.path.isfile(path):
+            await self._send_error(writer, 404, 'fichier introuvable')
             return
-        size = os.path.getsize(path)
+        try:
+            handle = _desktop_open(path) if entry.get('_peer') else open(path, 'rb')
+        except OSError:
+            if entry.get('_peer'):
+                self.revoke_download(token)
+            await self._send_error(writer, 404, 'fichier introuvable')
+            return
+        with handle:
+            info = os.fstat(handle.fileno())
+            if entry.get('_peer') and _identity(info) != entry['_identity']:
+                self.revoke_download(token)
+                await self._send_error(writer, 404, 'source indisponible')
+                return
+            await self._stream_download(writer, entry, headers, head_only, handle, info.st_size)
+
+    async def _stream_download(self, writer, entry, headers, head_only, handle, size):
+        token = entry['token']
         entry["size"] = size
         try:
             byte_range = parse_range(headers.get("range", ""), size)
@@ -556,6 +653,8 @@ class FileHttpServer:
             out_headers.append(
                 ("Content-Range", f"bytes {start}-{end}/{size}"))
         await self._write_head(writer, status, out_headers)
+        if entry['state'] == 'cancelled':
+            return
         if head_only:
             entry["headRequests"] = entry.get("headRequests", 0) + 1
             return
@@ -569,21 +668,23 @@ class FileHttpServer:
         sent_now = 0
         error_text = ""
         try:
-            with open(path, "rb") as handle:
-                handle.seek(start)
-                remaining = length
-                while remaining > 0:
-                    if entry["state"] == "cancelled":
-                        raise ConnectionAbortedError("transfert annulé")
-                    chunk = handle.read(min(DOWNLOAD_CHUNK, remaining))
-                    if not chunk:
-                        raise FileHttpError(
-                            500, f"fichier tronqué ({entry['path']})")
-                    writer.write(chunk)
-                    await writer.drain()
-                    remaining -= len(chunk)
-                    sent_now += len(chunk)
-                    entry["bytesSent"] += len(chunk)
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                if entry['state'] == 'cancelled':
+                    return
+                chunk = handle.read(min(DOWNLOAD_CHUNK, remaining))
+                if entry.get('_peer') and (time.monotonic() >= entry['_expires'] or
+                        _identity(os.fstat(handle.fileno())) != entry['_identity']):
+                    self.revoke_download(token)
+                    return
+                if not chunk:
+                    raise FileHttpError(500, 'fichier tronqué')
+                writer.write(chunk)
+                await writer.drain()
+                remaining -= len(chunk)
+                sent_now += len(chunk)
+                entry['bytesSent'] += len(chunk)
         except FileHttpError as exc:
             error_text = exc.message
         except (ConnectionError, OSError) as exc:
@@ -602,9 +703,9 @@ class FileHttpServer:
             entry["state"] = "done"
             entry["error"] = ""
         self._notify("download", entry)
-        self.log(f"download {entry['name']} token={token} "
-                 f"état={entry['state']} +{sent_now} o "
-                 f"({entry['bytesSent']}/{size})")
+        if error_text and entry.get('_peer'):
+            self.revoke_download(token)
+        self.log(f"Téléchargement : {entry['state']} +{sent_now} o")
 
     # ------------------------------------------------------------------ upload
     async def _serve_upload(self, reader: asyncio.StreamReader,

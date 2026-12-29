@@ -186,11 +186,19 @@ class DspService:
         })
         return json.dumps(device, separators=(",", ":"))
 
+    def _desktop_device(self) -> dict:
+        peers = [d for d in self.devices.remote_devices() if d.get("connected")]
+        if len(peers) != 1:
+            return {} if peers else self.devices.connected_device() or {}
+        device = peers[0]
+        ready = getattr(self.engine, "desktop_files_ready", None)
+        device["desktop_files"] = bool(
+            device.get("online") and device.get("desktop_session") and ready
+            and ready(device["device_id"], device.get("lan_ip", "")))
+        return device
+
     def remote_device_data(self) -> str:
-        device = self.devices.connected_device()
-        if device is None:
-            return "{}"
-        return json.dumps(device, separators=(",", ":"))
+        return json.dumps(self._desktop_device(), separators=(",", ":"))
 
     # --- callbacks moteur (CONTRATS-DSP §2.4) -----------------------------
     def handle_engine_event(self, event: str, body: Optional[dict] = None) -> None:
@@ -288,6 +296,7 @@ class DspService:
             "isSameAccount": bool(data.get("is_same_account", False)),
             "connect_type": data.get("connect_type"),
             "usb_serial": data.get("usb_serial"),
+            "desktop_session": data.get("desktop_session"),
         }, online=True, connected=True)
 
     async def _engine_call(self, method: str, *args, **kwargs):
@@ -456,7 +465,16 @@ class DspService:
         self.log(f"/cancel_all_connection connect_type={params.get('connect_type')!r}")
         return {}
 
+    @staticmethod
+    def _check_lan_consent(params: dict) -> None:
+        # Le simple renvoi des données de l'événement par l'UI historique ne vaut pas décision.
+        if os.environ.get("OC_LAN_REQUIRE_CONSENT") == "1":
+            token = params.get("request_id")
+            if params.get("lan_consent") is not True or not isinstance(token, str) or not token.strip():
+                raise HttpError(403, "Décision LAN explicite et request_id requis")
+
     async def reject_connection(self, params: dict) -> dict:
+        self._check_lan_consent(params)
         self.connections.append({"action": "reject", **params})
         self.log(f"/reject_connection device_id={params.get('device_id')!r} "
                  f"connect_type={params.get('connect_type')!r}")
@@ -514,6 +532,7 @@ class DspService:
         return {}
 
     async def accept_connection(self, params: dict) -> dict:
+        self._check_lan_consent(params)
         self.connections.append({"action": "accept", **params})
         self.log(f"/accept_connection device_id={params.get('device_id')!r} "
                  f"connect_type={params.get('connect_type')!r}")
@@ -579,14 +598,14 @@ class DspService:
             "lan_connect": {
                 "ip": self.settings.LOCAL_IP,
                 "port": scp_port,
+                "model": device.get("local_module_id", ""),
                 "device_id": device_id,
                 "device_name": device_name,
                 "device_type": 6,
                 "connect_type": 8,
             },
         }
-        self.log(f"/get_qr_info ip={self.settings.LOCAL_IP} port={scp_port} "
-                 f"device={device_id}")
+        self.log("/get_qr_info : paramètres locaux")
         return json.dumps(info, separators=(",", ":"))
 
     async def usb_device_list(self) -> str:
@@ -603,8 +622,10 @@ class DspService:
         return {}
 
     def login_and_get_user_info(self, params: dict) -> str:
-        self.log(f"/login_and_get_user_info brand={params.get('brand')!r} "
-                 f"(pas de compte cloud sous Linux)")
+        if params.get("access_token") or params.get("sso_id"):
+            raise HttpError(501, "Liaison au compte OPPO non disponible sous Linux.")
+        # L'interface classique interroge aussi cette route sans session.
+        self.log("/login_and_get_user_info : aucun compte lié")
         return json.dumps("{}")
 
     def start_child_process(self, params: dict) -> int:
@@ -737,6 +758,12 @@ class DspService:
             raise HttpError(502, str(exc)) from None
         return result if isinstance(result, dict) else {"result": result}
 
+    def file_transfer_cancel(self, params: dict) -> dict:
+        code = params.get("session_code")
+        if not isinstance(code, str) or not code.strip():
+            raise HttpError(400, "session_code non vide requis")
+        return {"revoked": self.engine.revoke_downloads(code)}
+
     def file_transfer_send(self, params: dict) -> dict:
         """`/file_transfer_send` : push 2001 (`files`, ip/port du serveur fichier).
 
@@ -767,11 +794,26 @@ class DspService:
             "cast_height": self._ft_int(params, "cast_height", "castheight"),
             "reason": str(params.get("reason") or ""),
         }
+        if "desktop_session" in params:
+            device = self._desktop_device()
+            if (not device.get("desktop_files") or not device.get("connected")
+                    or device.get("desktop_session") != params["desktop_session"]):
+                raise HttpError(409, "session de transfert indisponible")
+            if (not kwargs["session_code"] or ip or port or len(files) != 1
+                    or not isinstance(files[0], dict) or not files[0].get("path")):
+                raise HttpError(400, "demande de transfert invalide")
+            identity = params.get("desktop_identity")
+            if (not isinstance(identity, list) or len(identity) != 3
+                    or not all(isinstance(n, str) and n.isdecimal() for n in identity)):
+                raise HttpError(400, "identité du fichier manquante")
+            kwargs.update(desktop_peer=device["lan_ip"], desktop_identity=identity)
         from engine.filetransfer import FileTransferError
         try:
             return func(files, file_server_ip=ip,
                         file_server_port=port, **kwargs)
         except FileTransferError as exc:
+            if "desktop_session" in params:
+                raise HttpError(502, "envoi Wi-Fi impossible") from None
             raise HttpError(502, str(exc)) from None
 
     # --- contrôle PC -> téléphone (T46) ------------------------------------

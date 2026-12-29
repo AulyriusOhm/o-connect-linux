@@ -323,6 +323,16 @@ def check_failures() -> None:
     check(slow.snapshot()["pending_lists"] == 0,
           "timeout : future retiré des pending")
 
+    offline = FileTransferService(send=lambda _text: 0)
+    try:
+        asyncio.run(offline.request_list(timeout=0.1))
+    except FileTransferError as exc:
+        check("WSS" in str(exc) and not offline.history
+              and offline.snapshot()["pending_lists"] == 0,
+              "1001 sans client : erreur WSS immédiate, sans attente ni événement")
+    else:
+        check(False, "1001 sans client refusé")
+
     no_send = FileTransferService()
     expect_error(lambda: no_send.send_list_request(x=0, y=0),
                  "sans callback send -> FileTransferError")
@@ -551,7 +561,8 @@ async def check_file_http() -> None:
 
         status, hdrs, body = await _http_request(port, "GET", "/info/" + reg["token"])
         info = json.loads(body)
-        check(status == 200 and info["size"] == len(payload)
+        check(status == 200 and set(info) == {"size", "state", "bytesSent", "requests"}
+              and info["size"] == len(payload)
               and info["state"] == "done"
               and info["bytesSent"] == 2 * len(payload) + 10 + 16 + 5
               and info["requests"] == 5
@@ -560,9 +571,13 @@ async def check_file_http() -> None:
               json.dumps(info)[:140])
         status, _, body = await _http_request(port, "GET", "/transfers")
         snap = json.loads(body)
-        check(status == 200 and snap["port"] == port
-              and any(d["token"] == reg["token"] for d in snap["downloads"]),
-              "GET /transfers : snapshot JSON")
+        check(status == 200 and snap == {
+            "status": "ok", "port": port, "downloads": len(server.downloads),
+            "uploads": len(server.uploads)},
+            "GET /transfers : compteurs seuls, sans chemins, URL ni jetons")
+        check(any(d["token"] == reg["token"] and d["path"] == src_path
+                  for d in server.snapshot()["downloads"]),
+              "snapshot interne : inscriptions conservées")
         status, _, body = await _http_request(port, "GET", "/health")
         check(status == 200 and json.loads(body).get("status") == "ok"
               and json.loads(body).get("port") == port,
@@ -746,8 +761,18 @@ async def check_file_http() -> None:
         sent: list[dict] = []
         service = FileTransferService(send=lambda text: sent.append(json.loads(text)) or 1,
                                       file_http=server)
+        before = dict(server.downloads)
+        offline = FileTransferService(send=lambda _text: 0, file_http=server)
+        expect_error(lambda: offline.send_file_to_phone({"path": src_path}),
+                     "2001 écriture WSS impossible")
+        expect_error(lambda: service.send_file_to_phone(
+            [{"path": src_path}, {"path": src_path + ".missing"}]),
+            "2001 deuxième fichier absent")
+        check(server.downloads == before and not offline.history
+              and not offline.outgoing_pushes and not sent,
+              "2001 échec : aucune inscription résiduelle ni faux succès")
         push = service.send_file_to_phone(
-            [{"path": src_path}], session_code="sess-push")
+            [{"path": src_path, "fileUri": src_path}], session_code="sess-push")
         push_inner = sent[-1]
         check(push_inner["fileServerIp"] == "127.0.0.1"
               and push_inner["fileServerPort"] == port
@@ -765,6 +790,68 @@ async def check_file_http() -> None:
         status, _, body = await _http_request(port, "GET", uri_path)
         check(status == 200 and body == payload,
               "le fileUri du 2001 se télécharge via le serveur HTTP")
+
+        desktop = os.path.join(tmpdir, 'desktop-private.bin')
+        os.symlink(src_path, desktop)
+        expect_error(lambda: service.send_file_to_phone(
+            {'path': desktop}, desktop_peer='127.0.0.1'), 'Bureau : lien symbolique refusé')
+        os.unlink(desktop)
+        with open(desktop, 'wb') as handle:
+            handle.write(payload)
+        before = dict(server.downloads)
+        expect_error(lambda: offline.send_file_to_phone(
+            {'path': desktop}, desktop_peer='127.0.0.1'), 'Bureau : émission impossible')
+        check(server.downloads == before, 'Bureau : révocation sur échec WSS')
+        selected = os.stat(desktop)
+        identity = [str(selected.st_dev), str(selected.st_ino), str(selected.st_ctime_ns)]
+        for index in range(3):
+            changed = identity.copy()
+            changed[index] = '0'
+            expect_error(lambda: service.send_file_to_phone(
+                {'path': desktop}, desktop_peer='127.0.0.1', desktop_identity=changed),
+                f'Bureau : identité de sélection modifiée (champ {index})')
+        check(server.downloads == before, 'Bureau : aucune publication après changement de sélection')
+        denied = service.send_file_to_phone({'path': desktop}, desktop_peer='127.0.0.2',
+                                            desktop_identity=identity)
+        denied_path = urllib.parse.urlsplit(denied['files'][0]['fileUri']).path
+        denied_token = denied_path.split('/')[2]
+        for method, target in [('HEAD', denied_path), ('GET', denied_path),
+                               ('GET', '/info/' + denied_token)]:
+            status, _, _ = await _http_request(port, method, target)
+            check(status == 404, 'Bureau : autre pair refusé ' + method + ' ' + target.split('/')[1])
+        server.revoke_download(denied_token)
+        reg_pc = server.register_download(desktop, desktop_peer='127.0.0.1')
+        pc_path = urllib.parse.urlsplit(reg_pc['url']).path
+        status, _, data = await _http_request(port, 'GET', pc_path)
+        check(status == 200 and data == payload, 'Bureau : pair exact accepté')
+        os.replace(desktop, desktop + '.old')
+        with open(desktop, 'wb') as handle:
+            handle.write(payload)
+        status, _, _ = await _http_request(port, 'GET', pc_path)
+        check(status == 404 and reg_pc['token'] not in server.downloads,
+              'Bureau : remplacement même taille refusé, lien révoqué')
+        expire = server.register_download(desktop, desktop_peer='127.0.0.1')
+        record = server.downloads[expire['token']]
+        check(record['_timer'].when() <= asyncio.get_running_loop().time() + 300,
+              'Bureau : expiration serveur à cinq minutes au plus')
+        record['_expires'] = time.monotonic() - 1
+        status, _, _ = await _http_request(port, 'GET', '/info/' + expire['token'])
+        check(status == 404 and expire['token'] not in server.downloads and record['_timer'].cancelled(),
+              'Bureau : expiration vérifiée même sans déclenchement du minuteur')
+        check(not any(desktop in line or 'desktop-private' in line or denied_token in line for line in logs),
+              'Bureau : aucune URL ni nom de fichier journalisé')
+
+        used = server.register_download(src_path, session_code="expire")
+        server.register_download(src_path, session_code="expire")
+        used_path = urllib.parse.urlsplit(used["url"]).path
+        first, _, _ = await _http_request(port, "GET", used_path)
+        revoked = server.revoke_downloads("expire")
+        after, _, _ = await _http_request(port, "GET", used_path)
+        other, _, data = await _http_request(port, "GET", uri_path)
+        check(first == 200 and revoked == 2 and after == 404
+              and server.revoke_downloads("expire") == 0
+              and other == 200 and data == payload,
+              "révocation ciblée et idempotente : URL utilisée + en attente, source intacte")
 
         incoming = file_transfer_body(
             FT_SEND_FILE_TO_PC, file_type="image", session_code="up-1004",

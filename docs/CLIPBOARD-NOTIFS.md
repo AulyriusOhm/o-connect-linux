@@ -42,10 +42,9 @@ Conséquences directes :
   publié sur le databus ; le téléphone l'envoie sur le **canal B** (WebSocket Synergy
   17.x) sous forme de `SynergyInfo{info_type:"incallui_info", info_body:<objet JSON>}`
   (`PCSynergyConnection.sendSynergyInfo`), uniquement quand `PCSynergyConnection` est prête.
-- **Notifications** : aucun `NotificationListenerService` O+ Connect 17.x (seul
-  `IosNotificationListenerService` pour iPhone). Le seul flux « notification » est donc
-  `VerificationCode` (code SMS) ; le topic SyncNotification n'a pas de producteur côté
-  téléphone 17.x.
+- **Notifications** : l’analyse de l’APK n’avait identifié que le listener iPhone.
+  Le CPH2791 annonce pourtant `SyncNotification_Publisher` et s’abonne à
+  `SyncNotification_Subscriber`. Cette annonce ne prouve pas l’envoi d’alertes.
 - **Presse-papiers** :
   - le main 16.0.33 publie `clipboard_data` (et `clipboard_state_first_time` /
     `clipboard_state_active`) sur `Oplus_MacConnect` via `/publish_message` ;
@@ -112,8 +111,22 @@ qui déclenche `receiveIncalluiInfo` puis le toast d'appel T29.
   republie le `ClipboardBean` legacy.
 - `incallui_info` côté 17.x n'arrive que si le canal B (`wss://<PC>:8080`, T25) est
   connecté ; le databus legacy reste supporté s'il est émis.
-- Notifications 17.x : seul `VerificationCode` existe ; `SYNERGY_NOTIFICATION_ADD`
-  n'est produit par aucun service du téléphone 17.x.
+- Notifications : le 29/12, les trois inscriptions du bureau sont parties à 12:52:50
+  sans destinataire, avant la connexion à 12:53:27. Le client macOS 17.100.15 export
+  (`background.js`, `publishDbsReadyToNotification`) cible le téléphone avec trois
+  valeurs vides `HeySynergy_Notification_{Add,Delete,Error}`. Le moteur Linux rejoue
+  ces inscriptions manquées après autorisation et abonnement, une fois par session.
+  Il ne rejoue pas le contenu des notifications. Le seuil `CrossNotifyAbility >= 1000`
+  du client est atteint à réception d’un premier `Add` structuré du pair. À confirmer
+  sur téléphone avec une nouvelle alerte, hors test local Linux.
+
+### Relais Android indépendant du protocole OPPO
+
+Dans **Paramètres → Notifications Android**, activer le relais sur le téléphone USB ou Wi-Fi ADB autorisé. Le PC mémorise uniquement une empreinte de son numéro de série. Un changement de téléphone, l’arrêt de la liaison ou la désactivation du relais suspendent la réception. Le miroir n’est pas requis ; O+ Connect doit rester lancé.
+
+`harness/shims/desktop/android-notifications.js` interroge `cmd notification list` toutes les trois secondes et conserve les empreintes des clés en mémoire. La première liste sert de référence, y compris à la reconnexion. Seules les nouvelles clés du profil principal sont examinées (`cmd notification get`, cinq maximum par cycle). Les notifications silencieuses de faible importance, les services permanents, les résumés de groupe et les alertes secrètes sont ignorés. Une mise à jour réutilisant la même clé ou une alerte très brève peut être manquée. Pas d’action à distance ni de suppression synchronisée.
+
+Par défaut, seul le nom de l’application est affiché. Les aperçus sont facultatifs et peuvent rester dans l’historique KDE ; les alertes signalées sensibles ou contenant un nombre de 4 à 8 chiffres gardent le texte générique. Ce filtre ne garantit pas la détection de tous les secrets. Le mode « Ne pas déranger » de KDE reste prioritaire.
 
 ## 5. Vérifications
 

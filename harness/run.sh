@@ -15,7 +15,12 @@ INT="harness/logs/${TAG}-internal.log"
 EXIT_MS="${HARNESS_EXIT_MS:-25000}"
 HARD="${HARNESS_TIMEOUT:-70}"
 
-ELECTRON=node_modules/.bin/electron
+ELECTRON="${OC_ELECTRON:-node_modules/.bin/electron}"
+read -r -a electron_args <<< "${HARNESS_ELECTRON_ARGS:-}"
+if [ "${OC_ELECTRON_NO_SANDBOX:-0}" = 1 ]; then
+  electron_args+=(--no-sandbox)
+  echo 'ATTENTION : sandbox Chromium désactivée' >&2
+fi
 
 # Sockets surchargeables (RUN isolé sans toucher une pile live) : mêmes noms que src/*-service.
 DSP_IPC_SOCKET="${DSP_IPC_SOCKET:-/tmp/oplus-dsp-ipc}"
@@ -58,7 +63,7 @@ cmp -s harness/harness-main.js harness/app/resources/app/harness-main.js \
   || cp -p harness/harness-main.js harness/app/resources/app/harness-main.js
 
 HARNESS_LOG="$PWD/$INT" HARNESS_EXIT_MS="$EXIT_MS" \
-  timeout "$HARD" "$ELECTRON" ${HARNESS_ELECTRON_ARGS:---no-sandbox} harness/app/resources/app "$@" > "$OUT" 2>&1
+  timeout "$HARD" "$ELECTRON" "${electron_args[@]}" harness/app/resources/app "$@" > "$OUT" 2>&1
 RC=$?
 
 # Electron leaves zygote/utility helpers behind once the browser is gone: sweep them, otherwise

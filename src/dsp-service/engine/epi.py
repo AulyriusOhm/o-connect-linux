@@ -264,6 +264,8 @@ class EpiSession:
         self.connect_data: Optional[dict] = None
         self.switch_status_sent: Optional[str] = None
         self.clipboard_state_topic_sent = False
+        self.notification_task: Optional[asyncio.Task] = None
+        self.notification_received = False
         self.hb_task: Optional[asyncio.Task] = None
         self.closed = False
 
@@ -538,6 +540,8 @@ class EpiServer:
             return
         session.closed = True
         self.sessions.discard(session)
+        if session.notification_task is not None:
+            session.notification_task.cancel()
         if session.hb_task is not None:
             session.hb_task.cancel()
         cast_task = getattr(session.cast, "cast_task", None)

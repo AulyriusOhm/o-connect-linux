@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Auto-test du paquetage O+ Connect Linux.
 #
-#   bash packaging/selftest.sh
+#   bash packaging/selftest.sh [--no-deb|--no-rpm] [--no-boot]
 #
-# Valide dist/ (DEB + RPM + update.json + SHA256SUMS), l'extraction du .deb,
+# Valide dist/ (paquets + update.json + SHA256SUMS), l'extraction,
 # le lanceur depuis le staging extrait et un boot isolé de l'app (aucun service,
 # ports ni sockets réels : tout est redirigé vers un dossier temporaire).
 set -uo pipefail
@@ -12,6 +12,26 @@ cd "$(dirname "$0")/.."
 ROOT=$PWD
 DIST="$ROOT/dist"
 VERSION=$(tr -d '[:space:]' < packaging/VERSION)
+
+DEB_CHECK=1 RPM_CHECK=1 BOOT=1
+TMP=""
+die() { echo "selftest: $*" >&2; exit 1; }
+for arg in "$@"; do
+  case "$arg" in
+    --no-deb) DEB_CHECK=0 ;;
+    --no-rpm) RPM_CHECK=0 ;;
+    --no-boot) BOOT=0 ;;
+    *) die "option inconnue : $arg" ;;
+  esac
+done
+(( DEB_CHECK || RPM_CHECK )) || die 'aucun format sélectionné'
+tools=(python3 sha256sum)
+if (( DEB_CHECK )); then tools+=(dpkg-deb); fi
+if (( RPM_CHECK )); then tools+=(rpm rpm2cpio cpio); fi
+if (( BOOT )); then tools+=(timeout); fi
+for tool in "${tools[@]}"; do
+  command -v "$tool" >/dev/null || die "$tool introuvable"
+done
 
 CHECKS=0
 FAILS=0
@@ -28,7 +48,8 @@ cleanup() {
   fi
   [ -n "${TMP:-}" ] && rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 MANIFEST="$DIST/update.json"
 [ -f "$MANIFEST" ] || { echo "selftest: $MANIFEST absent (lancer bash packaging/build.sh)" >&2; exit 1; }
@@ -39,8 +60,11 @@ PY
 ) || { echo "selftest: manifest illisible" >&2; exit 1; }
 DEB="$DIST/oconnect_${FULL_VERSION}_amd64.deb"
 RPM="$DIST/oconnect-${FULL_VERSION}.x86_64.rpm"
-[ -f "$DEB" ] || { echo "selftest: $DEB absent" >&2; exit 1; }
-[ -f "$RPM" ] || { echo "selftest: $RPM absent" >&2; exit 1; }
+if (( ! DEB_CHECK )); then DEB=""; fi
+if (( ! RPM_CHECK )); then RPM=""; fi
+for package in "$DEB" "$RPM"; do
+  [[ -z $package || -f $package ]] || die "$package absent"
+done
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/oconnect-selftest-XXXXXX") || exit 1
 
@@ -93,13 +117,13 @@ emitted(okpub, 'published ISO UTC: %r' % pub)
 emitted(isinstance(m.get('notes'), str) and len(m.get('notes', '')) > 0, 'notes présentes')
 
 pkgs = m.get('packages') or {}
-emitted(set(pkgs) == {'deb', 'rpm'}, 'packages deb + rpm présents dans le manifeste')
-for kind, path in (('deb', deb), ('rpm', rpm)):
+expected = {k: p for k, p in [('deb', deb), ('rpm', rpm)] if p}
+emitted(set(pkgs) == set(expected), 'formats attendus : ' + ', '.join(expected))
+for kind, path in expected.items():
     entry = pkgs.get(kind) or {}
     url = entry.get('url', '')
     base = os.path.basename(url)
-    local = os.path.join(dist, base)
-    emitted(bool(url) and os.path.isfile(local), 'url %s -> %s' % (kind, url))
+    emitted(base == os.path.basename(path), 'url %s -> %s' % (kind, url))
     emitted(entry.get('size') == os.path.getsize(path), 'size %s == %d' % (kind, os.path.getsize(path)))
     emitted(entry.get('sha256') == sha256(path), 'sha256 %s == %s' % (kind, sha256(path)))
 
@@ -115,10 +139,11 @@ else:
             continue
         digest, name = line.split(None, 1)
         sums[name.strip()] = digest
-    for name in ('oconnect_%s_amd64.deb' % ver, 'oconnect-%s.x86_64.rpm' % ver, 'update.json'):
+    for name in ['update.json', *map(os.path.basename, expected.values())]:
         path = os.path.join(dist, name)
         emitted(name in sums and sums[name] == sha256(path), 'SHA256SUMS %s' % name)
 PY
+[ $? -eq 0 ] || die 'échec du contrôle du manifeste'
 py_checks < "$TMP/manifest-checks.txt"
 if (cd "$DIST" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
   ok "sha256sum -c SHA256SUMS"
@@ -126,6 +151,8 @@ else
   ko "sha256sum -c SHA256SUMS"
 fi
 
+(( FAILS == 0 )) || die 'intégrité invalide, extraction refusée'
+if (( DEB_CHECK )); then
 echo "== 2. paquet DEB : métadonnées et contenu =="
 dpkg-deb -I "$DEB" > "$TMP/deb-info.txt" 2>&1
 grep -qx ' Package: oconnect' "$TMP/deb-info.txt" && ok "deb Package: oconnect" || ko "deb Package: oconnect"
@@ -138,7 +165,7 @@ grep -q 'O+ Connect Linux — miroir d.écran et contrôle PC/téléphone' "$TMP
 DEPENDS_LINE=$(grep ' Depends:' "$TMP/deb-info.txt" || true)
 for dep in 'python3 (>= 3.10)' 'python3-gi' 'python3-cryptography' 'gir1.2-gstreamer-1.0' \
            'gir1.2-gst-plugins-bad-1.0' 'gstreamer1.0-nice' 'gstreamer1.0-gl' 'xclip' \
-           'libnotify-bin' 'systemd' 'libgtk-3-0t64 | libgtk-3-0' 'libasound2t64 | libasound2' \
+           'libnotify-bin' 'systemd' 'zenity' 'gpgv' 'libgtk-3-0t64 | libgtk-3-0' 'libasound2t64 | libasound2' \
            'polkitd | policykit-1'; do
   case "$DEPENDS_LINE" in
     *"$dep"*) ok "deb Depends contient $dep" ;;
@@ -150,6 +177,7 @@ dpkg-deb -c "$DEB" > "$TMP/deb-list.txt" 2>&1
 deb_has() {
   awk -v want="$1" '{
     p = $6
+    sub(/\/$/, "", p)
     if ($7 == "->") p = p " " $7 " " $8
     if (p == want) found = 1
   } END { exit(found ? 0 : 1) }' "$TMP/deb-list.txt"
@@ -193,15 +221,17 @@ else
   ok "deb sans selftest*.py/selftest*.js/__pycache__/*.pyc"
 fi
 
+fi
+if (( RPM_CHECK )); then
 echo "== 3. paquet RPM : métadonnées et contenu =="
-rpm -qip "$RPM" > "$TMP/rpm-info.txt" 2>/dev/null
-rpm -qlp "$RPM" > "$TMP/rpm-list.txt" 2>/dev/null
-grep -q '^Name        : oconnect' "$TMP/rpm-info.txt" && ok "rpm Name: oconnect" || ko "rpm Name: oconnect"
-grep -q "^Version     : $VERSION\$" "$TMP/rpm-info.txt" && ok "rpm Version: $VERSION" || ko "rpm Version: $VERSION"
-grep -q '^License     : Proprietary' "$TMP/rpm-info.txt" && ok "rpm License: Proprietary" || ko "rpm License: Proprietary"
-grep -q '^Architecture: x86_64' "$TMP/rpm-info.txt" && ok "rpm Architecture: x86_64" || ko "rpm Architecture: x86_64"
-grep -q '^URL         : https://git.lanro.eu/Roman/o-connect' "$TMP/rpm-info.txt" \
-  && ok "rpm URL" || ko "rpm URL"
+meta=$(rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH} %{LICENSE} %{URL}' "$RPM") || die 'rpm -qp'
+[[ $meta == "oconnect $FULL_VERSION x86_64 Proprietary https://git.lanro.eu/Roman/o-connect" ]] \
+  && ok 'rpm métadonnées' || ko "rpm métadonnées : $meta"
+rpm -qlp "$RPM" > "$TMP/rpm-list.txt" || die 'rpm -qlp'
+rpm -qp --requires "$RPM" > "$TMP/rpm-requires.txt" || die 'rpm --requires'
+for dep in zenity /usr/bin/gpgv; do
+  grep -qxF "$dep" "$TMP/rpm-requires.txt" && ok "rpm Requires $dep" || ko "rpm Requires $dep"
+done
 while IFS= read -r path; do
   [ -n "$path" ] || continue
   if grep -qxF -- "$path" "$TMP/rpm-list.txt"; then ok "rpm chemin $path"; else ko "rpm chemin $path"; fi
@@ -230,10 +260,17 @@ else
   ok "rpm sans selftest*.py/selftest*.js/__pycache__/*.pyc"
 fi
 
-echo "== 4. extraction du .deb et lanceur depuis le staging =="
-STAGE="$TMP/stage"
-mkdir -p "$STAGE"
-if dpkg-deb -x "$DEB" "$STAGE"; then ok "dpkg-deb -x"; else ko "dpkg-deb -x"; fi
+fi
+for package in "$DEB" "$RPM"; do
+  [[ -n $package ]] || continue
+  echo "== 4. extraction et lanceur : $package =="
+  STAGE="$TMP/stage-${package##*.}"
+  mkdir -p "$STAGE" || die 'mkdir staging'
+  if [[ $package == "$RPM" ]]; then
+    (cd "$STAGE" && rpm2cpio "$RPM" | cpio -idm --no-absolute-filenames --no-preserve-owner) || die 'extraction RPM'
+  else
+    dpkg-deb -x "$DEB" "$STAGE" || die 'extraction DEB'
+  fi
 
 [ "$(cat "$STAGE/opt/oconnect/share/VERSION" 2>/dev/null)" = "$FULL_VERSION" ] \
   && ok "share/VERSION == $FULL_VERSION" || ko "share/VERSION == $FULL_VERSION"
@@ -241,7 +278,7 @@ if dpkg-deb -x "$DEB" "$STAGE"; then ok "dpkg-deb -x"; else ko "dpkg-deb -x"; fi
 [ -x "$STAGE/opt/oconnect/bin/oconnect-update" ] && ok "bin/oconnect-update exécutable" || ko "bin/oconnect-update exécutable"
 [ -x "$STAGE/opt/oconnect/electron/electron" ] && ok "electron/electron exécutable" || ko "electron/electron exécutable"
 
-ISO_HOME="$TMP/home"
+ISO_HOME="$STAGE/home-test"
 mkdir -p "$ISO_HOME"
 launcher() {
   env HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_HOME/.config" XDG_STATE_HOME="$ISO_HOME/.local/state" \
@@ -358,12 +395,12 @@ else
   [ "$rc" = 0 ] && ok "bin/oconnect-update --help code 0" || ko "bin/oconnect-update --help code 0 (rc=$rc)"
   printf 'UPDATE_URL=\n' > "$TMP/empty-update.conf"
   out=$(env HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_HOME/.config" XDG_STATE_HOME="$ISO_HOME/.local/state" \
-        OC_UPDATE_CONFIG="$TMP/empty-update.conf" OC_UPDATE_STATE_DIR="$TMP/update-state" \
-        "$STAGE/opt/oconnect/bin/oconnect" --update 2>&1)
+        OC_UPDATE_CONFIG="$TMP/empty-update.conf" OC_UPDATE_STATE_DIR="$TMP/update-state" OC_UPDATE_URL='' \
+        "$STAGE/opt/oconnect/bin/oconnect" --update check 2>&1)
   rc=$?
   [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'non configur' \
-    && ok "oconnect --update sans argument -> install (non configuré, rc 0)" \
-    || ko "oconnect --update sans argument (rc=$rc, sortie=$out)"
+    && ok "oconnect --update check (non configuré, rc 0)" \
+    || ko "oconnect --update check (rc=$rc, sortie=$out)"
 fi
 
 if [ -f "$STAGE/usr/share/applications/oconnect.desktop" ]; then
@@ -404,10 +441,16 @@ grep -q '^UPDATE_URL=https://git.lanro.eu/Roman/o-connect/releases/download/late
 grep -q '^DSP_CAPEX_PROFILES=' "$STAGE/etc/oconnect/env" \
   && ok "env DSP_CAPEX_PROFILES par défaut" || ko "env DSP_CAPEX_PROFILES par défaut"
 
+if (( ! BOOT )); then echo 'Boot Electron désactivé (--no-boot)'; continue; fi
 echo "== 5. boot isolé de l'app extraite (Electron + harnais, sans services) =="
-RUN="$TMP/run"
+RUN="$TMP/run-${package##*.}"
 mkdir -p "$RUN/userdata" "$RUN/home"
 DISPLAY_VAL="${DISPLAY:-:0}"
+electron_args=()
+if [[ ${OC_ELECTRON_NO_SANDBOX:-0} == 1 ]]; then
+  echo 'ATTENTION : sandbox Chromium désactivée explicitement' >&2
+  electron_args+=(--no-sandbox)
+fi
 env HOME="$RUN/home" XDG_CONFIG_HOME="$RUN/home/.config" XDG_STATE_HOME="$RUN/home/.local/state" \
   DISPLAY="$DISPLAY_VAL" \
   HARNESS_NO_DSP=1 HARNESS_EXIT_MS=5000 \
@@ -418,7 +461,7 @@ env HOME="$RUN/home" XDG_CONFIG_HOME="$RUN/home/.config" XDG_STATE_HOME="$RUN/ho
   RC_IPC_SOCKET="$RUN/rc-ipc" RCUI_IPC_SOCKET="$RUN/rcui-ipc" \
   RC_EVENT_SOCKET="$RUN/rc-event" RCUI_EVENT_SOCKET="$RUN/rcui-event" \
   OC_QUIT_MARKER="$RUN/ui-quit" \
-  timeout --kill-after=5 60 "$STAGE/opt/oconnect/electron/electron" --no-sandbox "$STAGE/opt/oconnect/harness/app/resources/app" \
+  timeout --kill-after=5 60 "$STAGE/opt/oconnect/electron/electron" "${electron_args[@]}" "$STAGE/opt/oconnect/harness/app/resources/app" \
   > "$RUN/electron.out" 2>&1 &
 SMOKE_PID=$!
 wait "$SMOKE_PID"
@@ -434,6 +477,7 @@ for motif in 'TRAY créé' 'WINDOW did-finish-load' 'WINDOW frame natif forcé';
   fi
 done
 
+done
 if [ "$FAILS" -eq 0 ]; then
   echo "SELF-CHECK PACKAGING OK ($CHECKS vérifications)"
   exit 0

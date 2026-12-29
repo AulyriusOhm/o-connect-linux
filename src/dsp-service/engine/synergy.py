@@ -555,6 +555,9 @@ class SynergyServer:
             if target and client["tag"] != target:
                 continue
             try:
+                if client["writer"].is_closing():
+                    self._unregister_client(client_id)
+                    continue
                 client["writer"].write(data)
                 sent += 1
             except (ConnectionError, RuntimeError, OSError) as exc:
@@ -562,9 +565,21 @@ class SynergyServer:
                 self._unregister_client(client_id)
         return sent
 
+    @property
+    def single_peer_ip(self) -> str:
+        if len(self._clients) != 1:
+            return ""
+        return next(iter(self._clients.values()))["peer_ip"]
+
+    def file_recipient_count(self, target: Optional[str] = None) -> int:
+        return sum(1 for client in self._clients.values()
+                   if not target or client["tag"] == target)
+
     def send_cmd(self, cmd_type: str, body=None, value: int = -1,
                  reason: Optional[str] = None, target: Optional[str] = None) -> int:
         """Émet un `SynergyCmd` (`msg_type=cmd`) vers les clients WS connectés."""
+        if cmd_type == CMD_FILE_TRANSFER and self.file_recipient_count(target) != 1:
+            return 0
         payload = cmd_message(cmd_type, body, value, reason)
         sent = self._send_to(payload, target)
         if sent:

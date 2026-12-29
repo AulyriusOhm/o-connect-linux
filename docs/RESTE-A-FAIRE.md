@@ -1,4 +1,15 @@
-# Reste à faire — état au 22/12/2026 (soir, validations réelles ajoutées)
+# Reste à faire — O+ Connect Linux
+
+## Suite locale après les essais du 22/12
+
+- [x] Consentement LAN : décision explicite Zenity et identifiant unique par demande. Le mode automatique est désormais un choix explicite, pas la valeur par défaut.
+- [x] [FileService ICDF](ICDF-104.md) : aller-retour HTTP/2 gRPC en mémoire, avec droits limités à un fichier. Les 5 tests locaux ne prouvent pas la compatibilité avec le téléphone.
+- [x] Décodage logiciel sélectionnable (`CAST_SOFTWARE_DECODE=1`) et activé dans les deux tests WebRTC. Le chemin matériel AMD reste à diagnostiquer.
+- [x] [Tests locaux et CI](PAQUETAGE.md), signature RPM facultative et [signature du manifeste](MISE-A-JOUR.md) avec vérification si un trousseau système est configuré.
+- [ ] Connecter le fournisseur à la session authentifiée 17.x, vérifier sur téléphone les transferts, les notifications, les appels et la reprise WebRTC. Voir §3.
+- [ ] Avant publication : déployer les clés de confiance, vérifier les signatures de production, les droits de redistribution et l’installation sur systèmes vierges.
+
+## Historique : validations du 22/12/2026
 
 Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = téléphone).
 
@@ -68,7 +79,7 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
   1. décoder/implémenter le **transport EPI `msgType 15`** (canal de service OAF :
      session/chiffrement/décompression, guidé par `docs/ghidra-17/README.md` §7
      et `docs/REVISION-BOGUES.md` — frames types 8/15 observées) ;
-  2. porter **HTTP/2 gRPC** sur ce canal + messages protobuf `Fileservice`
+  2. raccorder le [fournisseur HTTP/2 gRPC local](ICDF-104.md) à ce canal + messages protobuf `Fileservice`
      (`FileInfo`, `FileData`, `FileResult`, `FileStatus`) et `ClipboardFileService`
      (`getUriContent`) sur le **canal 104** (`docs/livrables-2026-12-18/icdf_proto.md`) ;
   3. exposeur/provider PC `FileService` (`createFile`, `openFile`, `readFile`,
@@ -101,11 +112,10 @@ Coche `[x]` = fait et vérifié (selftests dépôt, sauf mention « réel » = t
 - [x] **Batterie** : `DataSyncMessage 15001` rejoué (`batteryInfo` 100 %) →
   `/get_remote_device` à jour.
 - [ ] `incallui_info` 17.x (dépend du canal B), notifications `SYNERGY_NOTIFICATION_ADD`
-  (aucun service 17.x ne l'émet), `VerificationCode` à vérifier sur flux réel.
+  (inscriptions rejouées après connexion, voir `CLIPBOARD-NOTIFS.md`), `VerificationCode` à vérifier sur flux réel.
 - [ ] C2.2 : reproduire une vraie erreur ICE (`connection-state FAILED`) pour
   déclencher `_handle_error` en réel (instrumentation en place, selftest OK).
-- [ ] Reconstruire le DEB (`dpkg-deb` absent sur cette machine) et rejouer
-  `lifecycle-selftest.sh` sur une machine avec `wmctrl`.
+- [x] DEB 16.0.33-2 reconstruit avec `dpkg-deb` temporaire. Sous Electron 45.8.2 avec sandbox, `lifecycle-selftest.sh` (25/25, `wmctrl` temporaire) et `ui-cleanup-selftest.sh` (22/22) passent depuis les sources. Ces tests ne remplacent pas une installation sur système vierge.
 
 ## 4. Bogues mineurs (revue du 20/12, `docs/REVISION-BOGUES.md`)
 

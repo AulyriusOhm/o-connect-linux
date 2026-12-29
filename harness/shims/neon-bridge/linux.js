@@ -1,5 +1,6 @@
 'use strict';
 
+const { randomUUID } = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
@@ -1209,6 +1210,23 @@ function notificationSimulateClose(key, reason) {
   return true;
 }
 
+function desktopServiceState() {
+  let calls = 0;
+  let alerts = 0;
+  for (const entry of notifications.values()) {
+    if (!entry.desktopId) continue;
+    if (entry.type === NOTIFICATION_TYPES.InCallui) calls++;
+    else alerts++;
+  }
+  return {
+    clipboardAvailable: !!clipboardBackend(),
+    listening: clipboard.listening && !!(clipboard.child || clipboard.timer),
+    notificationsAvailable: notificationPermissionGranted(),
+    calls,
+    alerts,
+  };
+}
+
 function notificationActiveKeys() {
   return Array.from(notifications.keys());
 }
@@ -2004,6 +2022,7 @@ function setFileTimestamps() {
 }
 
 function shutdown() {
+  for (const upload of oshare.pendingUploads.values()) finishUpload(upload, 'cancelled');
   stopDbusMonitor();
   stopClipboardListening();
   stopLocalThumbnailServer();
@@ -2253,6 +2272,7 @@ const oshare = {
   receive: { progress: null, result: null },
   receiveSubscribed: false,
   pendingDownloads: new Map(),
+  pendingUploads: new Map(),
   hub: null,
 };
 
@@ -2269,7 +2289,16 @@ function onDspFileTransfer(raw) {
   const cmd = Number(entry.cmd);
   const files = Array.isArray(entry.files) ? entry.files : [];
   const body = entry.body && typeof entry.body === 'object' ? entry.body : {};
-  if (cmd === 1004 && files.length) {
+  const upload = oshare.pendingUploads.get(body.sessionCode);
+  if (upload && entry.direction === 'http' && cmd === 2001
+      && entry.cmd_name === 'HTTP_DOWNLOAD_DONE' && body.fileUri) {
+    upload.delivered.add(body.fileUri);
+    if (upload.delivered.size === upload.count) finishUpload(upload);
+  } else if (upload && entry.direction === 'in' && cmd === 2003) {
+    finishUpload(upload);
+  } else if (upload && entry.direction === 'in' && cmd === 2002) {
+    finishUpload(upload, String(body.reason || 'cancelled'));
+  } else if (cmd === 1004 && files.length) {
     for (const f of files) {
       const id = String((f && (f.fileName || f.fileId)) || body.sessionCode || '');
       if (typeof oshare.receive.progress === 'function') schedule(oshare.receive.progress, id, 100);
@@ -2336,21 +2365,33 @@ function parseTransferParams(raw) {
 }
 
 function transferFileInfoFromParam(entry) {
-  const local = localPathFromArg(entry.url || entry.path || '');
-  let size = Number(entry.size || entry.fileSize || 0) || 0;
-  if (local) {
-    try {
-      const st = fs.statSync(local);
-      if (st.isFile()) size = st.size;
-    } catch (_) {}
-  }
+  const local = localPathFromArg(entry.path || entry.url);
+  if (!path.isAbsolute(local)) throw new Error('chemin absolu requis');
+  const st = fs.lstatSync(local);
+  if (!st.isFile()) throw new Error('fichier ordinaire requis');
   return {
-    fileName: String(entry.fileName || entry.name || path.basename(local || '')),
-    fileSize: size,
+    path: local,
+    fileName: path.basename(String(entry.fileName || entry.name || local)),
+    fileSize: st.size,
     file_md5: String(entry.md5 || entry.file_md5 || ''),
-    fileUri: String(entry.fileUri || entry.url || entry.path || local),
     img_base64: '',
   };
+}
+
+function finishUpload(upload, error) {
+  if (!oshare.pendingUploads.delete(upload.session)) return;
+  clearTimeout(upload.timer);
+  if (!error && upload.progress) schedule(upload.progress, upload.id, 100, '');
+  if (upload.result) schedule(upload.result, upload.id, error ? 'TASK_FAILED' : 'TASK_SUCCESS', error || '');
+  // Revoke on every terminal state, even if cancellation preceded registration.
+  upload.request.then(() => dspRequest('/file_transfer_cancel', { session_code: upload.session }))
+    .then((res) => {
+      if (!res.ok) safeLog('oshareUpload: révocation HTTP refusée par le DSP');
+    }).catch(() => safeLog('oshareUpload: révocation HTTP impossible'));
+}
+
+function findUpload(id) {
+  return [...oshare.pendingUploads.values()].find((upload) => upload.id === id);
 }
 
 function oshareUpload(taskId, transferParams, progressCb, resultCb) {
@@ -2362,36 +2403,41 @@ function oshareUpload(taskId, transferParams, progressCb, resultCb) {
     if (result) schedule(result, id, 'TASK_FAILED', 'transfer_params vide');
     return true;
   }
-  const files = entries.map(transferFileInfoFromParam);
+  let files;
+  try { files = entries.map(transferFileInfoFromParam); } catch (_) {
+    if (result) schedule(result, id, 'TASK_FAILED', 'fichier local invalide ou inaccessible');
+    return true;
+  }
   const hasVideo = files.some((f) => thumbnails.kindOf(f.fileName) === 'video');
   const hasImage = files.some((f) => thumbnails.kindOf(f.fileName) === 'image');
   const fileType = hasVideo ? 'video' : (hasImage ? 'image' : '');
   const ip = String(process.env.NEON_BRIDGE_FILE_SERVER_IP || '').trim();
   const port = parseInt(process.env.NEON_BRIDGE_FILE_SERVER_PORT || '0', 10) || 0;
-  if (!ip || port <= 0) {
-    safeLog('oshareUpload: serveur fichier PC non configuré (NEON_BRIDGE_FILE_SERVER_IP/PORT)');
-    if (result) schedule(result, id, 'TASK_FAILED', 'serveur fichier PC non configuré');
+  if (!!ip !== (port > 0) || port < 0 || port > 65535) {
+    if (result) schedule(result, id, 'TASK_FAILED', 'configuration serveur fichier invalide');
     return true;
   }
+  oshareRegisterReceive();
+  if (!oshare.receiveSubscribed || !id || findUpload(id)) {
+    if (result) schedule(result, id, 'TASK_FAILED', !oshare.receiveSubscribed ? 'événements DSP indisponibles' : 'identifiant invalide ou déjà actif');
+    return true;
+  }
+  const session = randomUUID();
+  const upload = { id, session, progress, result, count: files.length, delivered: new Set() };
+  oshare.pendingUploads.set(session, upload);
+  const timeoutMs = Math.max(parseInt(process.env.NEON_BRIDGE_UPLOAD_TIMEOUT_MS || '300000', 10) || 300000, 100);
+  upload.timer = setTimeout(() => finishUpload(upload, 'timeout : transfert non confirmé'), timeoutMs);
   const route = dspRoute('NEON_BRIDGE_FILE_SEND_ROUTE', '/file_transfer_send');
   const body = {
     files,
-    file_server_ip: ip,
-    file_server_port: port,
+    ...(ip ? { file_server_ip: ip, file_server_port: port } : {}),
     file_type: fileType,
-    session_code: id,
+    session_code: session,
     reason: '',
   };
-  dspRequest(route, body, { timeout: 5000 }).then((res) => {
-    if (res.ok) {
-      if (progress) schedule(progress, id, 100, '');
-      if (result) schedule(result, id, 'TASK_SUCCESS', '');
-    } else {
-      if (result) schedule(result, id, 'TASK_FAILED', String(res.msg || res.error || 'envoi refusé'));
-    }
-  }).catch((err) => {
-    if (result) schedule(result, id, 'TASK_FAILED', String((err && err.message) || err));
-  });
+  upload.request = dspRequest(route, body, { timeout: 5000 }).then((res) => {
+    if (!res.ok) finishUpload(upload, String(res.msg || res.error || 'envoi refusé'));
+  }).catch((err) => finishUpload(upload, String((err && err.message) || err)));
   return true;
 }
 
@@ -2456,6 +2502,11 @@ function oshareCancelTask(params) {
   const list = Array.isArray(p) ? p : (Array.isArray(p.tasks) ? p.tasks : [p]);
   for (const item of list) {
     const id = String((item && (item.taskId || item.fileId)) || '');
+    const upload = findUpload(id);
+    if (upload) {
+      finishUpload(upload, 'cancelled');
+      continue;
+    }
     if (id && typeof oshare.receive.result === 'function') {
       schedule(oshare.receive.result, id, 'TASK_FAILED', 'cancelled');
     }
@@ -2465,13 +2516,7 @@ function oshareCancelTask(params) {
 }
 
 function oshareCancelFileTask(params) {
-  const p = normalizeParams(params);
-  const id = String((p && (p.taskId || p.fileId)) || '');
-  if (id && typeof oshare.receive.result === 'function') {
-    schedule(oshare.receive.result, id, 'TASK_FAILED', 'cancelled');
-  }
-  if (id) failPendingDownload(id, 'cancelled');
-  return true;
+  return oshareCancelTask(params);
 }
 
 function uriListForFiles(filesArg) {
@@ -2740,6 +2785,7 @@ module.exports = {
   _notifySimulateAction: notificationSimulateAction,
   _notifySimulateClose: notificationSimulateClose,
   _notifyActiveKeys: notificationActiveKeys,
+  _desktopServiceState: desktopServiceState,
   _getSystemInfo: getSystemInfo,
   _readRegistry: readRegistry,
   _writeRegistry: writeRegistry,

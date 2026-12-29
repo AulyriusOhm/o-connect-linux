@@ -142,6 +142,8 @@ class MirrorWindow:
             self.xid = window.get_window().get_xid()
 
             def stop() -> bool:
+                self._quit = None
+                self.xid = None
                 window.destroy()
                 Gtk.main_quit()
                 return False

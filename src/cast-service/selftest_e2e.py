@@ -558,6 +558,7 @@ async def wait_log_contains(path: Path, needle: str, timeout: float = 10.0) -> b
 # --------------------------------------------------------------------- run
 def child_env(tmpdir: Path, port: int, timesync_port: int, sink: str) -> dict:
     env = dict(os.environ)
+    env.setdefault("CAST_SOFTWARE_DECODE", "1")
     env.pop("ODMF_AUTH", None)
     env.pop("CAST_VIDEO_ONLY", None)
     env.update({

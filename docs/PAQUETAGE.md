@@ -2,15 +2,30 @@
 
 Paquets autonomes d'O+ Connect Linux (nom de paquet `oconnect`, version amont
 `16.0.33`, release par défaut `1`, version paquet/manifeste `16.0.33-1`).
-Un paquet contient tout ce qui est nécessaire à l'exécution : Electron 26
+Un paquet contient tout ce qui est nécessaire à l'exécution : Electron
 embarqué (aucun Node.js requis), l'interface officielle patchée + harnais, les
 services Python (`cast-service`, `dsp-service`, `rc-service`), le lanceur, les
 unités systemd utilisateur et la configuration de mise à jour.
 
+## Tests du clone sans assets
+
+`bash scripts/check-local.sh` exécute la syntaxe shell, le pont Neon, les tests
+de mise à jour et de consentement isolés, RC, cast (IPC, ODMF, faux adb), DSP (service, moteur et
+transfert). HOME et chemins XDG temporaires, 120 s par suite. Aucun téléchargement,
+ni installation, ni publication ; les tests utilisent des sockets Unix et la boucle
+locale. Pas de test média GStreamer ni de démarrage Electron dans ce profil.
+
+`.gitea/workflows/core.yml` lance la même commande sur push et pull request.
+Le runner Linux `ubuntu-latest` doit déjà fournir Bash, coreutils (`timeout`),
+Python ≥ 3.10 avec `cryptography`, GnuPG ≥ 2.2 (`gpg`, `/usr/bin/gpgv`, `gpgconf`,
+`gpg-agent`), Git et Node.js (22 recommandé). Seuls
+la récupération de l'action checkout et le checkout nécessitent un accès réseau.
+Aucun secret, `npm install`, `official/asar` ou `harness/app` requis.
+
 ## Prérequis de build
 
-- Node.js (uniquement pour `harness/patches/verify.js`) et `node_modules/electron`
-  (`npm install`, binaire `node_modules/electron/dist/electron`).
+- Node.js ≥ 22.12 et `node_modules/electron`
+  (`npm ci`, binaire `node_modules/electron/dist/electron`).
 - `harness/app` construit : `bash harness/reset.sh` (copie de l'application
   officielle 16.0.33 + patches + `phoneCast.exe`).
 - `official/asar` présent (extraction locale de l'application officielle,
@@ -40,6 +55,16 @@ bash packaging/build.sh --no-rpm --notes "Correctifs X" --base-url https://git.l
 Options : `--release N`, `--no-deb`, `--no-rpm`, `--notes "..."`,
 `--base-url URL`. `--version` est refusée : la version amont est fixée par
 `packaging/VERSION` (`16.0.33`).
+
+**Signature RPM facultative** : ajouter `--rpm-sign-key "$EMPREINTE"`
+(empreinte OpenPGP complète de 40 ou 64 caractères hexadécimaux). Préparer au
+préalable `rpmsign`, son backend OpenPGP et la clé privée dans le trousseau
+local. Ne jamais placer la clé privée dans le dépôt. La signature précède la
+copie dans `dist/`, donc les tailles et empreintes portent sur le RPM signé.
+Une erreur de signature interrompt le build. Sans cette option, aucun appel à
+`rpmsign`. Vérifier séparément avec `rpm -Kv dist/oconnect-*.rpm` sur une
+machine disposant déjà de la clé publique de confiance ; cette signature ne
+remplace pas celle du manifeste (voir `docs/MISE-A-JOUR.md`).
 
 Fichiers produits dans `dist/` (gitignoré localement, comme `build/`) :
 
@@ -77,7 +102,7 @@ Staging `build/root`, copié tel quel dans les deux paquets :
 /opt/oconnect/bin/oconnect                        lanceur (shell)
 /opt/oconnect/bin/oconnect-update                 script Python de mise à jour
 /opt/oconnect/share/VERSION                       16.0.33-1
-/opt/oconnect/electron/**                         Electron 26.6.10 (binaire + ressources)
+/opt/oconnect/electron/**                         Electron (binaire + ressources)
 /opt/oconnect/harness/harness-main.js             loader harnais
 /opt/oconnect/harness/shims/**                    shims natifs (neon-bridge)
 /opt/oconnect/harness/app/**                      app officielle patchée (resources/app, resources/assets, app_process/cast_service/phoneCast.exe)
@@ -85,7 +110,7 @@ Staging `build/root`, copié tel quel dans les deux paquets :
 /opt/oconnect/src/dsp-service/**                  service DSP (runtime)
 /opt/oconnect/src/rc-service/**                   service remote control (runtime)
 /opt/oconnect/scripts/run-lan.sh                  orchestrateur de la pile LAN
-/opt/oconnect/scripts/auto-accept.py              acceptation automatique des connexions
+/opt/oconnect/scripts/auto-accept.py              consentement LAN (Zenity par défaut)
 /opt/oconnect/scripts/oc_gst_env.sh               environnement GStreamer (mode système si OC_GST_SYSTEM=1, ou si le bootstrap est absent)
 /opt/oconnect/tools/oc_gst_bootstrap.sh           bootstrap GStreamer sans root (préfixe local en dev)
 /usr/bin/oconnect -> /opt/oconnect/bin/oconnect
@@ -132,7 +157,7 @@ DEB (`Depends`, alternatives t64/non-t64 pour Debian/Ubuntu) :
   `gir1.2-gst-plugins-bad-1.0`, `gstreamer1.0-plugins-base`,
   `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-nice`,
   `gstreamer1.0-gl`, `xclip`, `polkitd | policykit-1`, `libnotify-bin`,
-  `systemd`.
+  `systemd`, `zenity` (consentement), `gpgv` (manifeste signé).
 - Recommends : `adb | android-tools-adb` (`android-tools-adb` sur les anciennes
   versions, `adb` sur Ubuntu 26.04).
 
@@ -140,7 +165,7 @@ RPM (`AutoReqProv: no`, `Requires` explicites, Fedora) : `python3`,
 `python3-gobject`, `python3-cryptography`, `gstreamer1`,
 `gstreamer1-plugins-base`, `gstreamer1-plugins-good`,
 `gstreamer1-plugins-bad-free`, `libnice-gstreamer1`, `xclip`, `polkit`,
-`systemd`, `libnotify`, `gtk3`, `nss`, `alsa-lib`, `mesa-libgbm`, `libdrm`,
+`systemd`, `libnotify`, `zenity`, `/usr/bin/gpgv`, `gtk3`, `nss`, `alsa-lib`, `mesa-libgbm`, `libdrm`,
 `libXScrnSaver`, `libXtst`, `libXcomposite`, `libXdamage`, `libXfixes`,
 `libXrandr`, `libxkbcommon`, `at-spi2-atk`, `at-spi2-core`, `cups-libs`,
 `pango`, `cairo`, `gdk-pixbuf2`, `expat`, `libuuid` ; Recommends `android-tools`.
@@ -265,17 +290,32 @@ bootstrap local dans `~/.local/share/oconnect/gst-sysroot`.
 
 ## Tests
 
+Les options de format du test doivent correspondre à celles du build. Par défaut,
+les deux formats sont exigés. Chaque build remplace les artefacts précédents, y compris la suppression de
+l'ancienne signature `update.json.asc` : signer le manifeste après le build.
+Exemples pour un environnement sans affichage :
+
+```bash
+bash packaging/build.sh --no-deb && bash packaging/selftest.sh --no-deb --no-boot
+bash packaging/build.sh --no-rpm && bash packaging/selftest.sh --no-rpm --no-boot
+```
+
+Le test DEB exige `dpkg-deb`, le test RPM `rpm`, `rpm2cpio` et `cpio`.
+`--no-boot` omet uniquement Electron : le lanceur extrait est exécuté, donc
+ne tester que des paquets locaux de confiance. Sans cette option, prévoir un
+affichage X et les dépendances d'Electron. Aucun paquet n'est installé.
+
 - `node harness/patches/verify.js` : l'app patchée = officielle + patches seuls.
 - `bash packaging/selftest.sh` : valide `dist/` (paquets présents, manifeste
-  schéma 1, tailles/SHA-256, `SHA256SUMS`), `dpkg-deb -I`/`-c`, `rpm -qip`/`-qlp`,
-  extraction du `.deb` dans un dossier temporaire, lanceur depuis le staging
+  schéma 1, tailles/SHA-256, `SHA256SUMS`), `dpkg-deb -I`/`-c`, `rpm -qp --qf`/`-qlp`,
+  extraction de chaque paquet dans un dossier temporaire, lanceur depuis le staging
   (`version`, `--version`, `help`/`--help`, commande inconnue → 2,
   `autostart` : status désactivé, `on` + contenu/mode du fichier, status activé,
   idempotence, `off` + suppression, status désactivé, argument inconnu → 2,
   `oconnect-update --help`), puis boot isolé de l'app extraite :
   `HARNESS_NO_DSP=1 HARNESS_EXIT_MS=5000`, `HARNESS_USER_DATA`, `HARNESS_LOG`,
   sockets DSP/CAST/RC/RCUI temporaires, `DISPLAY=${DISPLAY:-:0}`, Electron
-  `--no-sandbox` sur `<stage>/opt/oconnect/harness/app/resources/app`, sortie
+  sur `<stage>/opt/oconnect/harness/app/resources/app`, sortie
   code 0 et logs `TRAY créé`, `WINDOW did-finish-load`, `WINDOW frame natif
   forcé` ; aucun service, port ni socket réel n'est utilisé. Termine par
   `SELF-CHECK PACKAGING OK (N vérifications)`.
@@ -292,8 +332,10 @@ bootstrap local dans `~/.local/share/oconnect/gst-sysroot`.
 - L'icône tray et le menu dépendent de l'environnement de bureau (StatusNotifier
   / AppIndicator) ; dans un DE sans tray, l'icône n'apparaît pas (la fenêtre
   reste pilotable par `oconnect show`).
-- Electron tourne avec `--no-sandbox` (sandbox Chromium non configuré pour un
-  déploiement sous `/opt`) ; `chrome-sandbox` est livré non setuid.
+- La sandbox Chromium est activée par défaut, y compris au test de démarrage.
+  `chrome-sandbox` est livré non setuid : vérifier la disponibilité des espaces
+  de noms utilisateur. `OC_ELECTRON_NO_SANDBOX=1` désactive explicitement la
+  sandbox (déconseillé).
 - La fenêtre principale utilise le cadre natif Linux du WM
   (`OC_NATIVE_FRAME=0` pour désactiver).
 - Les mises à jour automatiques passent par `oconnect-update` et Gitea

@@ -313,6 +313,9 @@ class GstMediaSession(MediaSession):
         self._video_pad = None
         if pipeline is not None:
             pipeline.set_state(Gst.State.NULL)
+        if self._mirror_window is not None:
+            self._mirror_window.close()
+            self._mirror_window = None
         log.info("session média fermée")
         threading.Thread(
             name="gst-release",
@@ -498,6 +501,12 @@ class GstMediaSession(MediaSession):
         decoder_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_decoded_buffer, None)
         with self._state_lock:
             self._codec = codec
+
+    def desktop_window_state(self) -> str:
+        window = self._mirror_window
+        if window is None:
+            return "waiting"
+        return "visible" if window.xid is not None else "closed"
 
     def _attach_mirror_window(self, sink) -> None:
         if sink is None or GstVideo is None or not os.environ.get("DISPLAY"):
