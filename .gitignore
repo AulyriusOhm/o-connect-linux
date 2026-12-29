@@ -17,3 +17,17 @@ __pycache__/
 # Paquets générés par packaging/build.sh
 dist/
 build/
+
+# Matériel de signature, APK et captures locales
+*.apk
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.key
+*.pem
+*.pcap
+*.pcapng
+tools/emulator/
+docs/evidence/
+docs/ghidra-17/*.c
