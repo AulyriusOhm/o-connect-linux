@@ -1,22 +1,13 @@
-# Artefacts dérivés de l'installation Windows officielle (régénérables par tools/)
-official/
-/node_modules
-harness/logs/
-# copie de travail du harness, reconstruite par harness/reset.sh (~180 Mo)
-harness/app/
-
-# Python
-__pycache__/
-*.pyc
-.venv/
-
-# Runtime local
+# Données locales, anciennes installations et paquets
+/official/
+/node_modules/
+/harness/app/
+/logs/
+/.fileCache/
+/.plasma/
+/dist/
+/build/
 *.log
-.plasma/
-
-# Paquets générés par packaging/build.sh
-dist/
-build/
 
 # Matériel de signature, APK et captures locales
 *.apk

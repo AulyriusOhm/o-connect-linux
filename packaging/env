@@ -1,6 +1,0 @@
-# Configuration d'environnement O+ Connect (/etc/oconnect/env, conffile).
-# Surcharges utilisateur : ~/.config/oconnect/env.
-# Profils OAF/Capex annoncés au téléphone 17.x (sans eux : « 0 service »).
-DSP_CAPEX_PROFILES='[{"app":"com.oplus.pc","friendly":"0689A6EC3591BB5BFA21CD4B7FF8106E","agents":[{"agent_id":4097,"profile_id":"app:fileservice","version":256,"role":4,"timeout":10},{"agent_id":4098,"profile_id":"app:fileservice","version":256,"role":5,"timeout":10},{"agent_id":4099,"profile_id":"app:clipboardservice","version":256,"role":4,"timeout":10},{"agent_id":4100,"profile_id":"app:clipboardservice","version":256,"role":5,"timeout":10},{"agent_id":4101,"profile_id":"app:clipboardfileservice","version":256,"role":4,"timeout":10},{"agent_id":4102,"profile_id":"app:clipboardfileservice","version":256,"role":5,"timeout":10},{"agent_id":4103,"profile_id":"app:inputservice","version":256,"role":4,"timeout":10},{"agent_id":4104,"profile_id":"com.oplus.pantaconnect.globaldevice.discovery","version":256,"role":4,"timeout":10}]}]'
-# Disposition clavier du telephone pour la saisie KMS (fr=AZERTY, us=QWERTY).
-DSP_KMS_LAYOUT=fr

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="440" viewBox="0 0 400 220">
+  <defs><linearGradient id="mist"><stop stop-color="var(--side)"/><stop offset=".44" stop-color="var(--side)" stop-opacity="0"/></linearGradient></defs>
+  <rect width="400" height="220" fill="var(--sky)"/>
+  <circle cx="322" cy="78" r="34" fill="var(--sun)"/>
+  <path fill="var(--sand)" d="M0 164 83 126 116 135 183 94 222 119 306 75 372 111 400 93V220H0Z"/>
+  <path fill="var(--sea)" d="M0 180 81 153 150 175 241 129 277 139 351 104 400 133V220H0Z"/>
+  <path fill="var(--pine)" d="M0 166Q55 147 155 179T400 142V220H0Z"/>
+  <path d="M324 150Q293 162 339 170T257 220H306Q404 177 344 167T324 150" fill="var(--water)"/>
+  <rect width="400" height="220" fill="url(#mist)"/>
+</svg>

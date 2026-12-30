@@ -1,0 +1,23 @@
+[package]
+name = "echo-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+x11 = ["gpui_platform/x11"]
+
+[dependencies]
+async-channel = "2"
+openh264 = "0.9.10"
+ksni = { version = "0.4", features = ["blocking"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+notify-rust = "4"
+url = "2"
+zbus = "5"
+echo-core = { path = "../echo-core" }
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["wayland"] }
